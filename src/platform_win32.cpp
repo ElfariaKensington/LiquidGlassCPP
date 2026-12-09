@@ -316,7 +316,7 @@ int runPlatformApp(PlatformApp& app) {
     wcex.style = CS_HREDRAW | CS_VREDRAW;
     wcex.lpfnWndProc = glassWndProc;
     wcex.hInstance = hInst;
-    wcex.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wcex.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wcex.lpszClassName = L"LiquidGlassCPPWindowClass";
     RegisterClassExW(&wcex);
 
