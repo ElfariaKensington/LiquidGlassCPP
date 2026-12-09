@@ -1,0 +1,1109 @@
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include "renderer.hpp"
+#include "sf_icons.hpp"
+#include "png_writer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace lg {
+
+namespace {
+
+void glassCmdBounds(const GlassCmdGPU& g, float& x0, float& y0, float& x1, float& y1) {
+    x0 = 1e9f; y0 = 1e9f; x1 = -1e9f; y1 = -1e9f;
+    uint32_t n = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
+    if (n == 0) { x0 = y0 = x1 = y1 = 0.0f; return; }
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& s = g.shapes[i];
+        float hw = s.hx * std::max(s.scale, 1.0f) * std::max(s.stretchX, 1.0f);
+        float hh = s.hy * std::max(s.scale, 1.0f) * std::max(s.stretchY, 1.0f);
+        x0 = std::min(x0, s.cx - hw);
+        y0 = std::min(y0, s.cy - hh);
+        x1 = std::max(x1, s.cx + hw);
+        y1 = std::max(y1, s.cy + hh);
+    }
+}
+
+bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
+    float ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    glassCmdBounds(a, ax0, ay0, ax1, ay1);
+    glassCmdBounds(b, bx0, by0, bx1, by1);
+    return (ax0 < bx1 + 2.0f) && (ax1 + 2.0f > bx0) &&
+           (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
+}
+
+std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(const std::vector<GlassCmdGPU>& cmds) {
+    std::vector<std::vector<GlassCmdGPU>> layers;
+    for (const auto& cmd : cmds) {
+        if (layers.empty()) {
+            layers.push_back({cmd});
+            continue;
+        }
+        bool overlapsCurrent = false;
+        for (const auto& prev : layers.back()) {
+            if (glassBoundsOverlap(prev, cmd)) {
+                overlapsCurrent = true;
+                break;
+            }
+        }
+        if (overlapsCurrent) layers.push_back({cmd});
+        else                 layers.back().push_back(cmd);
+    }
+    return layers;
+}
+
+float halfToFloat(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+            mant &= 0x03FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+// Minimal DirectWrite glyph-run renderer drawing white text onto a black GDI-backed bitmap target.
+class DWriteAtlasTextRenderer final : public IDWriteTextRenderer {
+public:
+    explicit DWriteAtlasTextRenderer(IDWriteRenderingParams* params) : params_(params) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) ||
+            riid == __uuidof(IDWriteTextRenderer)) {
+            *ppv = this;
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* isDisabled) override {
+        *isDisabled = FALSE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void* ctx, DWRITE_MATRIX* m) override {
+        auto* rt = static_cast<IDWriteBitmapRenderTarget*>(ctx);
+        return rt->GetCurrentTransform(m);
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void* ctx, FLOAT* ppd) override {
+        auto* rt = static_cast<IDWriteBitmapRenderTarget*>(ctx);
+        *ppd = rt->GetPixelsPerDip();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void* ctx, FLOAT bx, FLOAT by, DWRITE_MEASURING_MODE mode,
+                                           const DWRITE_GLYPH_RUN* run,
+                                           const DWRITE_GLYPH_RUN_DESCRIPTION*,
+                                           IUnknown*) override {
+        auto* rt = static_cast<IDWriteBitmapRenderTarget*>(ctx);
+        return rt->DrawGlyphRun(bx, by, mode, run, params_, RGB(255, 255, 255), nullptr);
+    }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, const DWRITE_UNDERLINE*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, const DWRITE_STRIKETHROUGH*, IUnknown*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override { return S_OK; }
+
+private:
+    IDWriteRenderingParams* params_;
+};
+
+struct RenderTarget2D {
+    ComPtr<ID3D11Texture2D>          tex;
+    ComPtr<ID3D11RenderTargetView>   rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    int w = 0;
+    int h = 0;
+};
+
+struct TextRunKey {
+    std::string text;
+    int size10;
+    uint8_t weight;
+    bool operator==(const TextRunKey& o) const {
+        return size10 == o.size10 && weight == o.weight && text == o.text;
+    }
+};
+
+struct TextRunKeyHash {
+    size_t operator()(const TextRunKey& k) const {
+        size_t h = std::hash<std::string>{}(k.text);
+        h ^= (size_t)k.size10 * 2654435761u;
+        h ^= (size_t)k.weight * 40503u;
+        return h;
+    }
+};
+
+struct CachedTextRun {
+    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    float widthPt = 0, heightPt = 0;
+    float advancePt = 0;
+};
+
+struct BlurParamsCB {
+    float texelSizeX, texelSizeY;
+    float offset;
+    float pad0;
+};
+
+struct TextUniformsCB {
+    float viewportW, viewportH, pad0, pad1;
+};
+
+struct PresentParamsCB {
+    float hdrEnabled, sdrWhiteScale, pad0, pad1;
+};
+
+static_assert(sizeof(GlassCmdGPU) % 16 == 0, "GlassCmdGPU must be 16-byte aligned");
+static_assert(sizeof(UIRectCmdGPU) % 16 == 0, "UIRectCmdGPU must be 16-byte aligned");
+
+float queryWindowsSdrWhiteScale(HWND hwnd) {
+    HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (!mon) return 1.0f;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return 1.0f;
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) return 1.0f;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return 1.0f;
+    }
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS &&
+            wcscmp(srcName.viewGdiDeviceName, mi.szDevice) == 0) {
+            DISPLAYCONFIG_SDR_WHITE_LEVEL sdr{};
+            sdr.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+            sdr.header.size = sizeof(sdr);
+            sdr.header.adapterId = paths[i].targetInfo.adapterId;
+            sdr.header.id = paths[i].targetInfo.id;
+            if (DisplayConfigGetDeviceInfo(&sdr.header) == ERROR_SUCCESS && sdr.SDRWhiteLevel > 0) {
+                return std::clamp((float)sdr.SDRWhiteLevel / 1000.0f, 1.0f, 6.0f);
+            }
+        }
+    }
+    return 1.0f;
+}
+
+std::string loadShaderSource() {
+    wchar_t exeBuf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    std::filesystem::path exeDir = std::filesystem::path(exeBuf).parent_path();
+    std::vector<std::filesystem::path> candidates = {
+        exeDir / "shaders.hlsl",
+        exeDir / "src" / "shaders.hlsl",
+        exeDir.parent_path() / "src" / "shaders.hlsl",
+        exeDir.parent_path().parent_path() / "src" / "shaders.hlsl",
+        std::filesystem::path("src/shaders.hlsl"),
+        std::filesystem::path("shaders.hlsl"),
+    };
+    for (const auto& p : candidates) {
+        std::ifstream ifs(p, std::ios::binary);
+        if (ifs) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            return oss.str();
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+struct MetalRenderer::Impl {
+    HWND hwnd = nullptr;
+    bool hdrSwapchain = false;
+    float sdrWhiteScale = 1.0f;
+
+    ComPtr<ID3D11Device>        device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IDXGISwapChain3>     swapchain;
+    ComPtr<ID3D11RenderTargetView> backbufferRTV;
+
+    ComPtr<ID3D11VertexShader> vsFullscreen;
+    ComPtr<ID3D11VertexShader> vsText;
+    ComPtr<ID3D11PixelShader>  psBackdrop;
+    ComPtr<ID3D11PixelShader>  psKawaseDown;
+    ComPtr<ID3D11PixelShader>  psKawaseUp;
+    ComPtr<ID3D11PixelShader>  psGlass;
+    ComPtr<ID3D11PixelShader>  psUIRect;
+    ComPtr<ID3D11PixelShader>  psText;
+    ComPtr<ID3D11PixelShader>  psBlit;
+    ComPtr<ID3D11PixelShader>  psPresent;
+    ComPtr<ID3D11InputLayout>  textInputLayout;
+
+    ComPtr<ID3D11SamplerState>    samplerLinear;
+    ComPtr<ID3D11BlendState>      blendAlpha;
+    ComPtr<ID3D11BlendState>      blendOpaque;
+    ComPtr<ID3D11RasterizerState> rastScissor;
+
+    ComPtr<ID3D11Buffer> cbBackdrop;
+    ComPtr<ID3D11Buffer> cbBlur;
+    ComPtr<ID3D11Buffer> cbGlass;
+    ComPtr<ID3D11Buffer> cbUIRect;
+    ComPtr<ID3D11Buffer> cbText;
+    ComPtr<ID3D11Buffer> cbPresent;
+    ComPtr<ID3D11Buffer> vbText;
+    size_t vbTextCap = 0;
+
+    RenderTarget2D sceneTex, midSceneTex, chromeSceneTex, finalTex;
+    RenderTarget2D blurHalfA, blurHalfB, blurQuarterA, blurQuarterB;
+    RenderTarget2D blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB;
+
+    static constexpr int kAtlasSize = 2048;
+    ComPtr<ID3D11Texture2D>          atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSRV;
+    int atlasX = 2, atlasY = 2, atlasRowH = 0;
+    std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
+
+    ComPtr<IDWriteFactory>         dwFactory;
+    ComPtr<IDWriteGdiInterop>      dwGdiInterop;
+    ComPtr<IDWriteRenderingParams> dwParams;
+    std::wstring uiFontFamily = L"Segoe UI";
+
+    int pixelW = 0;
+    int pixelH = 0;
+    float scale = 2.0f;
+    std::string pendingCapturePath;
+
+    ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = (UINT)((bytes + 15) & ~size_t(15));
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ComPtr<ID3D11Buffer> buf;
+        device->CreateBuffer(&bd, nullptr, &buf);
+        return buf;
+    }
+
+    void updateCB(ID3D11Buffer* cb, const void* data, size_t bytes) {
+        D3D11_MAPPED_SUBRESOURCE ms{};
+        if (SUCCEEDED(ctx->Map(cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+            std::memcpy(ms.pData, data, bytes);
+            ctx->Unmap(cb, 0);
+        }
+    }
+
+    RenderTarget2D makeRT(int w, int h) {
+        RenderTarget2D rt;
+        rt.w = std::max(1, w);
+        rt.h = std::max(1, h);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)rt.w;
+        td.Height = (UINT)rt.h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        device->CreateTexture2D(&td, nullptr, &rt.tex);
+        if (rt.tex) {
+            device->CreateRenderTargetView(rt.tex.Get(), nullptr, &rt.rtv);
+            device->CreateShaderResourceView(rt.tex.Get(), nullptr, &rt.srv);
+        }
+        return rt;
+    }
+
+    void rebuildTargets(int pw, int ph) {
+        pixelW = std::max(2, pw);
+        pixelH = std::max(2, ph);
+        sceneTex       = makeRT(pixelW, pixelH);
+        midSceneTex    = makeRT(pixelW, pixelH);
+        chromeSceneTex = makeRT(pixelW, pixelH);
+        finalTex       = makeRT(pixelW, pixelH);
+        blurHalfA      = makeRT(pixelW / 2, pixelH / 2);
+        blurHalfB      = makeRT(pixelW / 2, pixelH / 2);
+        blurQuarterA   = makeRT(pixelW / 4, pixelH / 4);
+        blurQuarterB   = makeRT(pixelW / 4, pixelH / 4);
+        blurEighthA    = makeRT(pixelW / 8, pixelH / 8);
+        blurEighthB    = makeRT(pixelW / 8, pixelH / 8);
+        blurSixteenthA = makeRT(pixelW / 16, pixelH / 16);
+        blurSixteenthB = makeRT(pixelW / 16, pixelH / 16);
+
+        if (swapchain) {
+            backbufferRTV.Reset();
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            DXGI_FORMAT fmt = hdrSwapchain ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+            swapchain->ResizeBuffers(2, (UINT)pixelW, (UINT)pixelH, fmt, 0);
+            ComPtr<ID3D11Texture2D> bb;
+            if (SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
+                device->CreateRenderTargetView(bb.Get(), nullptr, &backbufferRTV);
+            }
+            if (hdrSwapchain) {
+                sdrWhiteScale = queryWindowsSdrWhiteScale(hwnd);
+            }
+        }
+    }
+
+    void bindFullViewport(int w, int h) {
+        D3D11_VIEWPORT vp{};
+        vp.Width = (float)w;
+        vp.Height = (float)h;
+        vp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1, &vp);
+        D3D11_RECT sc{0, 0, w, h};
+        ctx->RSSetScissorRects(1, &sc);
+    }
+
+    void unbindSRVs() {
+        ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
+        ctx->PSSetShaderResources(0, 3, nulls);
+    }
+
+    void blitTex(ID3D11ShaderResourceView* src, ID3D11RenderTargetView* dst, int w, int h) {
+        unbindSRVs();
+        ctx->OMSetRenderTargets(1, &dst, nullptr);
+        ctx->OMSetBlendState(blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+        bindFullViewport(w, h);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetShader(psBlit.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, &src);
+        ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+        ctx->Draw(3, 0);
+        unbindSRVs();
+    }
+
+    void runBlurPyramid(const RenderTarget2D& src) {
+        auto pass = [&](ID3D11PixelShader* ps, const RenderTarget2D& inRT, const RenderTarget2D& outRT, float offset) {
+            unbindSRVs();
+            ID3D11RenderTargetView* rtv = outRT.rtv.Get();
+            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            ctx->OMSetBlendState(blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+            bindFullViewport(outRT.w, outRT.h);
+            BlurParamsCB bp{1.0f / (float)inRT.w, 1.0f / (float)inRT.h, offset, 0.0f};
+            updateCB(cbBlur.Get(), &bp, sizeof(bp));
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+            ctx->PSSetShader(ps, nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, cbBlur.GetAddressOf());
+            ID3D11ShaderResourceView* srv = inRT.srv.Get();
+            ctx->PSSetShaderResources(0, 1, &srv);
+            ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+            ctx->Draw(3, 0);
+            unbindSRVs();
+        };
+
+        pass(psKawaseDown.Get(), src,            blurHalfA,      1.0f);
+        pass(psKawaseDown.Get(), blurHalfA,      blurQuarterA,   1.0f);
+        pass(psKawaseDown.Get(), blurQuarterA,   blurEighthA,    1.25f);
+        pass(psKawaseDown.Get(), blurEighthA,    blurSixteenthA, 1.25f);
+
+        pass(psKawaseUp.Get(),   blurSixteenthA, blurEighthB,    1.25f);
+        pass(psKawaseUp.Get(),   blurEighthB,    blurQuarterB,   1.25f);
+        pass(psKawaseUp.Get(),   blurQuarterA,   blurHalfB,      1.0f);
+    }
+
+    bool setScissorBounds(float x0, float y0, float x1, float y1, const Vec4& clipRect) {
+        if (clipRect.z > 0.0f && clipRect.w > 0.0f) {
+            x0 = std::max(x0, clipRect.x);
+            y0 = std::max(y0, clipRect.y);
+            x1 = std::min(x1, clipRect.x + clipRect.z);
+            y1 = std::min(y1, clipRect.y + clipRect.w);
+        }
+        int sx0 = std::clamp((int)std::floor(x0 * scale), 0, pixelW);
+        int sy0 = std::clamp((int)std::floor(y0 * scale), 0, pixelH);
+        int sx1 = std::clamp((int)std::ceil(x1 * scale), 0, pixelW);
+        int sy1 = std::clamp((int)std::ceil(y1 * scale), 0, pixelH);
+        if (sx1 <= sx0 || sy1 <= sy0) return false;
+        D3D11_RECT rc{sx0, sy0, sx1, sy1};
+        ctx->RSSetScissorRects(1, &rc);
+        return true;
+    }
+
+    void drawUIRectsCulled(const std::vector<UIRectCmdGPU>& rects) {
+        if (rects.empty()) return;
+        ctx->OMSetBlendState(blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetShader(psUIRect.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbUIRect.GetAddressOf());
+        for (const auto& u : rects) {
+            float pad = std::max({u.shadowBlur * 2.1f + std::fabs(u.shadowOffsetY) + 6.0f, u.borderWidth + 5.0f, 6.0f});
+            if (!setScissorBounds(u.x - pad, u.y - pad, u.x + u.w + pad, u.y + u.h + pad, u.clipRect)) continue;
+            updateCB(cbUIRect.Get(), &u, sizeof(u));
+            ctx->Draw(3, 0);
+        }
+        D3D11_RECT full{0, 0, pixelW, pixelH};
+        ctx->RSSetScissorRects(1, &full);
+    }
+
+    void drawGlassCulled(const std::vector<GlassCmdGPU>& cmds,
+                         const RenderTarget2D& sharp, const RenderTarget2D& blurMed, const RenderTarget2D& blurHeavy) {
+        if (cmds.empty()) return;
+        ctx->OMSetBlendState(blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetShader(psGlass.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbGlass.GetAddressOf());
+        ID3D11ShaderResourceView* srvs[3] = {sharp.srv.Get(), blurMed.srv.Get(), blurHeavy.srv.Get()};
+        ctx->PSSetShaderResources(0, 3, srvs);
+        ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+        for (const auto& g : cmds) {
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            uint32_t cnt = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const auto& s = g.shapes[i];
+                float sx = std::max(0.5f, s.scale * s.stretchX);
+                float sy = std::max(0.5f, s.scale * s.stretchY);
+                x0 = std::min(x0, s.cx - s.hx * sx);
+                x1 = std::max(x1, s.cx + s.hx * sx);
+                y0 = std::min(y0, s.cy - s.hy * sy);
+                y1 = std::max(y1, s.cy + s.hy * sy);
+            }
+            float pad = std::max({g.shadowBlur * 2.3f + std::fabs(g.shadowOffsetY) + 10.0f, g.mergeSmoothness + 12.0f, 12.0f});
+            if (!setScissorBounds(x0 - pad, y0 - pad, x1 + pad, y1 + pad, g.clipRect)) continue;
+            updateCB(cbGlass.Get(), &g, sizeof(g));
+            ctx->Draw(3, 0);
+        }
+        D3D11_RECT full{0, 0, pixelW, pixelH};
+        ctx->RSSetScissorRects(1, &full);
+        unbindSRVs();
+    }
+
+    CachedTextRun uploadAtlasBitmap(const uint8_t* alpha, int pw, int ph, float advancePt) {
+        if (atlasX + pw + 2 >= kAtlasSize) {
+            atlasX = 2;
+            atlasY += atlasRowH + 2;
+            atlasRowH = 0;
+        }
+        if (atlasY + ph + 2 >= kAtlasSize) {
+            textCache.clear();
+            atlasX = 2; atlasY = 2; atlasRowH = 0;
+        }
+        D3D11_BOX box{(UINT)atlasX, (UINT)atlasY, 0, (UINT)(atlasX + pw), (UINT)(atlasY + ph), 1};
+        ctx->UpdateSubresource(atlasTex.Get(), 0, &box, alpha, (UINT)pw, 0);
+
+        CachedTextRun run{};
+        run.u0 = (float)atlasX / (float)kAtlasSize;
+        run.v0 = (float)atlasY / (float)kAtlasSize;
+        run.u1 = (float)(atlasX + pw) / (float)kAtlasSize;
+        run.v1 = (float)(atlasY + ph) / (float)kAtlasSize;
+        run.widthPt = (float)pw / scale;
+        run.heightPt = (float)ph / scale;
+        run.advancePt = advancePt;
+
+        atlasX += pw + 2;
+        atlasRowH = std::max(atlasRowH, ph);
+        return run;
+    }
+
+    const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight) {
+        TextRunKey key{text, (int)std::round(sizePt * 10.0f), (uint8_t)weight};
+        auto it = textCache.find(key);
+        if (it != textCache.end()) return it->second;
+
+        // Crisp analytic vector SF Symbol rasterizer (`sf:*`)
+        if (text.size() > 3 && text.compare(0, 3, "sf:") == 0) {
+            std::vector<uint8_t> alpha;
+            int pw = 0, ph = 0;
+            sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, pw, ph);
+            CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)pw / scale);
+            return textCache.emplace(key, run).first->second;
+        }
+
+        // DirectWrite typography rasterization
+        std::wstring wtext = utf8ToWide(text);
+        if (wtext.empty()) {
+            CachedTextRun empty{};
+            return textCache.emplace(key, empty).first->second;
+        }
+
+        DWRITE_FONT_WEIGHT dwWeight = DWRITE_FONT_WEIGHT_REGULAR;
+        switch (weight) {
+            case FontWeight::Regular:  dwWeight = DWRITE_FONT_WEIGHT_REGULAR;   break;
+            case FontWeight::Medium:   dwWeight = DWRITE_FONT_WEIGHT_MEDIUM;    break;
+            case FontWeight::Semibold: dwWeight = DWRITE_FONT_WEIGHT_SEMI_BOLD; break;
+            case FontWeight::Bold:     dwWeight = DWRITE_FONT_WEIGHT_BOLD;      break;
+        }
+
+        ComPtr<IDWriteTextFormat> fmt;
+        dwFactory->CreateTextFormat(uiFontFamily.c_str(), nullptr, dwWeight,
+                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                    sizePt * scale, L"en-us", &fmt);
+        if (!fmt) {
+            CachedTextRun empty{};
+            return textCache.emplace(key, empty).first->second;
+        }
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        ComPtr<IDWriteTextLayout> layout;
+        dwFactory->CreateTextLayout(wtext.c_str(), (UINT32)wtext.size(), fmt.Get(), 4096.0f, 1024.0f, &layout);
+        DWRITE_TEXT_METRICS tm{};
+        DWRITE_OVERHANG_METRICS ohm{};
+        layout->GetMetrics(&tm);
+        layout->GetOverhangMetrics(&ohm);
+
+        int pad = 2;
+        int pw = std::clamp((int)std::ceil(tm.widthIncludingTrailingWhitespace + std::max(0.0f, ohm.right)) + pad * 2, 4, kAtlasSize - 8);
+        int ph = std::clamp((int)std::ceil(tm.height) + pad * 2, 4, 512);
+
+        ComPtr<IDWriteBitmapRenderTarget> rt;
+        dwGdiInterop->CreateBitmapRenderTarget(nullptr, (UINT32)pw, (UINT32)ph, &rt);
+        std::vector<uint8_t> alpha((size_t)pw * ph, 0);
+        if (rt) {
+            rt->SetPixelsPerDip(1.0f);
+            HDC hdc = rt->GetMemoryDC();
+            RECT fillRc{0, 0, pw, ph};
+            FillRect(hdc, &fillRc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            DWriteAtlasTextRenderer tr(dwParams.Get());
+            layout->Draw(rt.Get(), &tr, (FLOAT)pad, (FLOAT)pad);
+
+            HBITMAP hbm = (HBITMAP)GetCurrentObject(hdc, OBJ_BITMAP);
+            DIBSECTION ds{};
+            if (hbm && GetObjectW(hbm, sizeof(ds), &ds) && ds.dsBm.bmBits) {
+                const uint8_t* bits = (const uint8_t*)ds.dsBm.bmBits;
+                int stride = ds.dsBm.bmWidthBytes;
+                bool topDown = (ds.dsBmih.biHeight < 0);
+                for (int y = 0; y < ph; ++y) {
+                    int srcY = topDown ? y : (ph - 1 - y);
+                    const uint8_t* row = bits + (size_t)srcY * stride;
+                    for (int x = 0; x < pw; ++x) {
+                        uint8_t b = row[x * 4 + 0];
+                        uint8_t g = row[x * 4 + 1];
+                        uint8_t r = row[x * 4 + 2];
+                        uint32_t lum = (r * 77u + g * 150u + b * 29u) >> 8;
+                        alpha[(size_t)y * pw + x] = (uint8_t)std::min<uint32_t>(255u, lum);
+                    }
+                }
+            }
+        }
+        CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, tm.widthIncludingTrailingWhitespace / scale);
+        return textCache.emplace(key, run).first->second;
+    }
+
+    void encodeTexts(const std::vector<DrawList::TextCall>& texts, int tier, float vpW, float vpH) {
+        std::vector<const DrawList::TextCall*> filtered;
+        for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
+        if (filtered.empty()) return;
+
+        ctx->OMSetBlendState(blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
+        ctx->IASetInputLayout(textInputLayout.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsText.Get(), nullptr, 0);
+        ctx->PSSetShader(psText.Get(), nullptr, 0);
+        TextUniformsCB tu{vpW, vpH, 0.0f, 0.0f};
+        updateCB(cbText.Get(), &tu, sizeof(tu));
+        ctx->VSSetConstantBuffers(0, 1, cbText.GetAddressOf());
+        ctx->PSSetShaderResources(0, 1, atlasSRV.GetAddressOf());
+        ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+
+        auto flushVerts = [&](const std::vector<TextVertexGPU>& verts) {
+            if (verts.empty()) return;
+            if (verts.size() > vbTextCap) {
+                vbTextCap = std::max<size_t>(verts.size() * 2, 1024);
+                D3D11_BUFFER_DESC bd{};
+                bd.ByteWidth = (UINT)(vbTextCap * sizeof(TextVertexGPU));
+                bd.Usage = D3D11_USAGE_DYNAMIC;
+                bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+                bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                device->CreateBuffer(&bd, nullptr, &vbText);
+            }
+            D3D11_MAPPED_SUBRESOURCE ms{};
+            if (SUCCEEDED(ctx->Map(vbText.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
+                std::memcpy(ms.pData, verts.data(), verts.size() * sizeof(TextVertexGPU));
+                ctx->Unmap(vbText.Get(), 0);
+            }
+            UINT stride = sizeof(TextVertexGPU), offset = 0;
+            ctx->IASetVertexBuffers(0, 1, vbText.GetAddressOf(), &stride, &offset);
+            ctx->Draw((UINT)verts.size(), 0);
+        };
+
+        auto emitGroup = [&](const std::vector<const DrawList::TextCall*>& group, const Vec4& clip) {
+            D3D11_RECT sc{0, 0, pixelW, pixelH};
+            if (clip.z > 0.0f && clip.w > 0.0f) {
+                int sx = std::clamp((int)std::floor(clip.x * scale), 0, pixelW);
+                int sy = std::clamp((int)std::floor(clip.y * scale), 0, pixelH);
+                int ex = std::clamp((int)std::ceil((clip.x + clip.z) * scale), 0, pixelW);
+                int ey = std::clamp((int)std::ceil((clip.y + clip.w) * scale), 0, pixelH);
+                if (ex <= sx || ey <= sy) return;
+                sc = {sx, sy, ex, ey};
+            }
+            ctx->RSSetScissorRects(1, &sc);
+            std::vector<TextVertexGPU> verts;
+            verts.reserve(group.size() * 6);
+            for (const auto* tc : group) {
+                const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
+                float scDraw = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
+                float w = r.widthPt * scDraw;
+                float h = r.heightPt * scDraw;
+                float x0 = tc->x;
+                if (tc->align == 1) x0 -= w * 0.5f;
+                else if (tc->align == 2) x0 -= w;
+                float y0 = tc->y - h * 0.5f;
+                float x1 = x0 + w, y1 = y0 + h;
+                float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
+                verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
+                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
+                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+                verts.push_back({x1, y1, r.u1, r.v1, cr, cg, cb, ca});
+                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
+            }
+            flushVerts(verts);
+        };
+
+        std::vector<const DrawList::TextCall*> unclipped;
+        for (const auto* tc : filtered) {
+            if (tc->clipRect.z <= 0.0f || tc->clipRect.w <= 0.0f) {
+                unclipped.push_back(tc);
+            } else {
+                emitGroup({tc}, tc->clipRect);
+            }
+        }
+        if (!unclipped.empty()) emitGroup(unclipped, {0, 0, 0, 0});
+        D3D11_RECT full{0, 0, pixelW, pixelH};
+        ctx->RSSetScissorRects(1, &full);
+        unbindSRVs();
+    }
+
+    void saveTextureToPNG(ID3D11Texture2D* tex, const std::string& path) {
+        if (!tex) return;
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return;
+        ctx->CopyResource(staging.Get(), tex);
+
+        D3D11_MAPPED_SUBRESOURCE ms{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &ms))) return;
+        int w = (int)td.Width, h = (int)td.Height;
+        std::vector<uint8_t> rgba((size_t)w * h * 4);
+        float maxRGB = 0.0f;
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* srcRow = (const uint16_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
+            uint8_t* dstRow = rgba.data() + (size_t)y * w * 4;
+            for (int x = 0; x < w; ++x) {
+                float r = halfToFloat(srcRow[x * 4 + 0]);
+                float g = halfToFloat(srcRow[x * 4 + 1]);
+                float b = halfToFloat(srcRow[x * 4 + 2]);
+                maxRGB = std::max(maxRGB, std::max(r, std::max(g, b)));
+                dstRow[x * 4 + 0] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 3] = 255;
+            }
+        }
+        ctx->Unmap(staging.Get(), 0);
+        if (std::getenv("LG_LOG_HDR")) {
+            fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), maxRGB);
+        }
+        writeRGBA8PNG(path, w, h, rgba.data());
+    }
+};
+
+MetalRenderer::MetalRenderer() : impl_(new Impl()) {}
+MetalRenderer::~MetalRenderer() { delete impl_; }
+
+bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
+    impl_->hwnd = static_cast<HWND>(nativeWindowHandle);
+    impl_->scale = (scaleFactor > 0.0f) ? scaleFactor : 1.0f;
+
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                   &fl, 1, D3D11_SDK_VERSION, &impl_->device, nullptr, &impl_->ctx);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                               &fl, 1, D3D11_SDK_VERSION, &impl_->device, nullptr, &impl_->ctx);
+    }
+    if (FAILED(hr)) {
+        fprintf(stderr, "D3D11CreateDevice failed (0x%08lx)\n", (unsigned long)hr);
+        return false;
+    }
+
+    // Create DXGI swapchain if windowed (detects Windows HDR automatically)
+    if (impl_->hwnd) {
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(impl_->device.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
+            // Check whether monitor has Windows HDR enabled
+            impl_->hdrSwapchain = false;
+            HMONITOR hmon = MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST);
+            for (UINT oi = 0; ; ++oi) {
+                ComPtr<IDXGIOutput> out;
+                if (FAILED(adapter->EnumOutputs(oi, &out))) break;
+                ComPtr<IDXGIOutput6> out6;
+                if (SUCCEEDED(out.As(&out6))) {
+                    DXGI_OUTPUT_DESC1 od{};
+                    if (SUCCEEDED(out6->GetDesc1(&od)) && od.Monitor == hmon) {
+                        if (od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                            impl_->hdrSwapchain = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            RECT rc{};
+            GetClientRect(impl_->hwnd, &rc);
+            UINT sw = std::max<UINT>(2, (UINT)(rc.right - rc.left));
+            UINT sh = std::max<UINT>(2, (UINT)(rc.bottom - rc.top));
+            DXGI_SWAP_CHAIN_DESC1 sd{};
+            sd.Width = sw;
+            sd.Height = sh;
+            sd.Format = impl_->hdrSwapchain ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            sd.BufferCount = 2;
+            sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+            ComPtr<IDXGISwapChain1> sc1;
+            if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
+                impl_->hdrSwapchain = false;
+                sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
+                    return false;
+                }
+            }
+            factory->MakeWindowAssociation(impl_->hwnd, DXGI_MWA_NO_ALT_ENTER);
+            sc1.As(&impl_->swapchain);
+            if (impl_->hdrSwapchain && impl_->swapchain) {
+                if (FAILED(impl_->swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+                    impl_->hdrSwapchain = false;
+                } else {
+                    impl_->sdrWhiteScale = queryWindowsSdrWhiteScale(impl_->hwnd);
+                }
+            }
+        }
+    }
+
+    // Compile shaders.hlsl
+    std::string hlsl = loadShaderSource();
+    if (hlsl.empty()) {
+        fprintf(stderr, "Failed to find shaders.hlsl\n");
+        return false;
+    }
+    auto compile = [&](const char* entry, const char* target) -> ComPtr<ID3DBlob> {
+        ComPtr<ID3DBlob> blob, err;
+        HRESULT chr = D3DCompile(hlsl.data(), hlsl.size(), "shaders.hlsl", nullptr, nullptr,
+                                 entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+        if (FAILED(chr)) {
+            fprintf(stderr, "HLSL compile error (%s): %s\n", entry,
+                    err ? (const char*)err->GetBufferPointer() : "unknown");
+            return nullptr;
+        }
+        return blob;
+    };
+
+    auto vsFullBlob = compile("fullscreen_vert", "vs_5_0");
+    auto vsTextBlob = compile("text_vert",       "vs_5_0");
+    auto psBgBlob   = compile("backdrop_frag",   "ps_5_0");
+    auto psKdBlob   = compile("kawase_down_frag","ps_5_0");
+    auto psKuBlob   = compile("kawase_up_frag",  "ps_5_0");
+    auto psGlBlob   = compile("glass_frag",      "ps_5_0");
+    auto psUrBlob   = compile("ui_rect_frag",    "ps_5_0");
+    auto psTxBlob   = compile("text_frag",       "ps_5_0");
+    auto psBlBlob   = compile("blit_frag",       "ps_5_0");
+    auto psPrBlob   = compile("present_frag",    "ps_5_0");
+    if (!vsFullBlob || !vsTextBlob || !psBgBlob || !psKdBlob || !psKuBlob ||
+        !psGlBlob || !psUrBlob || !psTxBlob || !psBlBlob || !psPrBlob) {
+        return false;
+    }
+
+    impl_->device->CreateVertexShader(vsFullBlob->GetBufferPointer(), vsFullBlob->GetBufferSize(), nullptr, &impl_->vsFullscreen);
+    impl_->device->CreateVertexShader(vsTextBlob->GetBufferPointer(), vsTextBlob->GetBufferSize(), nullptr, &impl_->vsText);
+    impl_->device->CreatePixelShader(psBgBlob->GetBufferPointer(), psBgBlob->GetBufferSize(), nullptr, &impl_->psBackdrop);
+    impl_->device->CreatePixelShader(psKdBlob->GetBufferPointer(), psKdBlob->GetBufferSize(), nullptr, &impl_->psKawaseDown);
+    impl_->device->CreatePixelShader(psKuBlob->GetBufferPointer(), psKuBlob->GetBufferSize(), nullptr, &impl_->psKawaseUp);
+    impl_->device->CreatePixelShader(psGlBlob->GetBufferPointer(), psGlBlob->GetBufferSize(), nullptr, &impl_->psGlass);
+    impl_->device->CreatePixelShader(psUrBlob->GetBufferPointer(), psUrBlob->GetBufferSize(), nullptr, &impl_->psUIRect);
+    impl_->device->CreatePixelShader(psTxBlob->GetBufferPointer(), psTxBlob->GetBufferSize(), nullptr, &impl_->psText);
+    impl_->device->CreatePixelShader(psBlBlob->GetBufferPointer(), psBlBlob->GetBufferSize(), nullptr, &impl_->psBlit);
+    impl_->device->CreatePixelShader(psPrBlob->GetBufferPointer(), psPrBlob->GetBufferSize(), nullptr, &impl_->psPresent);
+
+    D3D11_INPUT_ELEMENT_DESC ied[3] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    impl_->device->CreateInputLayout(ied, 3, vsTextBlob->GetBufferPointer(), vsTextBlob->GetBufferSize(), &impl_->textInputLayout);
+
+    D3D11_SAMPLER_DESC samp{};
+    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = samp.AddressV = samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    impl_->device->CreateSamplerState(&samp, &impl_->samplerLinear);
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    impl_->device->CreateBlendState(&bd, &impl_->blendAlpha);
+    bd.RenderTarget[0].BlendEnable = FALSE;
+    impl_->device->CreateBlendState(&bd, &impl_->blendOpaque);
+
+    D3D11_RASTERIZER_DESC rd{};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.ScissorEnable = TRUE;
+    impl_->device->CreateRasterizerState(&rd, &impl_->rastScissor);
+    impl_->ctx->RSSetState(impl_->rastScissor.Get());
+
+    impl_->cbBackdrop = impl_->makeCB(sizeof(BackdropUniforms));
+    impl_->cbBlur     = impl_->makeCB(sizeof(BlurParamsCB));
+    impl_->cbGlass    = impl_->makeCB(sizeof(GlassCmdGPU));
+    impl_->cbUIRect   = impl_->makeCB(sizeof(UIRectCmdGPU));
+    impl_->cbText     = impl_->makeCB(sizeof(TextUniformsCB));
+    impl_->cbPresent  = impl_->makeCB(sizeof(PresentParamsCB));
+
+    // Dynamic R8 text/icon atlas
+    D3D11_TEXTURE2D_DESC ad{};
+    ad.Width = Impl::kAtlasSize;
+    ad.Height = Impl::kAtlasSize;
+    ad.MipLevels = 1;
+    ad.ArraySize = 1;
+    ad.Format = DXGI_FORMAT_R8_UNORM;
+    ad.SampleDesc.Count = 1;
+    ad.Usage = D3D11_USAGE_DEFAULT;
+    ad.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    impl_->device->CreateTexture2D(&ad, nullptr, &impl_->atlasTex);
+    impl_->device->CreateShaderResourceView(impl_->atlasTex.Get(), nullptr, &impl_->atlasSRV);
+
+    // DirectWrite setup (prefer Segoe UI Variable Text on Win11, fallback Segoe UI)
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(impl_->dwFactory.GetAddressOf()));
+    if (impl_->dwFactory) {
+        impl_->dwFactory->GetGdiInterop(&impl_->dwGdiInterop);
+        impl_->dwFactory->CreateRenderingParams(&impl_->dwParams);
+        ComPtr<IDWriteFontCollection> sysFonts;
+        if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
+            UINT32 idx = 0; BOOL exists = FALSE;
+            if (SUCCEEDED(sysFonts->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
+                impl_->uiFontFamily = L"Segoe UI Variable Text";
+            }
+        }
+    }
+
+    return true;
+}
+
+void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
+    if (std::fabs(impl_->scale - scaleFactor) > 0.05f && scaleFactor > 0.0f) {
+        impl_->scale = scaleFactor;
+        impl_->textCache.clear();
+        impl_->atlasX = 2; impl_->atlasY = 2; impl_->atlasRowH = 0;
+    }
+    impl_->rebuildTargets(pixelW, pixelH);
+}
+
+bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
+    impl_->pendingCapturePath = path;
+    return true;
+}
+
+float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
+    if (text.empty()) return 0.0f;
+    return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
+}
+
+void MetalRenderer::render(const DrawList& list) {
+    if (!impl_->device || impl_->pixelW < 2 || impl_->pixelH < 2) return;
+    float vpW = list.backdrop.viewportW;
+    float vpH = list.backdrop.viewportH;
+    impl_->ctx->RSSetState(impl_->rastScissor.Get());
+
+    // --- PASS 1: Backdrop + Base Content -> sceneTex ---
+    {
+        impl_->unbindSRVs();
+        ID3D11RenderTargetView* rtv = impl_->sceneTex.rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        impl_->updateCB(impl_->cbBackdrop.Get(), &list.backdrop, sizeof(list.backdrop));
+        impl_->ctx->IASetInputLayout(nullptr);
+        impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
+        impl_->ctx->PSSetShader(impl_->psBackdrop.Get(), nullptr, 0);
+        impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbBackdrop.GetAddressOf());
+        impl_->ctx->Draw(3, 0);
+
+        impl_->drawUIRectsCulled(list.backdropRects);
+        impl_->encodeTexts(list.texts, 0, vpW, vpH);
+    }
+
+    // --- PASS 2: Multi-layer Main Liquid Glass + Main UI ---
+    auto mainLayers = splitIntoDepthLayers(list.glassMain);
+    RenderTarget2D* curRT = &impl_->midSceneTex;
+    if (mainLayers.empty()) {
+        impl_->blitTex(impl_->sceneTex.srv.Get(), impl_->midSceneTex.rtv.Get(), impl_->pixelW, impl_->pixelH);
+        ID3D11RenderTargetView* rtv = impl_->midSceneTex.rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        impl_->drawUIRectsCulled(list.uiMainRects);
+        impl_->encodeTexts(list.texts, 1, vpW, vpH);
+    } else {
+        RenderTarget2D* srcRT = &impl_->sceneTex;
+        for (size_t li = 0; li < mainLayers.size(); ++li) {
+            bool isLast = (li + 1 == mainLayers.size());
+            impl_->runBlurPyramid(*srcRT);
+            RenderTarget2D* dstRT = (srcRT == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex;
+            impl_->blitTex(srcRT->srv.Get(), dstRT->rtv.Get(), impl_->pixelW, impl_->pixelH);
+            ID3D11RenderTargetView* rtv = dstRT->rtv.Get();
+            impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
+            if (isLast) {
+                impl_->drawUIRectsCulled(list.uiMainRects);
+                impl_->encodeTexts(list.texts, 1, vpW, vpH);
+            }
+            srcRT = dstRT;
+        }
+        curRT = srcRT;
+    }
+
+    // --- PASS 2.5: Chrome Blur Layer ---
+    RenderTarget2D* overlaySrc = curRT;
+    if (!list.glassChrome.empty()) {
+        impl_->runBlurPyramid(*curRT);
+        RenderTarget2D* dstRT = (curRT == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex;
+        impl_->blitTex(curRT->srv.Get(), dstRT->rtv.Get(), impl_->pixelW, impl_->pixelH);
+        ID3D11RenderTargetView* rtv = dstRT->rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        impl_->drawGlassCulled(list.glassChrome, *curRT, impl_->blurHalfB, impl_->blurQuarterB);
+        overlaySrc = dstRT;
+    }
+
+    // --- PASS 3: Multi-layer Overlay Glass + Overlay UI ---
+    bool hasTopLens = !list.glassTopLens.empty();
+    RenderTarget2D* pass3Target = hasTopLens ? &impl_->sceneTex : &impl_->finalTex;
+    auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
+    if (ovLayers.empty()) {
+        impl_->blitTex(overlaySrc->srv.Get(), pass3Target->rtv.Get(), impl_->pixelW, impl_->pixelH);
+        ID3D11RenderTargetView* rtv = pass3Target->rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        impl_->drawUIRectsCulled(list.uiOverlayRects);
+        impl_->encodeTexts(list.texts, 2, vpW, vpH);
+    } else {
+        RenderTarget2D* ovSrc = overlaySrc;
+        for (size_t li = 0; li < ovLayers.size(); ++li) {
+            bool isLast = (li + 1 == ovLayers.size());
+            impl_->runBlurPyramid(*ovSrc);
+            RenderTarget2D* ovDst = isLast
+                ? pass3Target
+                : ((ovSrc == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex);
+            impl_->blitTex(ovSrc->srv.Get(), ovDst->rtv.Get(), impl_->pixelW, impl_->pixelH);
+            ID3D11RenderTargetView* rtv = ovDst->rtv.Get();
+            impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            impl_->drawGlassCulled(ovLayers[li], *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
+            if (isLast) {
+                impl_->drawUIRectsCulled(list.uiOverlayRects);
+                impl_->encodeTexts(list.texts, 2, vpW, vpH);
+            }
+            ovSrc = ovDst;
+        }
+    }
+
+    // --- PASS 4: Top Lens -> finalTex ---
+    if (hasTopLens) {
+        impl_->runBlurPyramid(impl_->sceneTex);
+        impl_->blitTex(impl_->sceneTex.srv.Get(), impl_->finalTex.rtv.Get(), impl_->pixelW, impl_->pixelH);
+        ID3D11RenderTargetView* rtv = impl_->finalTex.rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        impl_->drawGlassCulled(list.glassTopLens, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB);
+    }
+
+    // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---
+    if (impl_->swapchain && impl_->backbufferRTV) {
+        impl_->unbindSRVs();
+        ID3D11RenderTargetView* bbRtv = impl_->backbufferRTV.Get();
+        impl_->ctx->OMSetRenderTargets(1, &bbRtv, nullptr);
+        impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+        PresentParamsCB pp{impl_->hdrSwapchain ? 1.0f : 0.0f, impl_->sdrWhiteScale, 0.0f, 0.0f};
+        impl_->updateCB(impl_->cbPresent.Get(), &pp, sizeof(pp));
+        impl_->ctx->IASetInputLayout(nullptr);
+        impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
+        impl_->ctx->PSSetShader(impl_->psPresent.Get(), nullptr, 0);
+        impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbPresent.GetAddressOf());
+        ID3D11ShaderResourceView* finalSRV = impl_->finalTex.srv.Get();
+        impl_->ctx->PSSetShaderResources(0, 1, &finalSRV);
+        impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
+        impl_->ctx->Draw(3, 0);
+        impl_->unbindSRVs();
+        impl_->swapchain->Present(1, 0);
+    }
+
+    if (!impl_->pendingCapturePath.empty()) {
+        impl_->saveTextureToPNG(impl_->finalTex.tex.Get(), impl_->pendingCapturePath);
+        impl_->pendingCapturePath.clear();
+    }
+}
+
+} // namespace lg
+#endif

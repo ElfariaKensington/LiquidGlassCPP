@@ -1,0 +1,812 @@
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+
+#include "renderer.hpp"
+#include <unordered_map>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace lg {
+
+namespace {
+
+void glassCmdBounds(const GlassCmdGPU& g, float& x0, float& y0, float& x1, float& y1) {
+    x0 = 1e9f; y0 = 1e9f; x1 = -1e9f; y1 = -1e9f;
+    uint32_t n = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
+    if (n == 0) { x0 = y0 = x1 = y1 = 0.0f; return; }
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& s = g.shapes[i];
+        float hw = s.hx * std::max(s.scale, 1.0f) * std::max(s.stretchX, 1.0f);
+        float hh = s.hy * std::max(s.scale, 1.0f) * std::max(s.stretchY, 1.0f);
+        x0 = std::min(x0, s.cx - hw);
+        y0 = std::min(y0, s.cy - hh);
+        x1 = std::max(x1, s.cx + hw);
+        y1 = std::max(y1, s.cy + hh);
+    }
+}
+
+bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
+    float ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
+    glassCmdBounds(a, ax0, ay0, ax1, ay1);
+    glassCmdBounds(b, bx0, by0, bx1, by1);
+    return (ax0 < bx1 + 2.0f) && (ax1 + 2.0f > bx0) &&
+           (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
+}
+
+// Splits a glass command list into sequential non-overlapping depth layers
+// so any glass drawn over another glass refracts strictly 1 layer underneath.
+std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(const std::vector<GlassCmdGPU>& cmds) {
+    std::vector<std::vector<GlassCmdGPU>> layers;
+    for (const auto& cmd : cmds) {
+        if (layers.empty()) {
+            layers.push_back({cmd});
+            continue;
+        }
+        bool overlapsCurrent = false;
+        for (const auto& prev : layers.back()) {
+            if (glassBoundsOverlap(prev, cmd)) {
+                overlapsCurrent = true;
+                break;
+            }
+        }
+        if (overlapsCurrent) {
+            layers.push_back({cmd});
+        } else {
+            layers.back().push_back(cmd);
+        }
+    }
+    return layers;
+}
+
+} // namespace
+
+struct TextRunKey {
+    std::string text;
+    int size10; // sizePt * 10
+    uint8_t weight;
+    bool operator==(const TextRunKey& o) const {
+        return size10 == o.size10 && weight == o.weight && text == o.text;
+    }
+};
+
+struct TextRunKeyHash {
+    size_t operator()(const TextRunKey& k) const {
+        size_t h = std::hash<std::string>{}(k.text);
+        h ^= (size_t)k.size10 * 2654435761u + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= (size_t)k.weight * 1315423911u;
+        return h;
+    }
+};
+
+struct CachedTextRun {
+    float u0, v0, u1, v1;
+    float wPt, hPt;
+    float baselineOffsetPt;
+};
+
+struct BlurParamsGPU {
+    float texelW, texelH;
+    float offset;
+    float pad0;
+};
+
+struct TextUniformsGPU {
+    float viewportW;
+    float viewportH;
+};
+
+struct MetalRenderer::Impl {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    CAMetalLayer* layer = nil;
+
+    id<MTLRenderPipelineState> pipeBackdrop = nil;
+    id<MTLRenderPipelineState> pipeKawaseDown = nil;
+    id<MTLRenderPipelineState> pipeKawaseUp = nil;
+    id<MTLRenderPipelineState> pipeGlass = nil;
+    id<MTLRenderPipelineState> pipeUIRect = nil;
+    id<MTLRenderPipelineState> pipeText = nil;
+    id<MTLRenderPipelineState> pipeBlit = nil;
+
+    // Offscreen textures for multi-tier 1-layer-behind optical compositing + 4-level Kawase blur pyramid
+    id<MTLTexture> sceneTex = nil;
+    id<MTLTexture> midSceneTex = nil;
+    id<MTLTexture> chromeSceneTex = nil;
+    id<MTLTexture> blurHalfA = nil;
+    id<MTLTexture> blurHalfB = nil;
+    id<MTLTexture> blurQuarterA = nil;
+    id<MTLTexture> blurQuarterB = nil;
+    id<MTLTexture> blurEighthA = nil;
+    id<MTLTexture> blurEighthB = nil;
+    id<MTLTexture> blurSixteenthA = nil;
+    id<MTLTexture> blurSixteenthB = nil;
+
+    // Dynamic 2x Retina CoreText atlas
+    static constexpr int kAtlasSize = 2048;
+    id<MTLTexture> textAtlas = nil;
+    int atlasPenX = 2;
+    int atlasPenY = 2;
+    int atlasRowH = 0;
+    std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
+
+    int pixelW = 0;
+    int pixelH = 0;
+    float scale = 2.0f;
+
+    std::string pendingCapturePath;
+
+    id<MTLTexture> makeTexture(int w, int h, MTLPixelFormat fmt = MTLPixelFormatRGBA16Float) {
+        w = std::max(1, w);
+        h = std::max(1, h);
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                        width:w
+                                                                                       height:h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        return [device newTextureWithDescriptor:desc];
+    }
+
+    void rebuildTargets(int pw, int ph) {
+        pixelW = std::max(2, pw);
+        pixelH = std::max(2, ph);
+        sceneTex       = makeTexture(pixelW, pixelH);
+        midSceneTex    = makeTexture(pixelW, pixelH);
+        chromeSceneTex = makeTexture(pixelW, pixelH);
+        blurHalfA      = makeTexture(pixelW / 2, pixelH / 2);
+        blurHalfB      = makeTexture(pixelW / 2, pixelH / 2);
+        blurQuarterA   = makeTexture(pixelW / 4, pixelH / 4);
+        blurQuarterB   = makeTexture(pixelW / 4, pixelH / 4);
+        blurEighthA    = makeTexture(pixelW / 8, pixelH / 8);
+        blurEighthB    = makeTexture(pixelW / 8, pixelH / 8);
+        blurSixteenthA = makeTexture(pixelW / 16, pixelH / 16);
+        blurSixteenthB = makeTexture(pixelW / 16, pixelH / 16);
+    }
+
+    const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight) {
+        TextRunKey key{text, (int)std::round(sizePt * 10.0f), (uint8_t)weight};
+        auto it = textCache.find(key);
+        if (it != textCache.end()) return it->second;
+
+        NSFontWeight nsWeight = NSFontWeightRegular;
+        switch (weight) {
+            case FontWeight::Regular:  nsWeight = NSFontWeightRegular;  break;
+            case FontWeight::Medium:   nsWeight = NSFontWeightMedium;   break;
+            case FontWeight::Semibold: nsWeight = NSFontWeightSemibold; break;
+            case FontWeight::Bold:     nsWeight = NSFontWeightBold;     break;
+        }
+
+        // Support crisp 2x Retina SF Symbols via "sf:<symbol.name>"
+        if (text.rfind("sf:", 0) == 0) {
+            NSString* symName = [NSString stringWithUTF8String:text.c_str() + 3];
+            NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:sizePt weight:nsWeight];
+            NSImage* img = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+            if (img) {
+                NSSize sz = img.size;
+                float padPt = 2.0f;
+                int wPx = std::max(2, (int)std::ceil((sz.width + padPt * 2.0) * scale));
+                int hPx = std::max(2, (int)std::ceil((sz.height + padPt * 2.0) * scale));
+                if (atlasPenX + wPx + 2 >= kAtlasSize) { atlasPenX = 2; atlasPenY += atlasRowH + 2; atlasRowH = 0; }
+                if (atlasPenY + hPx + 2 >= kAtlasSize) { textCache.clear(); atlasPenX = 2; atlasPenY = 2; atlasRowH = 0; }
+
+                std::vector<uint8_t> rgba((size_t)wPx * hPx * 4, 0);
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx * 4, cs,
+                                                         (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+                CGContextScaleCTM(ctx, scale, scale);
+                NSGraphicsContext* prev = [NSGraphicsContext currentContext];
+                [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO]];
+                [img drawInRect:NSMakeRect(padPt, padPt, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+                [NSGraphicsContext setCurrentContext:prev];
+                CGContextRelease(ctx);
+                CGColorSpaceRelease(cs);
+
+                std::vector<uint8_t> alpha((size_t)wPx * hPx, 0);
+                for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = rgba[i * 4 + 3];
+                [textAtlas replaceRegion:MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx) mipmapLevel:0 withBytes:alpha.data() bytesPerRow:wPx];
+
+                CachedTextRun run{};
+                run.u0 = (float)atlasPenX / kAtlasSize;
+                run.v0 = (float)atlasPenY / kAtlasSize;
+                run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
+                run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
+                run.wPt = wPx / scale;
+                run.hPt = hPx / scale;
+                run.baselineOffsetPt = run.hPt * 0.5f;
+                atlasPenX += wPx + 2;
+                atlasRowH = std::max(atlasRowH, hPx);
+                auto [insIt, _] = textCache.emplace(std::move(key), run);
+                return insIt->second;
+            }
+        }
+
+        NSFont* font = [NSFont systemFontOfSize:sizePt weight:nsWeight];
+        NSString* str = [NSString stringWithUTF8String:text.c_str()];
+        if (!str) str = @"";
+        NSDictionary* attrs = @{
+            NSFontAttributeName: font,
+            NSForegroundColorAttributeName: [NSColor whiteColor]
+        };
+        NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
+        CGFloat ascent = 0, descent = 0, leading = 0;
+        double widthPt = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+        float padPt = 2.0f;
+        int wPx = std::max(2, (int)std::ceil((widthPt + padPt * 2.0) * scale));
+        int hPx = std::max(2, (int)std::ceil((ascent + descent + padPt * 2.0) * scale));
+        wPx = std::min(wPx, kAtlasSize - 4);
+        hPx = std::min(hPx, kAtlasSize - 4);
+
+        if (atlasPenX + wPx + 2 >= kAtlasSize) {
+            atlasPenX = 2;
+            atlasPenY += atlasRowH + 2;
+            atlasRowH = 0;
+        }
+        if (atlasPenY + hPx + 2 >= kAtlasSize) {
+            // Reset atlas if full
+            textCache.clear();
+            atlasPenX = 2;
+            atlasPenY = 2;
+            atlasRowH = 0;
+        }
+
+        std::vector<uint8_t> pixels((size_t)wPx * hPx, 0);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(pixels.data(), wPx, hPx, 8, wPx, gray, kCGImageAlphaNone);
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetAllowsFontSmoothing(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, true);
+        CGContextScaleCTM(ctx, scale, scale);
+        CGContextSetTextPosition(ctx, padPt, descent + padPt);
+        CTLineDraw(line, ctx);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(gray);
+        CFRelease(line);
+
+        MTLRegion region = MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx);
+        [textAtlas replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:wPx];
+
+        CachedTextRun run{};
+        run.u0 = (float)atlasPenX / kAtlasSize;
+        run.v0 = (float)atlasPenY / kAtlasSize;
+        run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
+        run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
+        run.wPt = wPx / scale;
+        run.hPt = hPx / scale;
+        run.baselineOffsetPt = (float)(ascent + padPt);
+
+        atlasPenX += wPx + 2;
+        atlasRowH = std::max(atlasRowH, hPx);
+
+        auto [insIt, _] = textCache.emplace(std::move(key), run);
+        return insIt->second;
+    }
+
+    void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex) {
+        auto encodePass = [&](id<MTLTexture> dst, id<MTLTexture> src, id<MTLRenderPipelineState> pipe, float offset) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = dst;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:pipe];
+            [enc setFragmentTexture:src atIndex:0];
+            BlurParamsGPU bp{1.0f / (float)src.width, 1.0f / (float)src.height, offset, 0.0f};
+            [enc setFragmentBytes:&bp length:sizeof(bp) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+        };
+
+        // 1. Half-res blur (~6pt radius: Regular-Small toolbar pills & Clear)
+        encodePass(blurHalfA, sourceTex, pipeKawaseDown, 1.5f);
+        encodePass(blurHalfB, blurHalfA, pipeKawaseUp,   1.5f);
+
+        // 2. Deep 4-level Kawase pyramid (~28-30pt radius: Regular-Large, Menus, Sidebar)
+        encodePass(blurQuarterA,   blurHalfB,      pipeKawaseDown, 1.8f);
+        encodePass(blurEighthA,    blurQuarterA,   pipeKawaseDown, 2.0f);
+        encodePass(blurSixteenthA, blurEighthA,    pipeKawaseDown, 2.0f);
+        encodePass(blurSixteenthB, blurSixteenthA, pipeKawaseUp,   2.0f);
+        encodePass(blurEighthB,    blurSixteenthB, pipeKawaseUp,   2.0f);
+        encodePass(blurQuarterB,   blurEighthB,    pipeKawaseUp,   2.0f);
+    }
+
+    void encodeTexts(id<MTLRenderCommandEncoder> enc,
+                     const std::vector<DrawList::TextCall>& calls,
+                     int tier, float vpW, float vpH) {
+        bool bound = false;
+        TextUniformsGPU tu{vpW, vpH};
+        for (const auto& tc : calls) {
+            if (tc.tier != tier || tc.text.empty()) continue;
+            const CachedTextRun& run = getOrRasterizeText(tc.text, tc.sizePt, tc.weight);
+            float ds = tc.drawScale > 0.01f ? tc.drawScale : 1.0f;
+            float wPt = run.wPt * ds;
+            float hPt = run.hPt * ds;
+            float x0 = tc.x;
+            if (tc.align == 1) x0 -= wPt * 0.5f;
+            else if (tc.align == 2) x0 -= wPt;
+            float y0 = tc.y - hPt * 0.5f;
+            if (std::fabs(ds - 1.0f) < 0.001f) {
+                x0 = std::round(x0 * scale) / scale;
+                y0 = std::round(y0 * scale) / scale;
+            }
+            float x1 = x0 + wPt;
+            float y1 = y0 + hPt;
+            if (x1 < 0.0f || x0 > vpW || y1 < 0.0f || y0 > vpH) continue;
+
+            if (tc.clipRect.z > 0.0f && tc.clipRect.w > 0.0f) {
+                if (x1 < tc.clipRect.x || x0 > tc.clipRect.x + tc.clipRect.z ||
+                    y1 < tc.clipRect.y || y0 > tc.clipRect.y + tc.clipRect.w) continue;
+                MTLScissorRect sc;
+                sc.x = (NSUInteger)std::max(0.0f, tc.clipRect.x * scale);
+                sc.y = (NSUInteger)std::max(0.0f, tc.clipRect.y * scale);
+                sc.width  = (NSUInteger)std::min((float)pixelW - sc.x, tc.clipRect.z * scale);
+                sc.height = (NSUInteger)std::min((float)pixelH - sc.y, tc.clipRect.w * scale);
+                if (sc.width == 0 || sc.height == 0) continue;
+                [enc setScissorRect:sc];
+            } else {
+                MTLScissorRect full{0, 0, (NSUInteger)pixelW, (NSUInteger)pixelH};
+                [enc setScissorRect:full];
+            }
+
+            if (!bound) {
+                [enc setRenderPipelineState:pipeText];
+                [enc setVertexBytes:&tu length:sizeof(tu) atIndex:1];
+                [enc setFragmentTexture:textAtlas atIndex:0];
+                bound = true;
+            }
+            TextVertexGPU q[6] = {
+                {x0, y0, run.u0, run.v0, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+                {x1, y0, run.u1, run.v0, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+                {x0, y1, run.u0, run.v1, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+                {x1, y0, run.u1, run.v0, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+                {x1, y1, run.u1, run.v1, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+                {x0, y1, run.u0, run.v1, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
+            };
+            [enc setVertexBytes:q length:sizeof(q) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+        MTLScissorRect full{0, 0, (NSUInteger)pixelW, (NSUInteger)pixelH};
+        [enc setScissorRect:full];
+    }
+
+    bool setScissorBounds(id<MTLRenderCommandEncoder> enc, float x0, float y0, float x1, float y1, Vec4 clip) {
+        if (clip.z > 0.0f && clip.w > 0.0f) {
+            x0 = std::max(x0, clip.x);
+            y0 = std::max(y0, clip.y);
+            x1 = std::min(x1, clip.x + clip.z);
+            y1 = std::min(y1, clip.y + clip.w);
+        }
+        int px0 = std::max(0, (int)std::floor(x0 * scale));
+        int py0 = std::max(0, (int)std::floor(y0 * scale));
+        int px1 = std::min(pixelW, (int)std::ceil(x1 * scale));
+        int py1 = std::min(pixelH, (int)std::ceil(y1 * scale));
+        if (px1 <= px0 || py1 <= py0) return false;
+        MTLScissorRect sc{(NSUInteger)px0, (NSUInteger)py0, (NSUInteger)(px1 - px0), (NSUInteger)(py1 - py0)};
+        [enc setScissorRect:sc];
+        return true;
+    }
+
+    void drawUIRectsCulled(id<MTLRenderCommandEncoder> enc, const std::vector<UIRectCmdGPU>& rects) {
+        if (rects.empty()) return;
+        [enc setRenderPipelineState:pipeUIRect];
+        for (const auto& r : rects) {
+            float pad = std::max(r.shadowBlur * 2.2f + std::fabs(r.shadowOffsetY) + r.borderWidth + 6.0f, 6.0f);
+            if (!setScissorBounds(enc, r.x - pad, r.y - pad, r.x + r.w + pad, r.y + r.h + pad, r.clipRect)) continue;
+            [enc setFragmentBytes:&r length:sizeof(r) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        MTLScissorRect full{0, 0, (NSUInteger)pixelW, (NSUInteger)pixelH};
+        [enc setScissorRect:full];
+    }
+
+    void drawGlassCulled(id<MTLRenderCommandEncoder> enc, const std::vector<GlassCmdGPU>& cmds,
+                         id<MTLTexture> sharp, id<MTLTexture> blurMed, id<MTLTexture> blurHeavy) {
+        if (cmds.empty()) return;
+        [enc setRenderPipelineState:pipeGlass];
+        [enc setFragmentTexture:sharp atIndex:0];
+        [enc setFragmentTexture:blurMed atIndex:1];
+        [enc setFragmentTexture:blurHeavy atIndex:2];
+        for (const auto& g : cmds) {
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            uint32_t cnt = std::min(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const auto& s = g.shapes[i];
+                float sx = std::max(0.5f, s.scale * s.stretchX);
+                float sy = std::max(0.5f, s.scale * s.stretchY);
+                x0 = std::min(x0, s.cx - s.hx * sx);
+                x1 = std::max(x1, s.cx + s.hx * sx);
+                y0 = std::min(y0, s.cy - s.hy * sy);
+                y1 = std::max(y1, s.cy + s.hy * sy);
+            }
+            float pad = std::max({g.shadowBlur * 2.3f + std::fabs(g.shadowOffsetY) + 10.0f, g.mergeSmoothness + 12.0f, 12.0f});
+            if (!setScissorBounds(enc, x0 - pad, y0 - pad, x1 + pad, y1 + pad, g.clipRect)) continue;
+            [enc setFragmentBytes:&g length:sizeof(g) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        MTLScissorRect full{0, 0, (NSUInteger)pixelW, (NSUInteger)pixelH};
+        [enc setScissorRect:full];
+    }
+
+    static float halfToFloat(uint16_t h) {
+        uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+        uint32_t exp  = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x03FFu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) {
+                bits = sign;
+            } else {
+                exp = 127 - 14;
+                while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+                mant &= 0x03FFu;
+                bits = sign | (exp << 23) | (mant << 13);
+            }
+        } else if (exp == 31) {
+            bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
+
+    void saveTextureToPNG(id<MTLTexture> tex, const std::string& path) {
+        int w = (int)tex.width;
+        int h = (int)tex.height;
+        std::vector<uint8_t> rgba((size_t)w * h * 4);
+        float maxRGB = 0.0f;
+        if (tex.pixelFormat == MTLPixelFormatRGBA16Float) {
+            std::vector<uint16_t> fp16((size_t)w * h * 4);
+            [tex getBytes:fp16.data() bytesPerRow:(NSUInteger)w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            for (size_t i = 0; i < (size_t)w * h * 4; i += 4) {
+                float r = halfToFloat(fp16[i + 0]);
+                float g = halfToFloat(fp16[i + 1]);
+                float b = halfToFloat(fp16[i + 2]);
+                maxRGB = std::max(maxRGB, std::max(r, std::max(g, b)));
+                rgba[i + 0] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
+                rgba[i + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
+                rgba[i + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
+                rgba[i + 3] = 255;
+            }
+            if (std::getenv("LG_LOG_HDR")) {
+                fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), maxRGB);
+            }
+        } else {
+            [tex getBytes:rgba.data() bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            // Convert BGRA -> RGBA
+            for (size_t i = 0; i < rgba.size(); i += 4) {
+                std::swap(rgba[i], rgba[i + 2]);
+                rgba[i + 3] = 255;
+            }
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, cs,
+                                                 (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+        CGImageRef cg = CGBitmapContextCreateImage(ctx);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                                    (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+        if (dst) {
+            CGImageDestinationAddImage(dst, cg, NULL);
+            CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+        }
+        CGImageRelease(cg);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+    }
+};
+
+MetalRenderer::MetalRenderer() : impl_(new Impl()) {}
+MetalRenderer::~MetalRenderer() { delete impl_; }
+
+bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
+    impl_->device = MTLCreateSystemDefaultDevice();
+    if (!impl_->device) return false;
+    impl_->queue = [impl_->device newCommandQueue];
+    impl_->layer = (__bridge CAMetalLayer*)caMetalLayer;
+    impl_->layer.device = impl_->device;
+    impl_->layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    impl_->layer.wantsExtendedDynamicRangeContent = YES;
+    if (CGColorSpaceRef extCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)) {
+        impl_->layer.colorspace = extCS;
+        CGColorSpaceRelease(extCS);
+    }
+    impl_->layer.maximumDrawableCount = 3;
+    impl_->layer.displaySyncEnabled = YES;
+    impl_->layer.framebufferOnly = NO; // allows clean readback for metrology captures
+    impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
+
+    // Load shaders.metal from app bundle Resources, alongside executable, or repo src/
+    NSString* execDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+    NSString* bundleRes = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metal"];
+    NSMutableArray<NSString*>* candidates = [NSMutableArray array];
+    if (bundleRes) [candidates addObject:bundleRes];
+    [candidates addObjectsFromArray:@[
+        [execDir stringByAppendingPathComponent:@"shaders.metal"],
+        [execDir stringByAppendingPathComponent:@"../Resources/shaders.metal"],
+        [execDir stringByAppendingPathComponent:@"../src/shaders.metal"],
+        [execDir stringByAppendingPathComponent:@"src/shaders.metal"],
+        @"src/shaders.metal"
+    ]];
+    NSString* src = nil;
+    for (NSString* p in candidates) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            src = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+            if (src) break;
+        }
+    }
+    if (!src) {
+        fprintf(stderr, "Failed to find shaders.metal\n");
+        return false;
+    }
+
+    NSError* err = nil;
+    id<MTLLibrary> lib = [impl_->device newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "Metal shader compile error: %s\n", [[err localizedDescription] UTF8String]);
+        return false;
+    }
+
+    auto makePipe = [&](NSString* vfn, NSString* ffn, bool alphaBlend, MTLVertexDescriptor* vdesc = nil) -> id<MTLRenderPipelineState> {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:vfn];
+        d.fragmentFunction = [lib newFunctionWithName:ffn];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        if (vdesc) d.vertexDescriptor = vdesc;
+        if (alphaBlend) {
+            d.colorAttachments[0].blendingEnabled = YES;
+            d.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            d.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+            d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
+        NSError* pe = nil;
+        id<MTLRenderPipelineState> p = [impl_->device newRenderPipelineStateWithDescriptor:d error:&pe];
+        if (!p) fprintf(stderr, "Pipeline error (%s): %s\n", [ffn UTF8String], [[pe localizedDescription] UTF8String]);
+        return p;
+    };
+
+    impl_->pipeBackdrop   = makePipe(@"fullscreen_vert", @"backdrop_frag", false);
+    impl_->pipeKawaseDown = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
+    impl_->pipeKawaseUp   = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
+    impl_->pipeGlass      = makePipe(@"fullscreen_vert", @"glass_frag", true);
+    impl_->pipeUIRect     = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
+
+    // Simple passthrough blit using kawase_down with offset 0? Better: tiny inline blit shader
+    NSString* blitSrc =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct Out { float4 pos [[position]]; float2 uv; };\n"
+         "vertex Out bvert(uint id [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; Out o; o.pos=float4(p[id],0,1); o.uv=float2(p[id].x*0.5+0.5,0.5-p[id].y*0.5); return o; }\n"
+         "fragment float4 bfrag(Out in [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return t.sample(s, in.uv); }\n";
+    id<MTLLibrary> blitLib = [impl_->device newLibraryWithSource:blitSrc options:nil error:nil];
+    {
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [blitLib newFunctionWithName:@"bvert"];
+        d.fragmentFunction = [blitLib newFunctionWithName:@"bfrag"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        impl_->pipeBlit = [impl_->device newRenderPipelineStateWithDescriptor:d error:nil];
+    }
+
+    MTLVertexDescriptor* tvd = [[MTLVertexDescriptor alloc] init];
+    tvd.attributes[0].format = MTLVertexFormatFloat2;
+    tvd.attributes[0].offset = 0;
+    tvd.attributes[0].bufferIndex = 0;
+    tvd.attributes[1].format = MTLVertexFormatFloat2;
+    tvd.attributes[1].offset = 8;
+    tvd.attributes[1].bufferIndex = 0;
+    tvd.attributes[2].format = MTLVertexFormatFloat4;
+    tvd.attributes[2].offset = 16;
+    tvd.attributes[2].bufferIndex = 0;
+    tvd.layouts[0].stride = sizeof(TextVertexGPU);
+    impl_->pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
+
+    MTLTextureDescriptor* ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                  width:Impl::kAtlasSize
+                                                                                 height:Impl::kAtlasSize
+                                                                              mipmapped:NO];
+    ad.usage = MTLTextureUsageShaderRead;
+    ad.storageMode = MTLStorageModeShared;
+    impl_->textAtlas = [impl_->device newTextureWithDescriptor:ad];
+
+    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeUIRect && impl_->pipeText;
+}
+
+void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
+    impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
+    impl_->layer.drawableSize = CGSizeMake(pixelW, pixelH);
+    impl_->rebuildTargets(pixelW, pixelH);
+}
+
+float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
+    if (text.empty()) return 0.0f;
+    const CachedTextRun& r = impl_->getOrRasterizeText(text, sizePt, weight);
+    return std::max(0.0f, r.wPt - 4.0f);
+}
+
+bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
+    impl_->pendingCapturePath = path;
+    return true;
+}
+
+void MetalRenderer::render(const DrawList& list) {
+    @autoreleasepool {
+        if (!impl_->sceneTex) return;
+        id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
+        if (!drawable) return;
+
+        float vpW = list.backdrop.viewportW;
+        float vpH = list.backdrop.viewportH;
+
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+
+        // --- PASS 1: Backdrop + Scrolled Content -> sceneTex ---
+        {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = impl_->sceneTex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+            [enc setRenderPipelineState:impl_->pipeBackdrop];
+            [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            impl_->drawUIRectsCulled(enc, list.backdropRects);
+            impl_->encodeTexts(enc, list.texts, 0, vpW, vpH);
+            [enc endEncoding];
+        }
+
+        // --- PASS 2: Multi-layer Main Liquid Glass (each overlapping layer refracts strictly 1 layer underneath) + Main UI ---
+        auto mainLayers = splitIntoDepthLayers(list.glassMain);
+        id<MTLTexture> curTex = impl_->midSceneTex;
+        if (mainLayers.empty()) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = impl_->midSceneTex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+            [enc setRenderPipelineState:impl_->pipeBlit];
+            [enc setFragmentTexture:impl_->sceneTex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            impl_->drawUIRectsCulled(enc, list.uiMainRects);
+            impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
+            [enc endEncoding];
+            curTex = impl_->midSceneTex;
+        } else {
+            id<MTLTexture> srcTex = impl_->sceneTex;
+            for (size_t li = 0; li < mainLayers.size(); ++li) {
+                bool isLast = (li + 1 == mainLayers.size());
+                impl_->runBlurPyramid(cb, srcTex);
+                id<MTLTexture> dstTex = (srcTex == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex;
+
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dstTex;
+                rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+                [enc setRenderPipelineState:impl_->pipeBlit];
+                [enc setFragmentTexture:srcTex atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+                impl_->drawGlassCulled(enc, mainLayers[li], srcTex, impl_->blurHalfB, impl_->blurQuarterB);
+                if (isLast) {
+                    impl_->drawUIRectsCulled(enc, list.uiMainRects);
+                    impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
+                }
+                [enc endEncoding];
+                srcTex = dstTex;
+            }
+            curTex = srcTex;
+        }
+
+        // --- PASS 2.5: Chrome Blur Layer (Docked Sidebar) ---
+        id<MTLTexture> overlaySourceTex = curTex;
+        if (!list.glassChrome.empty()) {
+            impl_->runBlurPyramid(cb, curTex);
+            id<MTLTexture> dstTex = (curTex == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex;
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = dstTex;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+            [enc setRenderPipelineState:impl_->pipeBlit];
+            [enc setFragmentTexture:curTex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            impl_->drawGlassCulled(enc, list.glassChrome, curTex, impl_->blurHalfB, impl_->blurQuarterB);
+            [enc endEncoding];
+            overlaySourceTex = dstTex;
+        }
+
+        // --- PASS 3: Multi-layer Overlay Glass (Floating Sidebar, Toolbar Pills, Menu, Popover) + Overlay UI ---
+        bool hasTopLens = !list.glassTopLens.empty();
+        id<MTLTexture> pass3Target = hasTopLens ? impl_->sceneTex : drawable.texture;
+        auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
+        if (ovLayers.empty()) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = pass3Target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+            [enc setRenderPipelineState:impl_->pipeBlit];
+            [enc setFragmentTexture:overlaySourceTex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            impl_->drawUIRectsCulled(enc, list.uiOverlayRects);
+            impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
+            [enc endEncoding];
+        } else {
+            id<MTLTexture> ovSrc = overlaySourceTex;
+            for (size_t li = 0; li < ovLayers.size(); ++li) {
+                bool isLast = (li + 1 == ovLayers.size());
+                impl_->runBlurPyramid(cb, ovSrc);
+                id<MTLTexture> ovDst = isLast
+                    ? pass3Target
+                    : ((ovSrc == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex);
+
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = ovDst;
+                rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+                [enc setRenderPipelineState:impl_->pipeBlit];
+                [enc setFragmentTexture:ovSrc atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+                impl_->drawGlassCulled(enc, ovLayers[li], ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
+                if (isLast) {
+                    impl_->drawUIRectsCulled(enc, list.uiOverlayRects);
+                    impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
+                }
+                [enc endEncoding];
+                ovSrc = ovDst;
+            }
+        }
+
+        // --- PASS 4 (Top Lens: Sidebar Glass Bubble / Toolbar Segmented Lens): Refract strictly 1 layer behind ---
+        if (hasTopLens) {
+            impl_->runBlurPyramid(cb, impl_->sceneTex);
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = drawable.texture;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+
+            [enc setRenderPipelineState:impl_->pipeBlit];
+            [enc setFragmentTexture:impl_->sceneTex atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+            impl_->drawGlassCulled(enc, list.glassTopLens, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB);
+            [enc endEncoding];
+        }
+
+        [cb presentDrawable:drawable];
+        [cb commit];
+
+        if (!impl_->pendingCapturePath.empty()) {
+            [cb waitUntilCompleted];
+            impl_->saveTextureToPNG(drawable.texture, impl_->pendingCapturePath);
+            impl_->pendingCapturePath.clear();
+        }
+    }
+}
+
+} // namespace lg

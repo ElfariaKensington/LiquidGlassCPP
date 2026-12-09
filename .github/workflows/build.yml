@@ -1,0 +1,180 @@
+name: Build LiquidGlassDemo (All Platforms & Architectures)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64, universal]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build LiquidGlassCPP & LiquidGlassDemo (${{ matrix.arch }})
+        run: ./build.sh --arch ${{ matrix.arch }} --bundle
+
+      - name: Verify Mach-O architectures
+        run: |
+          lipo -info build/libLiquidGlass.a
+          lipo -info build/LiquidGlassDemo
+          lipo -info build/LiquidGlassDemo.app/Contents/MacOS/LiquidGlassDemo
+
+      - name: Run self-tests & headless capture suite
+        if: matrix.arch != 'x86_64'
+        run: |
+          ./build/LiquidGlassDemo --self-test
+          ./build/LiquidGlassDemo --capture build/captures
+          ls -la build/captures
+
+      - name: Package macOS artifact
+        run: |
+          STAGE="dist/LiquidGlassDemo-macos-${{ matrix.arch }}"
+          mkdir -p "$STAGE/include"
+          cp -R build/LiquidGlassDemo.app "$STAGE/"
+          cp build/LiquidGlassDemo build/libLiquidGlass.a build/shaders.metal "$STAGE/"
+          cp src/*.hpp "$STAGE/include/"
+          (cd dist && zip -r -y "LiquidGlassDemo-macos-${{ matrix.arch }}.zip" "LiquidGlassDemo-macos-${{ matrix.arch }}")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiquidGlassDemo-macos-${{ matrix.arch }}
+          path: dist/LiquidGlassDemo-macos-${{ matrix.arch }}.zip
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+            run_tests: true
+          - arch: arm64
+            cmake_arch: ARM64
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }}
+
+      - name: Build Release (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Verify PE architecture
+        shell: pwsh
+        run: |
+          $exe = "build/Release/LiquidGlassDemo.exe"
+          if (!(Test-Path $exe)) { throw "Missing $exe" }
+          $bytes = [System.IO.File]::ReadAllBytes($exe)
+          $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+          Write-Host ("PE Machine: 0x{0:X4}" -f $machine)
+          if ("${{ matrix.arch }}" -eq "x64" -and $machine -ne 0x8664) { throw "Expected AMD64 (0x8664)" }
+          if ("${{ matrix.arch }}" -eq "arm64" -and $machine -ne 0xAA64) { throw "Expected ARM64 (0xAA64)" }
+
+      - name: Run self-tests & headless D3D11 WARP capture suite
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          $p1 = Start-Process -FilePath "build/Release/LiquidGlassDemo.exe" -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) { throw "Self-test failed with exit code $($p1.ExitCode)" }
+          $p2 = Start-Process -FilePath "build/Release/LiquidGlassDemo.exe" -ArgumentList "--capture","build/captures" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { throw "Capture suite failed with exit code $($p2.ExitCode)" }
+          Get-ChildItem build/captures
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          $stage = "dist/LiquidGlassDemo-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path "$stage/include" | Out-Null
+          Copy-Item build/Release/LiquidGlassDemo.exe "$stage/"
+          Copy-Item build/Release/LiquidGlass.lib "$stage/"
+          Copy-Item build/Release/shaders.hlsl "$stage/"
+          Copy-Item src/*.hpp "$stage/include/"
+          Compress-Archive -Path "$stage" -DestinationPath "dist/LiquidGlassDemo-windows-${{ matrix.arch }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiquidGlassDemo-windows-${{ matrix.arch }}
+          path: dist/LiquidGlassDemo-windows-${{ matrix.arch }}.zip
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libx11-dev libgl1-mesa-dev libfreetype-dev libfontconfig1-dev \
+            fonts-dejavu-core xvfb libgl1-mesa-dri
+
+      - name: Configure & Build Release (${{ matrix.arch }})
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Verify ELF architecture
+        run: file build/LiquidGlassDemo
+
+      - name: Run self-tests & headless OpenGL capture suite
+        run: |
+          ./build/LiquidGlassDemo --self-test
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x840x24" ./build/LiquidGlassDemo --capture build/captures
+          ls -la build/captures
+
+      - name: Package Linux artifact
+        run: |
+          STAGE="dist/LiquidGlassDemo-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/include"
+          cp build/LiquidGlassDemo build/libLiquidGlass.a build/shaders.glsl "$STAGE/"
+          cp src/*.hpp "$STAGE/include/"
+          tar -czf "dist/LiquidGlassDemo-linux-${{ matrix.arch }}.tar.gz" -C dist "LiquidGlassDemo-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiquidGlassDemo-linux-${{ matrix.arch }}
+          path: dist/LiquidGlassDemo-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Publish Release Assets
+    needs: [macos, windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
