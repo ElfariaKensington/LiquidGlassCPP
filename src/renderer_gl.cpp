@@ -1,4 +1,8 @@
 #if defined(__linux__)
+#include "renderer.hpp"
+#include "sf_icons.hpp"
+#include "png_writer.hpp"
+
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/glx.h>
@@ -6,10 +10,6 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
-
-#include "renderer.hpp"
-#include "sf_icons.hpp"
-#include "png_writer.hpp"
 
 #include <algorithm>
 #include <cmath>
