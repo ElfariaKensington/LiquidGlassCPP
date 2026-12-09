@@ -116,6 +116,17 @@ jobs:
           name: LiquidGlassDemo-windows-${{ matrix.arch }}
           path: dist/LiquidGlassDemo-windows-${{ matrix.arch }}.zip
 
+      - name: Upload visual verification captures
+        if: matrix.run_tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-captures-windows-${{ matrix.arch }}
+          retention-days: 7
+          path: |
+            build/captures/01_gallery_light.png
+            build/captures/05_controls_floating_light.png
+            build/captures/08_search_touch_dark.png
+
   linux:
     name: Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -165,6 +176,17 @@ jobs:
           name: LiquidGlassDemo-linux-${{ matrix.arch }}
           path: dist/LiquidGlassDemo-linux-${{ matrix.arch }}.tar.gz
 
+      - name: Upload visual verification captures
+        if: matrix.arch == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-captures-linux-${{ matrix.arch }}
+          retention-days: 7
+          path: |
+            build/captures/01_gallery_light.png
+            build/captures/05_controls_floating_light.png
+            build/captures/08_search_touch_dark.png
+
   release:
     name: Publish Release Assets
     needs: [macos, windows, linux]
@@ -173,6 +195,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: LiquidGlassDemo-*
           path: artifacts
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
