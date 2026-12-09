@@ -609,15 +609,16 @@ struct MetalRenderer::Impl {
             DWriteAtlasTextRenderer tr(dwParams.Get());
             layout->Draw(rt.Get(), &tr, (FLOAT)pad, (FLOAT)pad);
 
+            GdiFlush();
             HBITMAP hbm = (HBITMAP)GetCurrentObject(hdc, OBJ_BITMAP);
             DIBSECTION ds{};
             if (hbm && GetObjectW(hbm, sizeof(ds), &ds) && ds.dsBm.bmBits) {
+                // IDWriteBitmapRenderTarget always backs its memory DC with a top-down 32bpp DIB
+                // (even when GetObjectW reports a positive biHeight).
                 const uint8_t* bits = (const uint8_t*)ds.dsBm.bmBits;
                 int stride = ds.dsBm.bmWidthBytes;
-                bool topDown = (ds.dsBmih.biHeight < 0);
                 for (int y = 0; y < ph; ++y) {
-                    int srcY = topDown ? y : (ph - 1 - y);
-                    const uint8_t* row = bits + (size_t)srcY * stride;
+                    const uint8_t* row = bits + (size_t)y * stride;
                     for (int x = 0; x < pw; ++x) {
                         uint8_t b = row[x * 4 + 0];
                         uint8_t g = row[x * 4 + 1];
