@@ -1,0 +1,764 @@
+// ============================================================================
+// LiquidGlassCPP — Exact 1:1 Direct3D 11 HLSL (Shader Model 5.0) Shader Port
+// Matches src/shaders.metal optics, Dual-Kawase blur, LensKnob dispersion,
+// HDR/EDR pointer-following shine, and SDF UI primitives bit-for-bit.
+// ============================================================================
+
+struct FullscreenOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+FullscreenOut fullscreen_vert(uint vid : SV_VertexID) {
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    FullscreenOut o;
+    o.pos = float4(p[vid], 0.0, 1.0);
+    o.uv  = float2(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
+    return o;
+}
+
+SamplerState linearClamp : register(s0);
+
+// ============================================================================
+// SDF Primitives (exact port of shaders.metal)
+// ============================================================================
+float sdSquircleBox(float2 p, float2 b, float r) {
+    float minB = min(b.x, b.y);
+    float rc = clamp(r, 0.0, minB);
+    float2 q = abs(p) - (b - float2(rc, rc));
+    float2 o = max(q, 0.0);
+    float outside = (rc > 1.0)
+        ? pow(pow(o.x, 2.35) + pow(o.y, 2.35), 1.0 / 2.35)
+        : length(o);
+    return outside + min(max(q.x, q.y), 0.0) - rc;
+}
+
+float smin(float a, float b, float k) {
+    if (k <= 0.001) return min(a, b);
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * h * k * (1.0 / 6.0);
+}
+
+// ============================================================================
+// Pass 1: Backdrop Shader
+// ============================================================================
+cbuffer BackdropUniforms : register(b0) {
+    float bp_viewportW;
+    float bp_viewportH;
+    float bp_time;
+    float bp_scrollY;
+    uint  bp_darkMode;
+    uint  bp_style;
+    float bp_sidebarWidth;
+    float bp_pad0;
+};
+
+float4 backdrop_frag(FullscreenOut inp) : SV_Target {
+    float2 pt = inp.uv * float2(bp_viewportW, bp_viewportH);
+    bool dark = (bp_darkMode != 0u);
+
+    if (bp_style == 0u) {
+        float3 winBg = dark ? float3(0.118, 0.118, 0.118) : float3(1.000, 1.000, 1.000);
+        if (bp_sidebarWidth > 1.0 && pt.x < bp_sidebarWidth) {
+            winBg = dark ? float3(0.155, 0.155, 0.165) : float3(0.955, 0.957, 0.965);
+        }
+        return float4(winBg, 1.0);
+    }
+
+    if (bp_style == 1u) {
+        float2 sp = float2(pt.x, pt.y + bp_scrollY);
+        int idx = ((int)floor(sp.x / 22.0)) % 7;
+        if (idx < 0) idx += 7;
+        float3 pal[7] = {
+            float3(0.96, 0.24, 0.28),
+            float3(1.00, 0.60, 0.12),
+            float3(0.18, 0.78, 0.42),
+            float3(0.04, 0.53, 1.00),
+            float3(0.62, 0.28, 0.96),
+            dark ? float3(0.16, 0.17, 0.20) : float3(0.96, 0.97, 0.99),
+            dark ? float3(0.07, 0.08, 0.10) : float3(0.12, 0.13, 0.16)
+        };
+        float3 col = pal[idx];
+        float gy = abs(frac(sp.y / 22.0) - 0.5);
+        float ln = smoothstep(0.06, 0.025, gy);
+        col = lerp(col, float3(1.0, 1.0, 1.0), ln * 0.50);
+        return float4(col, 1.0);
+    }
+
+    float t = bp_time * 0.20;
+    float2 uv = inp.uv;
+    float3 cBase, c1, c2, c3;
+    if (bp_style == 3u) {
+        cBase = dark ? float3(0.10, 0.06, 0.12) : float3(0.98, 0.91, 0.86);
+        c1    = dark ? float3(0.76, 0.22, 0.34) : float3(0.98, 0.46, 0.38);
+        c2    = dark ? float3(0.84, 0.48, 0.16) : float3(1.00, 0.74, 0.30);
+        c3    = dark ? float3(0.32, 0.22, 0.68) : float3(0.68, 0.48, 0.95);
+    } else {
+        cBase = dark ? float3(0.06, 0.09, 0.15) : float3(0.87, 0.93, 0.99);
+        c1    = dark ? float3(0.06, 0.40, 0.86) : float3(0.24, 0.62, 0.98);
+        c2    = dark ? float3(0.46, 0.20, 0.72) : float3(0.76, 0.56, 0.96);
+        c3    = dark ? float3(0.06, 0.54, 0.48) : float3(0.32, 0.84, 0.70);
+    }
+    float3 col = cBase;
+    col = lerp(col, c1, smoothstep(0.75, 0.05, length(uv - float2(0.26 + 0.04 * sin(t), 0.25))) * 0.65);
+    col = lerp(col, c2, smoothstep(0.70, 0.05, length(uv - float2(0.78, 0.30 + 0.04 * cos(t)))) * 0.58);
+    col = lerp(col, c3, smoothstep(0.72, 0.05, length(uv - float2(0.45, 0.82))) * 0.55);
+    return float4(col, 1.0);
+}
+
+// ============================================================================
+// Pass 2: Dual-Kawase Blur Pyramid
+// ============================================================================
+cbuffer BlurParams : register(b0) {
+    float2 blur_texelSize;
+    float  blur_offset;
+    float  blur_pad0;
+};
+
+Texture2D<float4> srcTex : register(t0);
+
+float4 kawase_down_frag(FullscreenOut inp) : SV_Target {
+    float2 hp = blur_texelSize * blur_offset;
+    float4 sum = srcTex.Sample(linearClamp, inp.uv) * 4.0;
+    sum += srcTex.Sample(linearClamp, inp.uv - hp);
+    sum += srcTex.Sample(linearClamp, inp.uv + hp);
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(hp.x, -hp.y));
+    sum += srcTex.Sample(linearClamp, inp.uv - float2(hp.x, -hp.y));
+    return sum * 0.125;
+}
+
+float4 kawase_up_frag(FullscreenOut inp) : SV_Target {
+    float2 hp = blur_texelSize * blur_offset;
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(-hp.x * 2.0, 0.0));
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(-hp.x,  hp.y)) * 2.0;
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(0.0,  hp.y * 2.0));
+    sum += srcTex.Sample(linearClamp, inp.uv + float2( hp.x,  hp.y)) * 2.0;
+    sum += srcTex.Sample(linearClamp, inp.uv + float2( hp.x * 2.0, 0.0));
+    sum += srcTex.Sample(linearClamp, inp.uv + float2( hp.x, -hp.y)) * 2.0;
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(0.0, -hp.y * 2.0));
+    sum += srcTex.Sample(linearClamp, inp.uv + float2(-hp.x, -hp.y)) * 2.0;
+    return sum / 12.0;
+}
+
+// ============================================================================
+// Pass 3: Liquid Glass Optical Shader (1:1 port of glass_frag)
+// ============================================================================
+struct GlassShapeGPU {
+    float cx, cy;
+    float hx, hy;
+    float radius;
+    float scale;
+    float stretchX;
+    float stretchY;
+};
+
+cbuffer GlassCmdGPU : register(b0) {
+    GlassShapeGPU shapes[8];
+    uint  shapeCount;
+    float mergeSmoothness;
+    float refractionAmount;
+    float refractionHeight;
+
+    float blurMix;
+    float saturation;
+    float faceWhite;
+    float faceBlack;
+
+    float maxLuma;
+    float rimHighlightAmount;
+    float rimSpreadRad;
+    float bleedAmount;
+
+    float dispersion;
+    float shadowOffsetY;
+    float shadowBlur;
+    float shadowAlpha;
+
+    float4 fillColor;
+    float4 tintColor;
+
+    float pointerX;
+    float pointerY;
+    float hoverAmount;
+    float pressAmount;
+
+    float focusAmount;
+    uint  darkMode;
+    float viewportW;
+    float viewportH;
+
+    float4 clipRect;
+
+    float hdrHoverShine;
+    float hdrPressShine;
+    float hdrMaxHeadroom;
+    float padHdr0;
+};
+
+Texture2D<float4> sharpTex     : register(t0);
+Texture2D<float4> blurMedTex   : register(t1);
+Texture2D<float4> blurHeavyTex : register(t2);
+
+float evalGlassGroupSDF(float2 pt) {
+    float d = 1e6;
+    [loop]
+    for (uint i = 0u; i < 8u; ++i) {
+        if (i >= shapeCount) break;
+        GlassShapeGPU s = shapes[i];
+        float sx = max(0.2, s.scale * s.stretchX);
+        float sy = max(0.2, s.scale * s.stretchY);
+        float2 p = pt - float2(s.cx, s.cy);
+        float di;
+        if (s.radius < -0.5) {
+            float hw = s.hx * sx;
+            float hh = s.hy * sy;
+            float2 q = float2(abs(p.x), p.y);
+            float h = clamp((q.y + hh) / max(1.0, 2.0 * hh), 0.0, 1.0);
+            float sideDist = (q.x - hw * h) / sqrt(1.0 + (hw / max(1.0, 2.0 * hh)) * (hw / max(1.0, 2.0 * hh)));
+            float topDist  = -q.y - hh;
+            float botDist  = q.y - hh;
+            di = max(max(sideDist, topDist), botDist) - 1.5;
+        } else {
+            float2 b = float2(s.hx * sx, s.hy * sy);
+            float r  = min(s.radius * min(sx, sy), min(b.x, b.y));
+            di = sdSquircleBox(p, b, r);
+        }
+        d = (i == 0u) ? di : smin(d, di, mergeSmoothness);
+    }
+    return d;
+}
+
+float2 evalGlassNormal(float2 pt) {
+    const float eps = 0.75;
+    float dx = evalGlassGroupSDF(pt + float2(eps, 0.0)) - evalGlassGroupSDF(pt - float2(eps, 0.0));
+    float dy = evalGlassGroupSDF(pt + float2(0.0, eps)) - evalGlassGroupSDF(pt - float2(0.0, eps));
+    float2 g = float2(dx, dy);
+    float len = length(g);
+    return (len > 1e-5) ? (g / len) : float2(0.0, -1.0);
+}
+
+float3 adjustSaturation(float3 c, float sat) {
+    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    return lerp(float3(l, l, l), c, sat);
+}
+
+float3 sampleDualBlur(float2 uv, float bMix) {
+    float2 cuv = clamp(uv, float2(0.001, 0.001), float2(0.999, 0.999));
+    if (bMix <= 0.001) return sharpTex.Sample(linearClamp, cuv).rgb;
+    float3 c0 = sharpTex.Sample(linearClamp, cuv).rgb;
+    float3 c1 = blurMedTex.Sample(linearClamp, cuv).rgb;
+    float3 c2 = blurHeavyTex.Sample(linearClamp, cuv).rgb;
+    if (bMix < 0.5) return lerp(c0, c1, bMix * 2.0);
+    return lerp(c1, c2, (bMix - 0.5) * 2.0);
+}
+
+float4 glass_frag(FullscreenOut inp) : SV_Target {
+    float2 viewport = float2(viewportW, viewportH);
+    float2 pt = inp.uv * viewport;
+
+    if (clipRect.z > 0.0 && clipRect.w > 0.0) {
+        if (pt.x < clipRect.x || pt.x > clipRect.x + clipRect.z ||
+            pt.y < clipRect.y || pt.y > clipRect.y + clipRect.w) {
+            discard;
+        }
+    }
+
+    if (refractionHeight < 0.5 && shapeCount == 1u) {
+        float yBot = shapes[0].cy + shapes[0].hy;
+        float topFade = smoothstep(yBot, yBot - 6.0, pt.y);
+        if (topFade < 0.002) discard;
+        float3 bCol = sampleDualBlur(inp.uv, blurMix);
+        bCol = adjustSaturation(bCol, saturation);
+        bCol = bCol * (faceWhite - faceBlack) + faceBlack;
+        bCol = lerp(bCol, fillColor.rgb, fillColor.a);
+        return float4(clamp(bCol, 0.0, 1.0), topFade);
+    }
+
+    float d = evalGlassGroupSDF(pt);
+    float maxOutside = max(shadowBlur * 2.2 + abs(shadowOffsetY) + 8.0, 10.0);
+    if (d > maxOutside) discard;
+
+    bool dark = (darkMode != 0u);
+    float aa = 0.50;
+
+    float4 outsideCol = float4(0.0, 0.0, 0.0, 0.0);
+    if (d > -aa) {
+        if (shadowAlpha > 0.001 && shadowBlur > 0.1) {
+            float dShadow = evalGlassGroupSDF(pt - float2(0.0, shadowOffsetY));
+            float shadowFactor = smoothstep(shadowBlur * 1.6, 0.0, max(0.0, dShadow));
+            float shA = shadowAlpha * shadowFactor * shadowFactor * smoothstep(-aa, aa, d);
+            outsideCol = float4(0.0, 0.0, 0.0, shA);
+        }
+
+        float2 nOut = evalGlassNormal(pt);
+        float contactAlpha = (dark || bleedAmount < -0.5) ? 0.0 : (
+            (blurMix >= 0.25 && blurMix <= 0.45 && shapeCount == 1u)
+                ? (0.042 + 0.115 * pow(max(0.0, abs(nOut.x)), 1.8) + 0.018 * max(0.0, nOut.y))
+                : 0.135
+        );
+        float contactWidth = 0.55;
+        float contactCenter = 0.25;
+        if (blurMix < 0.01) {
+            float lensFade = clamp(rimHighlightAmount / (dark ? 0.34 : 0.48), 0.0, 1.0);
+            if (dark) {
+                contactAlpha = 0.34 * lensFade;
+                contactWidth = 0.45;
+                contactCenter = 0.20;
+            } else {
+                contactAlpha = (0.158 + 0.172 * pow(max(0.0, abs(nOut.x)), 2.4) + 0.030 * max(0.0, nOut.y)) * lensFade;
+                contactWidth = 0.52;
+                contactCenter = 0.06;
+            }
+        }
+        if (contactAlpha > 0.001) {
+            float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
+            outsideCol.a = clamp(outsideCol.a + contactRing * smoothstep(-0.12, 0.16, d), 0.0, 1.0);
+        }
+
+        if (focusAmount > 0.01 && d > 0.0 && d < 4.5) {
+            float3 blue = dark ? float3(0.0, 0.57, 1.0) : float3(0.0, 0.53, 1.0);
+            float ring = smoothstep(4.0, 3.3, d) * smoothstep(0.0, 0.4, d) * 0.42 * focusAmount;
+            outsideCol.rgb = lerp(outsideCol.rgb, blue, ring / max(1e-4, outsideCol.a + ring));
+            outsideCol.a = clamp(outsideCol.a + ring, 0.0, 1.0);
+        }
+    }
+
+    if (d > aa) {
+        if (outsideCol.a < 0.002) discard;
+        return outsideCol;
+    }
+
+    float insideMask = smoothstep(aa, -aa, d);
+    float2 n = evalGlassNormal(pt);
+    float distIn = max(0.0, -d);
+    float H = max(2.0, refractionHeight);
+    float u = clamp(distIn / H, 0.0, 1.0);
+
+    bool isLens = (blurMix < 0.01);
+    if (isLens) {
+        float lensFade = clamp(rimHighlightAmount / (dark ? 0.34 : 0.48), 0.0, 1.0);
+        float hPt = (shapeCount >= 1u) ? (shapes[0].hy * 2.0) : 45.5;
+        float sH = clamp(hPt / 45.5, 0.42, 1.25);
+
+        float s = 1.0 - u;
+        float bevelSlope = s * s * sqrt(max(0.0, s));
+        float2 refractPt = -n * bevelSlope * refractionAmount;
+
+        if (shapeCount == 1u) {
+            float2 fromCenter = pt - float2(shapes[0].cx, shapes[0].cy);
+            float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
+            refractPt -= fromCenter * 0.042 * lensFade * magMask;
+        }
+        float2 baseUV = inp.uv + refractPt / viewport;
+
+        float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
+        float ds = 1.0 - dispBandU;
+        float dispScale = dispersion * (bevelSlope * 0.85 + ds * ds * 0.38);
+        float3 glassCol;
+        if (dispScale > 0.02) {
+            float2 dUV = (-n * dispScale) / viewport;
+            float3 s0 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 1.15, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s1 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 0.55, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s2 = sharpTex.Sample(linearClamp, clamp(baseUV,              float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s3 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 0.55, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s4 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 1.15, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            glassCol = float3(
+                s0.r * 0.34 + s1.r * 0.42 + s2.r * 0.24,
+                s1.g * 0.16 + s2.g * 0.68 + s3.g * 0.16,
+                s2.b * 0.24 + s3.b * 0.42 + s4.b * 0.34
+            );
+        } else {
+            glassCol = sharpTex.Sample(linearClamp, clamp(baseUV, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+        }
+
+        float echoBand = pow(max(0.0, abs(n.x)), 1.4) * exp(-pow((distIn - 5.1 * sH) / (1.8 * sH), 2.0)) * lensFade;
+        if (echoBand > 0.01) {
+            float2 echoUV = clamp(inp.uv - n * (2.5 * sH) / viewport, float2(0.0005, 0.0005), float2(0.9995, 0.9995));
+            float2 eDisp = (-n * 0.42 * dispersion) / viewport;
+            float3 echoCol = float3(
+                sharpTex.Sample(linearClamp, clamp(echoUV + eDisp, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).r,
+                sharpTex.Sample(linearClamp, echoUV).g,
+                sharpTex.Sample(linearClamp, clamp(echoUV - eDisp, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).b
+            );
+            float baseL = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
+            float echoL = dot(echoCol,  float3(0.2126, 0.7152, 0.0722));
+            float contrastGate = smoothstep(0.36, 0.16, abs(echoL - baseL));
+            glassCol = lerp(glassCol, echoCol, echoBand * contrastGate * 0.55);
+        }
+
+        glassCol = adjustSaturation(glassCol, lerp(1.0, saturation, lensFade));
+        glassCol = lerp(glassCol, fillColor.rgb, fillColor.a * lensFade);
+
+        float ringOff = 9.2 * sH;
+        float dRing = evalGlassGroupSDF(pt - float2(0.0, ringOff));
+        float ringBand = exp(-pow((dRing + 1.8 * sH) / (3.6 * sH), 2.0));
+        float innerLipMask = smoothstep(4.2 * sH, 7.6 * sH, distIn);
+        float sideWall = pow(max(0.0, abs(n.x)), 2.2) * smoothstep(0.5 * sH, 2.0 * sH, distIn)
+                       * (1.0 - smoothstep(4.8 * sH, 10.8 * sH, distIn));
+
+        if (!dark) {
+            float shade = (ringBand * innerLipMask * 0.048 + sideWall * 0.036) * lensFade;
+            glassCol *= (1.0 - shade);
+            float innerDarkWall = exp(-distIn / (0.38 * sH)) * (0.04 + 0.24 * pow(max(0.0, abs(n.x)), 1.9)) * lensFade;
+            glassCol *= (1.0 - innerDarkWall);
+            if (shapeCount == 1u) {
+                float yNorm = clamp((pt.y - (shapes[0].cy - shapes[0].hy)) / max(1.0, hPt), 0.0, 1.0);
+                float botLift = smoothstep(0.54, 0.88, yNorm) * innerLipMask * lensFade;
+                glassCol += float3(0.010, 0.010, 0.010) * botLift;
+            }
+        } else {
+            glassCol *= (1.0 - ringBand * innerLipMask * 0.16 * lensFade);
+            glassCol += float3(0.025, 0.025, 0.025) * sideWall * lensFade;
+            if (shapeCount == 1u) {
+                float yNorm = clamp((pt.y - (shapes[0].cy - shapes[0].hy)) / max(1.0, hPt), 0.0, 1.0);
+                float lowerBounce = smoothstep(0.58, 0.96, yNorm) * exp(-max(0.0, distIn - 1.2) / (5.2 * sH)) * lensFade;
+                glassCol += float3(0.055, 0.055, 0.055) * lowerBounce;
+            }
+        }
+
+        float crispEdge = exp(-pow((distIn - 0.95 * sH) / (0.48 * sH), 2.0)) * lensFade;
+        if (!dark) {
+            float tbSpec = pow(max(0.0, abs(n.y)), 1.95);
+            glassCol = clamp(glassCol + float3(0.072, 0.072, 0.072) * (crispEdge * tbSpec), 0.0, 1.0);
+            float tbTail = exp(-pow((distIn - 1.55 * sH) / (0.48 * sH), 2.0)) * pow(max(0.0, abs(n.y)), 3.2) * lensFade;
+            glassCol *= (1.0 - tbTail * float3(0.010, 0.004, -0.012));
+        }
+
+        float ca = 0.9659258;
+        float sa = -0.2588190;
+        float2 nr = float2(n.x * ca - n.y * sa, n.x * sa + n.y * ca);
+        float quad = 2.0 * nr.x * nr.y;
+
+        float ax = abs(n.x);
+        float capMask = smoothstep(0.16, 0.56, ax);
+        float warmCenter = lerp(2.05, 1.40, smoothstep(0.55, 0.92, ax)) * sH;
+        float warmWidth  = lerp(0.88, 0.68, smoothstep(0.55, 0.92, ax)) * sH;
+        float coolCenter = lerp(2.10, 2.25, smoothstep(0.50, 0.85, ax)) * sH;
+        float coolWidth  = lerp(0.92, 1.05, smoothstep(0.50, 0.85, ax)) * sH;
+
+        float warmBand = exp(-pow((distIn - warmCenter) / warmWidth, 2.0)) * capMask;
+        float coolBand = exp(-pow((distIn - coolCenter) / coolWidth, 2.0)) * capMask;
+        float apexBand = exp(-pow((distIn - 1.12 * sH) / (0.58 * sH), 2.0));
+        float apexMask = pow(max(0.0, ax), 5.0) * exp(-pow((n.y - (-0.06 * sign(n.x))) / 0.24, 2.0));
+        float coatPinch = exp(-pow((distIn - 0.58 * sH) / (0.36 * sH), 2.0)) * smoothstep(0.35, 0.85, ax) * lensFade;
+        float upperSub = smoothstep(0.10, -0.45, n.y);
+        float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
+
+        float dispVis = clamp(dispersion / 0.85, 0.0, 1.6) * lensFade;
+        float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
+        float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
+        float apexW = apexMask * apexBand * dispVis;
+
+        if (!dark) {
+            float lowerGain = 0.86 + 0.24 * smoothstep(-0.55, 0.55, n.y);
+            float3 absWarm = warmW * lowerGain * float3(0.010, 0.028, 0.148);
+            float3 absCool = coolW * lowerGain * float3(0.125, 0.032, 0.012);
+            float3 absApex = apexW * float3(0.225, 0.062, 0.018);
+            glassCol *= (1.0 - clamp(absWarm + absCool + absApex, 0.0, 0.42));
+            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(dispersion / 0.85, 0.0, 1.6));
+        } else {
+            glassCol += float3(0.135, 0.090, 0.018) * warmW;
+            glassCol += float3(0.018, 0.110, 0.160) * (coolW + apexW * 0.75);
+            float crispDark = exp(-pow((distIn - 0.50) / 0.52, 2.0)) * lensFade;
+            float dTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
+            float dBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
+            float rimMod = 0.44 + 0.32 * abs(n.y) + 0.24 * pow(dTL, 2.4) + 0.18 * pow(dBR, 2.6);
+            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
+        }
+
+        glassCol = clamp(glassCol, 0.0, 1.0);
+        float4 outCol;
+        float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
+        outCol.a = effInside + outsideCol.a * (1.0 - effInside);
+        if (outCol.a > 1e-4) {
+            outCol.rgb = (glassCol * effInside + outsideCol.rgb * outsideCol.a * (1.0 - effInside)) / outCol.a;
+        } else {
+            outCol = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return outCol;
+    }
+
+    float bevelSlope = (blurMix < 0.05) ? pow(max(0.0, 1.0 - u), 2.35) : pow(max(0.0, 1.0 - u), 1.80);
+    float interactBoost = 1.0 + pressAmount * 0.22 + hoverAmount * 0.04;
+    float2 refractPt = -n * bevelSlope * refractionAmount * interactBoost;
+    float2 refractUV = refractPt / viewport;
+
+    float dispScale = dispersion * bevelSlope * (1.0 + pressAmount * 0.35);
+    float2 dispUV = (-n * dispScale) / viewport;
+
+    float rimBlurFloor = (blurMix > 0.75) ? 0.88 : 0.32;
+    float localBlur = blurMix * lerp(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
+
+    float3 colR = sampleDualBlur(inp.uv + refractUV + dispUV, localBlur);
+    float3 colG = sampleDualBlur(inp.uv + refractUV,          localBlur);
+    float3 colB = sampleDualBlur(inp.uv + refractUV - dispUV, localBlur);
+    float3 refracted = float3(colR.r, colG.g, colB.b);
+
+    float3 outwardCol = refracted;
+    if (bleedAmount > 0.001) {
+        float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
+        outwardCol = sampleDualBlur(inp.uv + n * (14.0 / viewport), 0.42);
+        outwardCol = adjustSaturation(outwardCol, 1.50);
+        refracted = lerp(refracted, outwardCol, bleedBand * bleedAmount * 0.68);
+    }
+
+    float3 glassCol = adjustSaturation(refracted, saturation);
+    glassCol = glassCol * (faceWhite - faceBlack) + faceBlack;
+
+    float luma = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
+    if (luma > maxLuma) {
+        glassCol *= lerp(1.0, maxLuma / max(1e-4, luma), 0.75);
+    }
+
+    glassCol = lerp(glassCol, fillColor.rgb, fillColor.a);
+    if (tintColor.a > 0.001) {
+        glassCol = lerp(glassCol, tintColor.rgb, tintColor.a * 0.88);
+    }
+
+    float2 diagKey = normalize(float2(-0.707, -0.707));
+    float2 ptrVec = float2(pointerX, pointerY) - pt;
+    float ptrDist = length(ptrVec);
+    float2 ptrDir = ptrVec / max(1.0, ptrDist);
+    float hGate = (hdrHoverShine > 0.0005) ? 1.0 : 0.0;
+    float pGate = (hdrPressShine > 0.0005) ? 1.0 : 0.0;
+    float2 effLightDir = normalize(lerp(diagKey, ptrDir, hoverAmount * 0.14 * hGate + pressAmount * 0.30 * pGate));
+
+    float ndlTL = max(0.0, dot(n,  effLightDir));
+    float ndlBR = max(0.0, dot(n, -diagKey));
+    float topBotBias = 0.34 + 0.28 * abs(n.y) + 0.08 * max(0.0, -n.y);
+    float cornerGlint = pow(ndlTL, 2.8) * 0.36 + pow(ndlBR, 3.0) * 0.26;
+
+    float crispRim = exp(-pow((distIn - 0.22) / 0.50, 2.0));
+    float bevelGlow = dark
+        ? (exp(-distIn / 4.2) * (0.16 + 0.14 * abs(n.y)))
+        : (exp(-distIn / 1.5) * (0.05 + 0.08 * max(0.0, -n.y)));
+
+    float spec = rimHighlightAmount * (
+        crispRim * (topBotBias + cornerGlint * 0.75) +
+        bevelGlow
+    );
+
+    float pressShineGain = clamp(hdrPressShine / 0.25, 0.0, 1.35);
+    float hoverShineGain = clamp(hdrHoverShine / 0.20, 0.0, 1.35);
+    float pressMask = (shapeCount > 1u)
+        ? (smoothstep(76.0, 28.0, ptrDist) * pressAmount)
+        : (exp(-(ptrDist * ptrDist) / (120.0 * 120.0)) * pressAmount);
+    float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
+
+    float3 rimTint = lerp(float3(1.0, 1.0, 1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), max(0.0, bleedAmount) * 0.75);
+    glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
+
+    if (shapeCount == 1u && !dark) {
+        float h = max(1.0, shapes[0].hy * 2.0);
+        float yNorm = clamp((pt.y - (shapes[0].cy - shapes[0].hy)) / h, 0.0, 1.0);
+        float lipMask = smoothstep(2.2, 5.0, distIn);
+        float trough = exp(-pow((yNorm - 0.28) / 0.24, 2.0)) * 0.022 + (1.0 - smoothstep(0.55, 0.90, yNorm)) * 0.004;
+        glassCol -= float3(trough * lipMask, trough * lipMask, trough * lipMask);
+    } else {
+        float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
+        glassCol -= float3(botShade, botShade, botShade);
+    }
+
+    glassCol = clamp(glassCol, 0.0, 1.0);
+    float effHoverAmt = hoverAmount * hGate;
+    float effPressAmt = pressAmount * pGate;
+    if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
+        float hoverMask = exp(-(ptrDist * ptrDist) / (68.0 * 68.0)) * effHoverAmt;
+        float touchCore = exp(-(ptrDist * ptrDist) / (36.0 * 36.0)) * effPressAmt;
+        float touchHalo = exp(-(ptrDist * ptrDist) / (96.0 * 96.0)) * effPressAmt;
+
+        float3 hueDir = normalize(glassCol + float3(0.08, 0.08, 0.08));
+        float3 litCol = clamp(glassCol * (dark ? 1.18 : 1.22) + hueDir * (dark ? 0.07 : 0.09) + float3(0.02, 0.02, 0.02), 0.0, 1.0);
+        float sdrMix = clamp(pressMask * (dark ? 0.28 : 0.38) * min(1.0, pressShineGain)
+                           + hoverMask * 0.09 * min(1.0, hoverShineGain), 0.0, 0.55);
+        glassCol = lerp(glassCol, litCol, sdrMix);
+
+        float rimEdge   = crispRim * 1.15 + exp(-distIn / 3.0) * 0.24;
+        float hoverRim  = rimEdge * exp(-(ptrDist * ptrDist) / (80.0 * 80.0)) * effHoverAmt;
+        float touchRim  = rimEdge * exp(-(ptrDist * ptrDist) / (98.0 * 98.0)) * effPressAmt;
+
+        float darkBody = dark ? 0.30 : 1.00;
+        float3 hdrHover = (float3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0))
+                         + float3(0.28, 0.30, 0.34) * hoverRim) * hdrHoverShine;
+        float3 hdrTouch = (float3(0.46, 0.49, 0.54) * (touchCore * darkBody)
+                         + float3(0.18, 0.20, 0.23) * (touchHalo * darkBody)
+                         + float3(0.68, 0.72, 0.78) * touchRim) * hdrPressShine;
+        float maxHR = max(1.0, hdrMaxHeadroom);
+        glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHR);
+    }
+
+    float4 insideCol = float4(glassCol, 1.0);
+    float4 outCol;
+    outCol.a = insideMask + outsideCol.a * (1.0 - insideMask);
+    if (outCol.a > 1e-4) {
+        outCol.rgb = (insideCol.rgb * insideMask + outsideCol.rgb * outsideCol.a * (1.0 - insideMask)) / outCol.a;
+    } else {
+        outCol = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return outCol;
+}
+
+// ============================================================================
+// Pass 4: Crisp SDF UI Primitives
+// ============================================================================
+cbuffer UIRectCmdGPU : register(b0) {
+    float  ur_x, ur_y, ur_w, ur_h;
+    float  ur_radius;
+    float  ur_borderWidth;
+    float  ur_shadowBlur;
+    float  ur_shadowOffsetY;
+    float4 ur_fillColor;
+    float4 ur_borderColor;
+    float4 ur_shadowColor;
+    float4 ur_clipRect;
+    float  ur_viewportW;
+    float  ur_viewportH;
+    float  ur_mode;
+    float  ur_pad0;
+};
+
+float4 ui_rect_frag(FullscreenOut inp) : SV_Target {
+    float2 pt = inp.uv * float2(ur_viewportW, ur_viewportH);
+
+    if (ur_clipRect.z > 0.0 && ur_clipRect.w > 0.0) {
+        if (pt.x < ur_clipRect.x || pt.x > ur_clipRect.x + ur_clipRect.z ||
+            pt.y < ur_clipRect.y || pt.y > ur_clipRect.y + ur_clipRect.w) {
+            discard;
+        }
+    }
+
+    if (ur_mode > 1.5 && ur_mode < 2.5) {
+        if (pt.x < ur_x || pt.x > ur_x + ur_w || pt.y < ur_y || pt.y > ur_y + ur_h) discard;
+        float t = clamp((pt.y - ur_y) / max(1.0, ur_h), 0.0, 1.0);
+        return float4(ur_fillColor.rgb, pow(max(0.0, 1.0 - t), 1.8) * ur_fillColor.a);
+    }
+
+    if (ur_mode > 2.5) {
+        float2 center = float2(ur_x + ur_w * 0.5, ur_y + ur_h * 0.5);
+        float2 halfExt = float2(ur_w * 0.5, ur_h * 0.5);
+        float d = sdSquircleBox(pt - center, halfExt, ur_radius);
+        if (d > 1.0) discard;
+        float mask = smoothstep(0.6, -0.6, d);
+        float2 luv = (pt - float2(ur_x, ur_y)) / max(float2(1.0, 1.0), float2(ur_w, ur_h));
+        float3 col = lerp(float3(0.08, 0.38, 0.92), float3(0.86, 0.24, 0.52), luv.x);
+        col = lerp(col, float3(0.14, 0.80, 0.58), smoothstep(0.85, 0.10, length(luv - float2(0.18, 0.82))) * 0.78);
+        col = lerp(col, float3(1.00, 0.64, 0.16), smoothstep(0.70, 0.08, length(luv - float2(0.84, 0.22))) * 0.72);
+        col = lerp(col, float3(0.42, 0.18, 0.88), smoothstep(0.65, 0.10, length(luv - float2(0.54, 0.50))) * 0.55);
+        float stripe = sin((luv.x * 18.0 + luv.y * 6.0) * 3.14159) * 0.5 + 0.5;
+        col = lerp(col, float3(1.0, 1.0, 1.0), smoothstep(0.86, 0.96, stripe) * 0.22);
+        return float4(col, mask);
+    }
+
+    float2 center = float2(ur_x + ur_w * 0.5, ur_y + ur_h * 0.5);
+    float2 halfExt = float2(ur_w * 0.5, ur_h * 0.5);
+    float d = sdSquircleBox(pt - center, halfExt, ur_radius);
+
+    float maxOut = max(ur_shadowBlur * 2.0 + abs(ur_shadowOffsetY) + 4.5, ur_borderWidth + 2.0);
+    if (d > maxOut) discard;
+
+    if (ur_mode > 0.5 && ur_mode < 1.5) {
+        float outerR = smoothstep(3.9, 3.2, d) * smoothstep(-0.2, 0.3, d);
+        float innerR = smoothstep(0.2, -0.2, d) * smoothstep(-1.3, -0.8, d);
+        float a = max(outerR, innerR) * ur_fillColor.a;
+        if (a < 0.002) discard;
+        return float4(ur_fillColor.rgb, a);
+    }
+
+    float aa = 0.55;
+    float4 col = float4(0.0, 0.0, 0.0, 0.0);
+
+    if (ur_shadowColor.a > 0.001 && ur_shadowBlur > 0.0) {
+        float ds = sdSquircleBox(pt - center - float2(0.0, ur_shadowOffsetY), halfExt, ur_radius);
+        float sf = exp(-max(0.0, ds) / max(1.0, ur_shadowBlur * 0.55)) * smoothstep(ur_shadowBlur * 2.0, 0.0, max(0.0, ds));
+        col = float4(ur_shadowColor.rgb, ur_shadowColor.a * sf);
+    }
+
+    float fillMask = smoothstep(aa, -aa, d);
+    if (ur_fillColor.a > 0.001) {
+        float fa = ur_fillColor.a * fillMask;
+        float outA = fa + col.a * (1.0 - fa);
+        if (outA > 1e-4) {
+            col.rgb = (ur_fillColor.rgb * fa + col.rgb * col.a * (1.0 - fa)) / outA;
+            col.a = outA;
+        }
+    }
+
+    if (ur_borderWidth > 0.0 && ur_borderColor.a > 0.001) {
+        float bMask = smoothstep(aa, -aa, d) * smoothstep(-ur_borderWidth - aa, -ur_borderWidth + aa, d);
+        float ba = ur_borderColor.a * bMask;
+        float outA = ba + col.a * (1.0 - ba);
+        if (outA > 1e-4) {
+            col.rgb = (ur_borderColor.rgb * ba + col.rgb * col.a * (1.0 - ba)) / outA;
+            col.a = outA;
+        }
+    }
+
+    if (col.a < 0.002) discard;
+    return col;
+}
+
+// ============================================================================
+// Pass 5: Crisp Atlas Text Quad Shader + Blit / Present Shader (SDR & scRGB HDR)
+// ============================================================================
+cbuffer TextUniforms : register(b0) {
+    float tu_viewportW;
+    float tu_viewportH;
+    float tu_pad0;
+    float tu_pad1;
+};
+
+struct TextVertIn {
+    float2 pos   : POSITION;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+struct TextVertOut {
+    float4 pos   : SV_Position;
+    float2 uv    : TEXCOORD0;
+    float4 color : COLOR0;
+};
+
+TextVertOut text_vert(TextVertIn inp) {
+    TextVertOut o;
+    float nx = (inp.pos.x / tu_viewportW) * 2.0 - 1.0;
+    float ny = 1.0 - (inp.pos.y / tu_viewportH) * 2.0;
+    o.pos = float4(nx, ny, 0.0, 1.0);
+    o.uv  = inp.uv;
+    o.color = inp.color;
+    return o;
+}
+
+Texture2D<float> atlasTex : register(t0);
+
+float4 text_frag(TextVertOut inp) : SV_Target {
+    float a = atlasTex.Sample(linearClamp, inp.uv).r;
+    if (a < 0.005) discard;
+    return float4(inp.color.rgb, inp.color.a * a);
+}
+
+float4 blit_frag(FullscreenOut inp) : SV_Target {
+    return srcTex.Sample(linearClamp, inp.uv);
+}
+
+cbuffer PresentParams : register(b0) {
+    float pr_hdrEnabled;
+    float pr_sdrWhiteScale;
+    float pr_pad0;
+    float pr_pad1;
+};
+
+float3 extSrgbToLinear(float3 c) {
+    float3 a = abs(c);
+    float3 lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    return sign(c) * lin;
+}
+
+float4 present_frag(FullscreenOut inp) : SV_Target {
+    float4 c = srcTex.Sample(linearClamp, inp.uv);
+    if (pr_hdrEnabled > 0.5) {
+        return float4(extSrgbToLinear(c.rgb) * pr_sdrWhiteScale, 1.0);
+    }
+    return float4(clamp(c.rgb, 0.0, 1.0), 1.0);
+}

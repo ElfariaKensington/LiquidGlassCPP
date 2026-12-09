@@ -1,0 +1,30 @@
+# Build outputs & packages
+build/
+build-*/
+dist/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.app/
+*.zip
+*.tar.gz
+*.dmg
+
+# OS & editor artifacts
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log
+*.png
+*.jpg
+.env*

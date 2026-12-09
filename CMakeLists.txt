@@ -1,0 +1,87 @@
+cmake_minimum_required(VERSION 3.20)
+project(LiquidGlassCPP LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(LG_PLATFORM_SOURCES src/renderer_metal.mm src/platform_macos.mm)
+    set(LG_SHADER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.metal")
+elseif(WIN32)
+    set(LG_PLATFORM_SOURCES src/renderer_d3d11.cpp src/platform_win32.cpp)
+    set(LG_SHADER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.hlsl")
+elseif(UNIX)
+    set(LG_PLATFORM_SOURCES src/renderer_gl.cpp src/platform_linux.cpp)
+    set(LG_SHADER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.glsl")
+else()
+    message(FATAL_ERROR "Unsupported platform")
+endif()
+
+add_library(LiquidGlass STATIC ${LG_PLATFORM_SOURCES})
+target_include_directories(LiquidGlass PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+if(APPLE)
+    target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -mmacosx-version-min=14.0)
+    target_link_libraries(LiquidGlass PUBLIC
+        "-framework Cocoa"
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework CoreText"
+        "-framework CoreGraphics"
+        "-framework UniformTypeIdentifiers"
+        "-framework ImageIO"
+    )
+elseif(WIN32)
+    if(MSVC)
+        target_compile_options(LiquidGlass PRIVATE /W3 /utf-8 /EHsc)
+    else()
+        target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    endif()
+    target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32)
+elseif(UNIX)
+    find_package(X11 REQUIRED)
+    find_package(OpenGL REQUIRED COMPONENTS OpenGL GLX)
+    find_package(Freetype REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
+    target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    target_include_directories(LiquidGlass PRIVATE ${FREETYPE_INCLUDE_DIRS} ${FONTCONFIG_INCLUDE_DIRS} ${X11_INCLUDE_DIR})
+    target_link_libraries(LiquidGlass PUBLIC OpenGL::GL OpenGL::GLX ${X11_LIBRARIES} ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES} pthread dl)
+endif()
+
+option(LG_BUILD_DEMO "Build the interactive LiquidGlassDemo application" ON)
+
+if(LG_BUILD_DEMO)
+    add_executable(LiquidGlassDemo
+        demo/main.cpp
+        demo/demo_core.cpp
+        demo/demo_gallery.cpp
+        demo/demo_labs.cpp
+    )
+    target_link_libraries(LiquidGlassDemo PRIVATE LiquidGlass)
+
+    if(APPLE)
+        target_compile_options(LiquidGlassDemo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0)
+    elseif(WIN32)
+        if(MSVC)
+            target_compile_options(LiquidGlassDemo PRIVATE /W3 /utf-8 /EHsc)
+            target_link_options(LiquidGlassDemo PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+        else()
+            target_compile_options(LiquidGlassDemo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+            target_link_options(LiquidGlassDemo PRIVATE -mwindows)
+        endif()
+    elseif(UNIX)
+        target_compile_options(LiquidGlassDemo PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+    endif()
+
+    add_custom_command(TARGET LiquidGlassDemo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${LG_SHADER_FILE}"
+            "$<TARGET_FILE_DIR:LiquidGlassDemo>/"
+        COMMENT "Copying shader source alongside LiquidGlassDemo"
+    )
+endif()
