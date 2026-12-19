@@ -1,4 +1,6 @@
 #pragma once
+#include "timeline.hpp"
+#include "selection.hpp"
 #include "renderer.hpp"
 #include "customization.hpp"
 #include "platform.hpp"
@@ -35,7 +37,44 @@ struct ElementContext {
     float hdrMaxHeadroom = 1.26f;    // Subtle EDR ceiling in extended sRGB (1.0 = pure SDR)
     bool pointerDown = false;
     const AppCustomization* custom = nullptr;
+    bool blackBackdrop = false; // Dark toolbar over black content instead of the window gray.
+
+    float backdropChroma = 0;
+
+    // Optional appearance selection for a host-supplied, opaque sRGB
+    // background sample. The glass shader still samples the actual scene.
+    void adaptToBackdrop(Vec4 color) {
+        auto linear = [](float v) {
+            return v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+        };
+        const float luma = .2126f * linear(color.x) + .7152f * linear(color.y) + .0722f * linear(color.z);
+        darkMode = luma < .18f;
+        const float peak = std::max({color.x, color.y, color.z});
+        blackBackdrop = peak < .035f;
+        backdropChroma = peak - std::min({color.x, color.y, color.z});
+    }
 };
+
+// Resolve shared colors once. Local control colors take precedence.
+inline ThemeColors themeFor(const ElementContext& ctx) {
+    auto colors = makeThemeColors(ctx.darkMode);
+    if (!ctx.custom) return colors;
+    const auto& t = ctx.custom->theme;
+    if (t.windowBackground) colors.windowBg = *t.windowBackground;
+    if (t.cardBackground) colors.groupBoxBg = *t.cardBackground;
+    if (t.cardBorder) colors.groupBoxBorder = *t.cardBorder;
+    if (t.separator) colors.separator = *t.separator;
+    if (t.accentColor) colors.accentBlue = colors.focusRing = *t.accentColor;
+    if (t.destructiveColor) colors.destructiveRed = *t.destructiveColor;
+    if (t.textPrimary) colors.textPrimary = *t.textPrimary;
+    if (t.textSecondary) colors.textSecondary = *t.textSecondary;
+    if (t.textDisabled) colors.textDisabled = *t.textDisabled;
+    if (t.borderedIdle) colors.borderedIdle = *t.borderedIdle;
+    if (t.borderedClicked) colors.borderedClicked = *t.borderedClicked;
+    if (t.trackOff) colors.controlOffIdle = *t.trackOff;
+    if (t.trackOn) colors.systemGreen = *t.trackOn;
+    return colors;
+}
 
 // Exact canonical macOS 27 drag liquid-gel wobble (~1.3 Hz natural cadence).
 // Symmetric horizontal stretch on speed (left or right), vertical ring-down on brake/stop.
@@ -186,11 +225,22 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.hdrHoverShine      = ctx.enableHoverHdrShine ? std::max(0.0f, ctx.hdrHoverShine) : 0.0f;
     cmd.hdrPressShine      = ctx.enablePressHdrShine ? std::max(0.0f, ctx.hdrPressShine) : 0.0f;
     cmd.hdrMaxHeadroom     = std::max(1.0f, ctx.hdrMaxHeadroom);
-    cmd.padHdr0            = 0.0f;
+    cmd.hoverRimBias            = 0.0f;
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
     return cmd;
+}
+
+// Compact buttons concentrate the pointer highlight into a narrow rim.
+// Keep the highlight visible with about 7% headroom above white on press.
+// Explicit host overrides are applied after this adjustment.
+inline ElementContext toolbarGlassContext(ElementContext ctx) {
+    constexpr float gain = 0.28f;
+    ctx.hdrHoverShine *= gain;
+    ctx.hdrPressShine *= gain;
+    ctx.hdrMaxHeadroom = 1.f + (ctx.hdrMaxHeadroom - 1.f) * gain;
+    return ctx;
 }
 
 inline UIRectCmdGPU makeRectCmd(const ElementContext& ctx, const Rect& r, float radius,
@@ -249,29 +299,54 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
 // --- Native Content-Area Push Button (macOS 27 3 Rg: 24pt tall, 6pt corners) ---
 inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect& r,
                            const std::string& label, Vec4 bg, Vec4 textColor,
-                           Vec4 clip = {}, bool overlay = false, float cornerRadius = 6.0f) {
-    auto rc = makeRectCmd(ctx, r, cornerRadius, bg, {}, 0.0f, {}, 0.0f, 0.0f, clip);
-    if (overlay) out.uiOverlayRects.push_back(rc);
-    else         out.uiMainRects.push_back(rc);
-    putTextCmd(ctx, out, label, r.center().x, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, overlay ? 2 : 1, clip);
+                           Vec4 clip = {}, bool overlay = false, float cornerRadius = 6.0f,
+                           const PushButtonConfig* cfg = nullptr, ControlState state = {}) {
+    if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
+    if (cfg) {
+        bg = cfg->idleColor.value_or(bg);
+        if (state.hovered) bg = cfg->hoverColor.value_or(bg);
+        if (state.pressed) bg = cfg->pressedColor.value_or(bg);
+        textColor = cfg->textColor.value_or(textColor);
+        cornerRadius = resolveCornerRadius(cfg->cornerRadius, r.h);
+    }
+    if (!state.enabled) { bg.w *= .5f; textColor.w *= .42f; }
+    auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
+    rects.push_back(makeRectCmd(ctx, r, cornerRadius, bg, cfg ? cfg->borderColor.value_or(Vec4{}) : Vec4{},
+                                cfg ? std::max(0.f, cfg->borderWidth) : 0.f, {}, 0, 0, clip));
+    if (state.enabled && state.focused)
+        rects.push_back(makeRectCmd(ctx, r.inset(-2), cornerRadius + 2, {}, themeFor(ctx).focusRing,
+                                    2, {}, 0, 0, clip));
+    if (!label.empty())
+        putTextCmd(ctx, out, label, r.center().x, r.center().y, cfg ? cfg->fontSize : 13.f,
+                   cfg ? cfg->fontWeight : FontWeight::Medium, textColor, 1, overlay ? 2 : 1, clip);
 }
 
-// --- Native Pop-up Dropdown Button (macOS 27 3 Rg: 24pt, corners 6, #000@8% / #FFF@14%, plain chevron) ---
 inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                             const Rect& r, const std::string& selectedLabel, bool pressed = false,
-                            Vec4 clip = {}) {
-    out.uiMainRects.push_back(makeRectCmd(ctx, r, 6.0f, pressed ? tc.borderedClicked : tc.borderedIdle,
-                                          {}, 0.0f, {}, 0.0f, 0.0f, clip));
-    putTextCmd(ctx, out, selectedLabel, r.x + 12.0f, r.center().y, 13.0f, FontWeight::Medium, tc.textPrimary, 0, 1, clip);
-    putTextCmd(ctx, out, "sf:chevron.up.chevron.down", r.right() - 13.0f, r.center().y, 10.5f,
-               FontWeight::Semibold, tc.textPrimary, 1, 1, clip);
+                            Vec4 clip = {}, const PushButtonConfig* cfg = nullptr, ControlState state = {},
+                            const std::string& indicator = "sf:chevron.up.chevron.down") {
+    if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
+    state.pressed |= pressed;
+    drawPushButton(ctx, out, r, {}, state.pressed ? tc.borderedClicked : tc.borderedIdle,
+                   tc.textPrimary, clip, false, 6, cfg, state);
+    auto color = cfg ? cfg->textColor.value_or(tc.textPrimary) : tc.textPrimary;
+    if (!state.enabled) color.w *= .42f;
+    float pad = cfg ? cfg->padX : 12.f;
+    putTextCmd(ctx, out, selectedLabel, r.x + pad, r.center().y, cfg ? cfg->fontSize : 13.f,
+               cfg ? cfg->fontWeight : FontWeight::Medium, color, 0, 1, clip);
+    if (!indicator.empty())
+        putTextCmd(ctx, out, indicator, r.right() - pad - 1, r.center().y, 10.5f,
+                   FontWeight::Semibold, color, 1, 1, clip);
 }
 
-// --- Native Popover Trigger Button (macOS 27 3 Rg: 24pt, corners 6, #000@8% / #FFF@14%) ---
 inline void drawPopoverButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
-                              const Rect& r, bool isOpen, bool pressed = false, Vec4 clip = {}) {
-    drawPushButton(ctx, out, r, isOpen ? "Close Popover" : "Open Popover",
-                   pressed ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, clip, false, 6.0f);
+                              const Rect& r, bool isOpen, bool pressed = false, Vec4 clip = {},
+                              const PushButtonConfig* cfg = nullptr, ControlState state = {},
+                              const std::string& title = "Open Popover",
+                              const std::string& alternateTitle = "Close Popover") {
+    state.pressed |= pressed;
+    drawPushButton(ctx, out, r, isOpen ? alternateTitle : title,
+                   state.pressed ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, clip, false, 6, cfg, state);
 }
 
 // --- Crystal Lens Switch (uses canonical default LiquidGelWobble) ---
@@ -471,6 +546,19 @@ struct TextEditState {
     float lastEditTime = -10.0f;
     bool mouseSelecting = false;
 
+    // These policies govern interactive edits. The host can still bind a
+    // value with setText(). A nonselectable field is also read-only.
+    bool isEditable = true, isSelectable = true, allowsUndo = true;
+    enum class Alignment { Left, Center, Right };
+    Alignment alignment = Alignment::Left;
+    bool centersPlaceholder = false;
+    size_t maximumCharacters = 0; // Unicode scalars in UTF-8, zero means unlimited
+    std::function<std::string(const std::string&)> inputFilter;
+    // UTF-8 byte offset, byte count, replacement. Return false to veto an edit.
+    std::function<bool(size_t, size_t, const std::string&)> shouldChangeText;
+
+    bool canEdit() const { return isEditable && isSelectable; }
+
     // Cached layout metrics updated automatically by drawTextField / drawGlassSearchBar
     float lastTextOriginX = 0.0f;
     float lastTextAreaW = 0.0f;
@@ -544,7 +632,16 @@ struct TextEditState {
         return p;
     }
 
+    void setSelectedRange(size_t location, size_t length) {
+        if (!isSelectable) return;
+        selAnchor = std::min(location, text.size());
+        caret = selAnchor + std::min(length, text.size() - selAnchor);
+        clampOffsets();
+        breakUndoCoalescing();
+    }
+
     void selectWordAt(size_t p) {
+        if (!isSelectable) return;
         clampOffsets();
         if (text.empty()) { selAnchor = caret = 0; return; }
         size_t idx = (p >= text.size()) ? prevChar(text.size()) : p;
@@ -570,17 +667,26 @@ struct TextEditState {
     }
 
     void selectAll(float nowTime = 0.0f) {
+        if (!isSelectable) return;
         selAnchor = 0;
         caret = text.size();
         lastEditTime = nowTime;
         typingBurst = false;
     }
 
+    void breakUndoCoalescing() { typingBurst = false; }
+    void clearHistory() {
+        undoStack.clear();
+        redoStack.clear();
+        breakUndoCoalescing();
+    }
     void pushUndo() {
-        if (!undoStack.empty() && undoStack.back().text == text && undoStack.back().caret == caret) return;
+        if (!allowsUndo) { clearHistory(); return; }
+        redoStack.clear();
+        if (!undoStack.empty() && undoStack.back().text == text && undoStack.back().caret == caret &&
+            undoStack.back().anchor == selAnchor) return;
         undoStack.push_back({text, caret, selAnchor});
         if (undoStack.size() > 64) undoStack.erase(undoStack.begin());
-        redoStack.clear();
     }
 
     void deleteSelectionRaw() {
@@ -590,14 +696,59 @@ struct TextEditState {
         caret = selAnchor = a;
     }
 
-    void clear(float nowTime = 0.0f) {
-        if (text.empty()) return;
-        pushUndo();
-        text.clear();
-        caret = selAnchor = 0;
-        scrollX = 0.0f;
+    bool acceptsReplacement(size_t first, size_t last, const std::string& replacement) const {
+        if (!canEdit() || first > last || last > text.size()) return false;
+        auto boundary = [&](size_t p) { return p == text.size() || (text[p] & 0xc0) != 0x80; };
+        if (!boundary(first) || !boundary(last)) return false;
+        if (maximumCharacters && !replacement.empty()) {
+            auto start = [](unsigned char c) { return (c & 0xc0) != 0x80; };
+            size_t count = std::count_if(text.begin(), text.begin() + first, start) +
+                           std::count_if(text.begin() + last, text.end(), start) +
+                           std::count_if(replacement.begin(), replacement.end(), start);
+            if (count > maximumCharacters) return false;
+        }
+        return !shouldChangeText || shouldChangeText(first, last - first, replacement);
+    }
+
+    // Half-open UTF-8 byte range. Rejection leaves selection and history intact.
+    bool replaceRange(size_t first, size_t last, std::string replacement, float nowTime = 0,
+                      bool typing = false) {
+        if (!canEdit()) return false;
+        if (!replacement.empty()) {
+            if (inputFilter) replacement = inputFilter(replacement);
+            replacement = filterPrintableUTF8(replacement, !typing);
+            if (replacement.empty()) return false;
+        } else if (first == last) return false;
+        if (!acceptsReplacement(first, last, replacement)) return false;
+        const bool group = typing && replacement != " " && allowsUndo;
+        if (!group || !typingBurst || first != last) pushUndo();
+        text.replace(first, last - first, replacement);
+        caret = selAnchor = first + replacement.size();
         lastEditTime = nowTime;
-        typingBurst = false;
+        typingBurst = group;
+        return true;
+    }
+
+    bool restoreHistory(bool redo, float nowTime) {
+        auto& source = redo ? redoStack : undoStack;
+        auto& target = redo ? undoStack : redoStack;
+        if (!allowsUndo || source.empty() || !acceptsReplacement(0, text.size(), source.back().text))
+            return false;
+        target.push_back({text, caret, selAnchor});
+        text = std::move(source.back().text);
+        caret = source.back().caret;
+        selAnchor = source.back().anchor;
+        source.pop_back();
+        clampOffsets();
+        lastEditTime = nowTime;
+        breakUndoCoalescing();
+        return true;
+    }
+    bool undo(float nowTime = 0) { return restoreHistory(false, nowTime); }
+    bool redo(float nowTime = 0) { return restoreHistory(true, nowTime); }
+
+    void clear(float nowTime = 0.0f) {
+        if (replaceRange(0, text.size(), {}, nowTime)) scrollX = 0;
     }
 
     void updateLayoutCache(MetalRenderer& renderer, float textOriginX, float textAreaW,
@@ -643,9 +794,10 @@ struct TextEditState {
     }
 
     void handleMouseDown(float mouseX, int clickCount, bool shiftHeld, float nowTime) {
+        if (!isSelectable) return;
         clampOffsets();
         float localX = mouseX - lastTextOriginX + scrollX;
-        size_t pos = byteAtLocalX(localX);
+        size_t pos = std::min(text.size(), byteAtLocalX(localX));
         if (clickCount >= 3) {
             selectAll(nowTime);
             mouseSelecting = false;
@@ -663,9 +815,10 @@ struct TextEditState {
 
     void handleMouseDrag(float mouseX, float nowTime) {
         if (!mouseSelecting) return;
+        if (!isSelectable) return;
         clampOffsets();
         float localX = mouseX - lastTextOriginX + scrollX;
-        caret = byteAtLocalX(localX);
+        caret = std::min(text.size(), byteAtLocalX(localX));
         lastEditTime = nowTime;
     }
 
@@ -702,6 +855,12 @@ struct TextEditState {
                     cp = ((b0 & 0x07) << 18) | (((unsigned char)raw[i + 1] & 0x3F) << 12) |
                          (((unsigned char)raw[i + 2] & 0x3F) << 6) | ((unsigned char)raw[i + 3] & 0x3F);
                 }
+                // Reject malformed sequences, surrogate code points and overlong encodings.
+                bool valid = len > 1 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) &&
+                             cp >= (len == 2 ? 0x80u : len == 3 ? 0x800u : 0x10000u);
+                for (size_t j = 1; j < len && valid; ++j)
+                    valid = (raw[i + j] & 0xc0) == 0x80;
+                if (!valid) { ++i; continue; }
                 // Filter out macOS NSEvent function-key private-use codepoints (U+F700..U+F8FF)
                 if (!(cp >= 0xF700 && cp <= 0xF8FF)) {
                     out.append(raw, i, len);
@@ -713,6 +872,7 @@ struct TextEditState {
     }
 
     TextEditAction handleKey(const InputEvent& ev, float nowTime) {
+        if (!isSelectable) return TextEditAction::None;
         clampOffsets();
         char low = (ev.ch >= 'A' && ev.ch <= 'Z') ? (char)(ev.ch - 'A' + 'a') : ev.ch;
 
@@ -745,68 +905,16 @@ struct TextEditState {
                 return TextEditAction::Handled;
             }
             if (low == 'x' && !ev.alt) {
-                if (hasSelection()) {
-                    setClipboardText(selectedText());
-                    pushUndo();
-                    deleteSelectionRaw();
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
+                auto cut = selectedText();
+                if (!cut.empty() && replaceRange(selMin(), selMax(), {}, nowTime)) setClipboardText(cut);
                 return TextEditAction::Handled;
             }
             if (low == 'v' && !ev.alt) {
-                std::string clip = filterPrintableUTF8(getClipboardText(), true);
-                if (!clip.empty() || hasSelection()) {
-                    pushUndo();
-                    deleteSelectionRaw();
-                    text.insert(caret, clip);
-                    caret += clip.size();
-                    selAnchor = caret;
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
+                if (canEdit()) replaceRange(selMin(), selMax(), getClipboardText(), nowTime);
                 return TextEditAction::Handled;
             }
-            if (low == 'y' && !ev.alt && !ev.shift) { // Windows/Linux Ctrl+Y Redo
-                if (!redoStack.empty()) {
-                    undoStack.push_back({text, caret, selAnchor});
-                    auto s = redoStack.back();
-                    redoStack.pop_back();
-                    text = std::move(s.text);
-                    caret = s.caret;
-                    selAnchor = s.anchor;
-                    clampOffsets();
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
-                return TextEditAction::Handled;
-            }
-            if (low == 'z' && !ev.alt) {
-                if (ev.shift) { // Redo (Cmd/Ctrl+Shift+Z)
-                    if (!redoStack.empty()) {
-                        undoStack.push_back({text, caret, selAnchor});
-                        auto s = redoStack.back();
-                        redoStack.pop_back();
-                        text = std::move(s.text);
-                        caret = s.caret;
-                        selAnchor = s.anchor;
-                        clampOffsets();
-                        lastEditTime = nowTime;
-                        typingBurst = false;
-                    }
-                } else { // Undo (Cmd/Ctrl+Z)
-                    if (!undoStack.empty()) {
-                        redoStack.push_back({text, caret, selAnchor});
-                        auto s = undoStack.back();
-                        undoStack.pop_back();
-                        text = std::move(s.text);
-                        caret = s.caret;
-                        selAnchor = s.anchor;
-                        clampOffsets();
-                        lastEditTime = nowTime;
-                        typingBurst = false;
-                    }
-                }
+            if (!ev.alt && (low == 'z' || (low == 'y' && !ev.shift))) {
+                restoreHistory(low == 'y' || ev.shift, nowTime);
                 return TextEditAction::Handled;
             }
         }
@@ -849,36 +957,13 @@ struct TextEditState {
             if (low == 'e') { moveTo(text.size(), ev.shift); return TextEditAction::Handled; }
             if (low == 'b') { moveTo(prevChar(caret), ev.shift); return TextEditAction::Handled; }
             if (low == 'f') { moveTo(nextChar(caret), ev.shift); return TextEditAction::Handled; }
-            if (low == 'k') { // Delete to end of line
-                if (caret < text.size()) {
-                    pushUndo();
-                    setClipboardText(text.substr(caret));
-                    text.erase(caret);
-                    selAnchor = caret;
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
+            if (low == 'k') {
+                auto cut = text.substr(caret);
+                if (replaceRange(caret, text.size(), {}, nowTime)) setClipboardText(cut);
                 return TextEditAction::Handled;
             }
-            if (low == 'u') { // Delete to start of line
-                if (caret > 0) {
-                    pushUndo();
-                    text.erase(0, caret);
-                    caret = selAnchor = 0;
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
-                return TextEditAction::Handled;
-            }
-            if (low == 'w') { // Delete word left
-                size_t p = prevWord(caret);
-                if (p < caret) {
-                    pushUndo();
-                    text.erase(p, caret - p);
-                    caret = selAnchor = p;
-                    lastEditTime = nowTime;
-                    typingBurst = false;
-                }
+            if (low == 'u' || low == 'w') {
+                replaceRange(low == 'u' ? 0 : prevWord(caret), caret, {}, nowTime);
                 return TextEditAction::Handled;
             }
             if (low == 'h' || low == 'd') {
@@ -889,35 +974,15 @@ struct TextEditState {
         }
 #endif
 
-        // Backspace (51 or macOS Ctrl+H)
-        if (ev.keyCode == 51 || (ev.ctrl && !ev.cmd && low == 'h')) {
-            if (hasSelection()) {
-                pushUndo();
-                deleteSelectionRaw();
-            } else if (caret > 0) {
-                pushUndo();
-                size_t from = lineMod ? 0 : (wordMod ? prevWord(caret) : prevChar(caret));
-                text.erase(from, caret - from);
-                caret = selAnchor = from;
+        bool backward = ev.keyCode == KeyCode::Backspace || (ev.ctrl && !ev.cmd && low == 'h');
+        bool forward = ev.keyCode == KeyCode::ForwardDelete || (ev.ctrl && !ev.cmd && low == 'd');
+        if (backward || forward) {
+            size_t first = selMin(), last = selMax();
+            if (!hasSelection()) {
+                if (backward) first = lineMod ? 0 : wordMod ? prevWord(caret) : prevChar(caret);
+                else last = lineMod ? text.size() : wordMod ? nextWord(caret) : nextChar(caret);
             }
-            lastEditTime = nowTime;
-            typingBurst = false;
-            return TextEditAction::Handled;
-        }
-
-        // Forward Delete (117 or macOS Ctrl+D)
-        if (ev.keyCode == 117 || (ev.ctrl && !ev.cmd && low == 'd')) {
-            if (hasSelection()) {
-                pushUndo();
-                deleteSelectionRaw();
-            } else if (caret < text.size()) {
-                pushUndo();
-                size_t to = lineMod ? text.size() : (wordMod ? nextWord(caret) : nextChar(caret));
-                text.erase(caret, to - caret);
-                selAnchor = caret;
-            }
-            lastEditTime = nowTime;
-            typingBurst = false;
+            replaceRange(first, last, {}, nowTime);
             return TextEditAction::Handled;
         }
 
@@ -926,15 +991,7 @@ struct TextEditState {
             std::string raw = !ev.text.empty() ? ev.text : (ev.ch ? std::string(1, ev.ch) : std::string{});
             std::string ins = filterPrintableUTF8(raw, false);
             if (!ins.empty()) {
-                if (!typingBurst || hasSelection() || ins == " ") {
-                    pushUndo();
-                }
-                deleteSelectionRaw();
-                text.insert(caret, ins);
-                caret += ins.size();
-                selAnchor = caret;
-                lastEditTime = nowTime;
-                typingBurst = (ins != " ");
+                replaceRange(selMin(), selMax(), std::move(ins), nowTime, true);
                 return TextEditAction::Handled;
             }
         }
@@ -948,9 +1005,11 @@ inline void drawEditableTextContent(const ElementContext& ctx, DrawList& out, Me
                                     const std::string& placeholder, bool focused,
                                     float textOriginX, float fontSize, FontWeight valueWeight,
                                     Vec4 valueCol, Vec4 placeholderCol, Vec4 innerClip, int tier,
-                                    bool overlay) {
+                                    bool overlay, const Vec4* selectionColor = nullptr,
+                                    const Vec4* caretColor = nullptr) {
     state.clampOffsets();
-    state.updateLayoutCache(renderer, textOriginX, innerClip.z, fontSize, valueWeight);
+    float fontScale = ctx.custom ? clampf(ctx.custom->theme.fontScale, .5f, 2.5f) : 1.f;
+    state.updateLayoutCache(renderer, textOriginX, innerClip.z, fontSize * fontScale, valueWeight);
 
     float totalW = state.charXs.empty() ? 0.0f : state.charXs.back();
     float viewW = std::max(8.0f, innerClip.z - 4.0f);
@@ -962,27 +1021,34 @@ inline void drawEditableTextContent(const ElementContext& ctx, DrawList& out, Me
     state.scrollX = clampf(state.scrollX, 0.0f, std::max(0.0f, totalW - viewW));
 
     auto& dstRects = overlay ? out.uiOverlayRects : out.uiMainRects;
-    float drawX = textOriginX - state.scrollX;
+    auto alignment = state.empty() && state.centersPlaceholder && !focused
+                   ? TextEditState::Alignment::Center : state.alignment;
+    float factor = alignment == TextEditState::Alignment::Center ? .5f :
+                   alignment == TextEditState::Alignment::Right ? 1.f : 0.f;
+    state.lastTextOriginX += factor * std::max(0.f, viewW - totalW);
+    float drawX = state.lastTextOriginX - state.scrollX;
 
     // Selection highlight behind text (exact translucent Apple Blue)
-    if (focused && state.hasSelection()) {
+    if (focused && state.isSelectable && state.hasSelection()) {
         float x0 = drawX + state.xAtByte(state.selMin());
         float x1 = drawX + state.xAtByte(state.selMax());
         float selH = clampf(r.h - 10.0f, 15.0f, 20.0f);
         Vec4 selCol = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z,
                                  ctx.darkMode ? 0.44f : 0.26f);
+        if (selectionColor) selCol = *selectionColor;
         dstRects.push_back(makeRectCmd(ctx, {x0 - 1.0f, r.center().y - selH * 0.5f,
                                              std::max(3.0f, x1 - x0 + 2.0f), selH},
-                                       4.0f, selCol, {}, 0.0f, {}, 0.0f, 0.0f, innerClip));
+                                       selectionColor ? 0.f : 4.f, selCol, {}, 0.0f, {}, 0.0f, 0.0f, innerClip));
     }
 
     putTextCmd(ctx, out, state.text.empty() ? placeholder : state.text,
                drawX, r.center().y, fontSize,
                state.text.empty() ? FontWeight::Regular : valueWeight,
-               state.text.empty() ? placeholderCol : valueCol, 0, tier, innerClip);
+               state.text.empty() ? placeholderCol : valueCol,
+               state.empty() ? int(alignment) : 0, tier, innerClip);
 
     // Caret (solid immediately after key/mouse edit, then crisp macOS blink; hidden while selection active)
-    if (focused && !state.hasSelection()) {
+    if (focused && state.canEdit() && !state.hasSelection()) {
         float sinceEdit = ctx.time - state.lastEditTime;
         bool visible = (sinceEdit >= 0.0f && sinceEdit < 0.55f) || (std::fmod(std::max(0.0f, sinceEdit), 1.0f) < 0.55f);
         if (visible) {
@@ -990,7 +1056,7 @@ inline void drawEditableTextContent(const ElementContext& ctx, DrawList& out, Me
             float caretX = drawX + state.xAtByte(state.caret);
             caretX = clampf(caretX, innerClip.x, innerClip.x + innerClip.z - 2.0f);
             dstRects.push_back(makeRectCmd(ctx, {caretX, r.center().y - caretH * 0.5f, 2.0f, caretH},
-                                           1.0f, tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, innerClip));
+                                           1.0f, caretColor ? *caretColor : tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, innerClip));
         }
     }
 }
@@ -1001,6 +1067,8 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
                                bool focused, float focusAmt, const std::string& placeholder = "Search",
                                bool overlay = true, const SearchBarConfig* cfg = nullptr,
                                float hoverAmt = -1.0f, float pressAmt = -1.0f, float scale = -1.0f) {
+    if (!cfg && ctx.custom) cfg = &ctx.custom->searchBar;
+    if ((cfg && !cfg->visible) || r.w <= 0 || r.h <= 0) return {};
     float cr = (cfg && cfg->cornerRadius >= 0.0f) ? resolveCornerRadius(cfg->cornerRadius, r.h) : (r.h * 0.5f);
     float fontSize = cfg ? cfg->fontSize : 13.5f;
     std::string icon = cfg ? cfg->icon : "sf:magnifyingglass";
@@ -1011,9 +1079,20 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     float effScale = (scale > 0.0f) ? scale
                                     : ((effPress > 0.01f) ? lerpf(1.0f, 1.032f, effPress)
                                                           : lerpf(1.0f, 1.012f, effHover));
-    GlassCmdGPU g = makeGlassCmd(ctx, r, cr, GlassVariant::ControlPill, {}, {},
+    auto variant = cfg ? cfg->glass.variant.value_or(GlassVariant::ControlPill) : GlassVariant::ControlPill;
+    if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
+    GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {},
                                  effHover, effPress, clampf(focusAmt, 0.0f, 1.0f), effScale);
-    if (cfg) applyGlassOverride(g, cfg->glass, false);
+    if (cfg) applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
+    if (cfg && cfg->focusRingWidth <= 0) g.focusAmount = 0;
+    if (cfg && cfg->focusRingColor && cfg->focusRingWidth > 0 && focusAmt > 0) {
+        g.focusAmount = 0;
+        Vec4 color = *cfg->focusRingColor;
+        color.w *= clampf(focusAmt, 0, 1);
+        float width = cfg->focusRingWidth;
+        (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
+            makeRectCmd(ctx, r.inset(-width), g.shapes[0].radius + width, {}, color, width));
+    }
     if (overlay) out.glassOverlay.push_back(g);
     else         out.glassMain.push_back(g);
 
@@ -1021,18 +1100,24 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     Vec4 icCol = (cfg && cfg->iconColor) ? *cfg->iconColor : tc.textSecondary;
     Vec4 phCol = (cfg && cfg->placeholderColor) ? *cfg->placeholderColor : tc.textSecondary;
     Vec4 txCol = (cfg && cfg->textColor) ? *cfg->textColor : tc.textPrimary;
-    float textOriginX = r.x + 33.0f;
-    float rightPad = state.text.empty() ? 12.0f : 31.0f;
-    Vec4 innerClip = {textOriginX - 2.0f, r.y, std::max(4.0f, r.right() - rightPad - (textOriginX - 2.0f)), r.h};
+    float leading = cfg ? std::max(0.f, cfg->leadingInset) : 0.f;
+    float trailing = cfg ? std::max(0.f, cfg->trailingInset) : 0.f;
+    float textOriginX = r.x + leading + (icon.empty() ? 12.f : 33.f);
+    bool showClear = state.canEdit() && (!cfg || cfg->showClearButton) && !state.text.empty() && r.right() - trailing - textOriginX >= 38;
+    float rightPad = showClear ? 31.f : 12.f;
+    if (textOriginX + rightPad >= r.right() - trailing) return {};
+    Vec4 innerClip = {textOriginX - 2.0f, r.y, std::max(4.0f, r.right() - trailing - rightPad - (textOriginX - 2.0f)), r.h};
 
-    putTextCmd(ctx, out, icon, r.x + 19.0f, r.center().y, fontSize, FontWeight::Medium, icCol, 1, tier);
+    if (!icon.empty()) putTextCmd(ctx, out, icon, r.x + leading + 19.0f, r.center().y, fontSize, FontWeight::Medium, icCol, 1, tier);
     drawEditableTextContent(ctx, out, renderer, tc, r, state, ph, focused,
-                            textOriginX, fontSize, FontWeight::Regular, txCol, phCol, innerClip, tier, overlay);
+                            textOriginX, fontSize, cfg ? cfg->fontWeight : FontWeight::Regular,
+                            txCol, phCol, innerClip, tier, overlay,
+                            cfg && cfg->selectionColor ? &*cfg->selectionColor : nullptr,
+                            cfg && cfg->caretColor ? &*cfg->caretColor : nullptr);
 
     Rect clrR{};
-    bool showClear = cfg ? cfg->showClearButton : true;
-    if (showClear && !state.text.empty()) {
-        clrR = {r.right() - 25.0f, r.center().y - 9.0f, 18.0f, 18.0f};
+    if (showClear) {
+        clrR = {r.right() - trailing - 25.0f, r.center().y - 9.0f, 18.0f, 18.0f};
         bool clrHov = clrR.inset(-3.0f).contains(ctx.mouse);
         auto& dst = overlay ? out.uiOverlayRects : out.uiMainRects;
         dst.push_back(makeRectCmd(ctx, clrR, 9.0f, clrHov ? tc.borderedClicked : tc.borderedIdle));
@@ -1060,11 +1145,15 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
                           const std::string& placeholder, bool focused, Vec4 clip = {},
                           float focusAmt = -1.0f, float cornerRadius = -1.0f,
                           float hoverAmt = -1.0f, float pressAmt = -1.0f, float scale = -1.0f,
-                          bool overlay = false, const std::string& leadingIcon = "") {
+                          bool overlay = false, const std::string& leadingIcon = "",
+                          const TextFieldConfig* cfg = nullptr) {
+    if (r.w <= 0 || r.h <= 0) return {};
+    if (!cfg && ctx.custom) cfg = &ctx.custom->controls.textField;
     float fa = (focusAmt >= 0.0f) ? clampf(focusAmt, 0.0f, 1.0f) : (focused ? 1.0f : 0.0f);
     float cr = (cornerRadius >= 0.0f) ? resolveCornerRadius(cornerRadius, r.h)
                                       : std::min(10.0f, r.h * 0.34f);
 
+    if (cfg) cr = resolveCornerRadius(cfg->cornerRadius, r.h);
     bool inField = r.contains(ctx.mouse);
     float effHover = (hoverAmt >= 0.0f) ? clampf(hoverAmt, 0.0f, 1.0f) : (inField ? 1.0f : 0.0f);
     float effPress = (pressAmt >= 0.0f) ? clampf(pressAmt, 0.0f, 1.0f) : ((inField && ctx.pointerDown) ? 1.0f : 0.0f);
@@ -1072,21 +1161,28 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
                                     : ((effPress > 0.01f) ? lerpf(1.0f, 1.022f, effPress)
                                                           : lerpf(1.0f, 1.008f, effHover));
 
-    // Tactile frosted Liquid Glass input surface with smooth specular rim & HDR touch shine
-    GlassCmdGPU g = makeGlassCmd(ctx, r, cr, GlassVariant::ControlPill, {}, clip,
-                                 effHover, effPress, fa, effScale);
-    g.refractionAmount   = std::min(11.0f, cr * 0.95f) * ctx.optRefract;
-    g.refractionHeight   = std::min(7.5f, cr * 0.65f) * ctx.optBevel;
-    g.blurMix            = clampf(0.46f * ctx.optBlur, 0.0f, 1.0f);
-    g.rimHighlightAmount = (ctx.darkMode ? 0.46f : 0.68f) * ctx.optRim;
-    g.shadowOffsetY      = 2.0f;
-    g.shadowBlur         = 9.0f;
-    g.shadowAlpha        = (ctx.darkMode ? 0.26f : 0.07f) * ctx.optShadow;
-    g.fillColor          = ctx.darkMode
-                               ? Vec4::rgba(0.18f, 0.19f, 0.22f, lerpf(0.46f, 0.62f, fa))
-                               : Vec4::rgba(1.00f, 1.00f, 1.00f, lerpf(0.62f, 0.84f, fa));
-    if (overlay) out.glassOverlay.push_back(g);
-    else         out.glassMain.push_back(g);
+    if (!cfg || cfg->useGlassSurface) {
+        auto variant = cfg ? cfg->glass.variant.value_or(GlassVariant::ControlPill) : GlassVariant::ControlPill;
+        if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
+        auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, cfg ? 0 : fa, effScale);
+        if (!cfg || !cfg->glass.variant) {
+            g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
+            g.refractionHeight = std::min(7.5f, cr * .65f) * ctx.optBevel;
+            g.blurMix = clampf(.46f * ctx.optBlur, 0.f, 1.f);
+            g.rimHighlightAmount = (ctx.darkMode ? .46f : .68f) * ctx.optRim;
+            g.shadowOffsetY = 2.f;
+            g.shadowBlur = 9.f;
+            g.shadowAlpha = (ctx.darkMode ? .26f : .07f) * ctx.optShadow;
+            g.fillColor = ctx.darkMode ? Vec4::rgba(.18f, .19f, .22f, lerpf(.46f, .62f, fa))
+                                       : Vec4::rgba(1.f, 1.f, 1.f, lerpf(.62f, .84f, fa));
+        }
+        if (cfg) {
+            if (cfg->fillColor) g.fillColor = *cfg->fillColor;
+            applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
+            cr = g.shapes[0].radius;
+        }
+        (overlay ? out.glassOverlay : out.glassMain).push_back(g);
+    }
 
     auto& dstRects = overlay ? out.uiOverlayRects : out.uiMainRects;
     int tier = overlay ? 2 : 1;
@@ -1095,20 +1191,26 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
     Vec4 idleBorder = ctx.darkMode ? Vec4::rgba(1.0f, 1.0f, 1.0f, lerpf(0.11f, 0.18f, effHover))
                                    : Vec4::rgba(0.0f, 0.0f, 0.0f, lerpf(0.09f, 0.15f, effHover));
     Vec4 focusBorder = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.58f);
-    Vec4 strokeCol{
-        lerpf(idleBorder.x, focusBorder.x, fa),
-        lerpf(idleBorder.y, focusBorder.y, fa),
-        lerpf(idleBorder.z, focusBorder.z, fa),
-        lerpf(idleBorder.w, focusBorder.w, fa)
-    };
-    dstRects.push_back(makeRectCmd(ctx, r, cr, Vec4::rgba(0, 0, 0, 0), strokeCol, 1.0f,
+    Vec4 fill{};
+    float width = 1.f;
+    if (cfg) {
+        if (!cfg->useGlassSurface) fill = cfg->fillColor.value_or(tc.fieldBg);
+        idleBorder = cfg->borderColor.value_or(idleBorder);
+        focusBorder = cfg->focusBorderColor.value_or(focusBorder);
+        width = std::max(0.f, lerpf(cfg->borderWidth, cfg->focusBorderWidth, fa));
+    }
+    dstRects.push_back(makeRectCmd(ctx, r, cr, fill, lerp4(idleBorder, focusBorder, fa), width,
                                    {}, 0.0f, 0.0f, clip));
 
-    float leftPad = leadingIcon.empty() ? 11.0f : 31.0f;
-    float rightPad = state.text.empty() ? 10.0f : 29.0f;
+    float leading = cfg ? std::max(0.f, cfg->leadingInset) : 0.f;
+    float trailing = cfg ? std::max(0.f, cfg->trailingInset) : 0.f;
+    bool showClear = state.canEdit() && (!cfg || cfg->showClearButton) && !state.text.empty() && r.w - leading - trailing >= 72;
+    float leftPad = leading + (cfg ? std::max(0.f, cfg->padX) : 11.f) + (leadingIcon.empty() ? 0.f : 20.f);
+    float rightPad = trailing + (cfg ? std::max(0.f, cfg->padX) : 10.f) + (showClear ? 19.f : 0.f);
+    if (leftPad + rightPad >= r.w) return {};
     if (!leadingIcon.empty()) {
         Vec4 icCol = focused ? tc.accentBlue : tc.textSecondary;
-        putTextCmd(ctx, out, leadingIcon, r.x + 17.0f, r.center().y, 12.5f, FontWeight::Medium, icCol, 1, tier, clip);
+        putTextCmd(ctx, out, leadingIcon, r.x + leading + 17.0f, r.center().y, 12.5f, FontWeight::Medium, icCol, 1, tier, clip);
     }
 
     // Intersect field inner clip with caller clip so long text stays neatly bounded
@@ -1123,13 +1225,16 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
 
     float fontSize = (r.h <= 22.0f) ? 11.5f : 13.0f;
     drawEditableTextContent(ctx, out, renderer, tc, r, state, placeholder, focused,
-                            r.x + leftPad, fontSize, FontWeight::Medium,
-                            tc.textPrimary, tc.textTertiary, innerClip, tier, overlay);
+                            r.x + leftPad, cfg ? cfg->fontSize : fontSize, cfg ? cfg->fontWeight : FontWeight::Medium,
+                            cfg && cfg->textColor ? *cfg->textColor : tc.textPrimary,
+                            cfg && cfg->placeholderColor ? *cfg->placeholderColor : tc.textTertiary,
+                            innerClip, tier, overlay, cfg && cfg->selectionColor ? &*cfg->selectionColor : nullptr,
+                            cfg && cfg->caretColor ? &*cfg->caretColor : nullptr);
 
     Rect clrR{};
-    if (!state.text.empty() && r.w >= 72.0f) {
+    if (showClear) {
         float cs = std::min(16.0f, std::max(13.0f, r.h - 12.0f));
-        clrR = {r.right() - cs - 7.0f, r.center().y - cs * 0.5f, cs, cs};
+        clrR = {r.right() - trailing - cs - 7.0f, r.center().y - cs * 0.5f, cs, cs};
         bool clrHov = clrR.inset(-3.0f).contains(ctx.mouse);
         dstRects.push_back(makeRectCmd(ctx, clrR, cs * 0.5f, clrHov ? tc.borderedClicked : tc.borderedIdle,
                                        {}, 0.0f, {}, 0.0f, 0.0f, clip));
@@ -1145,46 +1250,72 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
                           const std::string& placeholder, bool focused, Vec4 clip = {},
                           float focusAmt = -1.0f, float cornerRadius = -1.0f,
                           float hoverAmt = -1.0f, float pressAmt = -1.0f, float scale = -1.0f,
-                          bool overlay = false, const std::string& leadingIcon = "") {
+                          bool overlay = false, const std::string& leadingIcon = "",
+                          const TextFieldConfig* cfg = nullptr) {
     TextEditState tmp(text);
     return drawTextField(ctx, out, renderer, tc, r, tmp, placeholder, focused, clip,
-                         focusAmt, cornerRadius, hoverAmt, pressAmt, scale, overlay, leadingIcon);
+                         focusAmt, cornerRadius, hoverAmt, pressAmt, scale, overlay, leadingIcon, cfg);
 }
 
 // --- Checkbox & Radio Button ---
+namespace detail {
+inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
+                       float x, float y, bool checked, const std::string& label, Vec4 clip,
+                       const CheckboxRadioConfig* cfg, ControlState state, bool mixed, bool radio) {
+    if (!cfg && ctx.custom) cfg = &ctx.custom->controls.checkboxRadio;
+    const CheckboxRadioConfig defaults;
+    const auto& style = cfg ? *cfg : defaults;
+    float size = style.size;
+    if (size <= 0) return;
+    Rect box{x, y, size, size};
+    bool on = checked || mixed;
+    Vec4 fill = on ? style.checkedColor.value_or(tc.accentBlue) : style.uncheckedColor.value_or(tc.borderedIdle);
+    Vec4 glyph = style.glyphColor.value_or(Vec4::hex(0xffffff));
+    auto text = style.labelColor.value_or(tc.textPrimary);
+    if (!state.enabled) { fill.w *= .5f; glyph.w *= .5f; text.w *= .42f; }
+    else if (state.pressed) fill = lerp4(fill, on ? tc.accentBlueClicked : tc.borderedClicked, .45f);
+    float radius = radio ? size * .5f : resolveCornerRadius(style.checkboxRadius, size);
+    auto& rects = out.uiMainRects;
+    if (state.enabled && state.focused)
+        rects.push_back(makeRectCmd(ctx, box.inset(-2), radius + 2, {}, tc.focusRing, 2, {}, 0, 0, clip));
+    rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(tc.fieldBorder),
+                               on ? 0.f : 1.f, {}, 0, 0, clip));
+    if (radio && on)
+        rects.push_back(makeRectCmd(ctx, box.inset(size * 5 / 16), size * 3 / 16, glyph, {}, 0, {}, 0, 0, clip));
+    else if (on)
+        putTextCmd(ctx, out, mixed ? "−" : "✓", box.center().x, box.center().y, size * 11 / 16,
+                   FontWeight::Bold, glyph, 1, 1, clip);
+    putTextCmd(ctx, out, label, box.right() + style.labelGap, box.center().y,
+               style.labelFontSize, FontWeight::Regular, text, 0, 1, clip);
+}
+
+} // namespace detail
+
 inline void drawCheckbox(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
-                         float x, float y, bool checked, const std::string& label, Vec4 clip = {}) {
-    Rect br = {x, y, 16.0f, 16.0f};
-    out.uiMainRects.push_back(makeRectCmd(ctx, br, 4.5f, checked ? tc.accentBlue : tc.borderedIdle,
-                                          checked ? Vec4{} : tc.fieldBorder, checked ? 0.0f : 1.0f,
-                                          {}, 0.0f, 0.0f, clip));
-    if (checked) putTextCmd(ctx, out, "✓", br.center().x, br.center().y, 11.0f, FontWeight::Bold, Vec4::rgba(1, 1, 1, 1), 1, 1, clip);
-    putTextCmd(ctx, out, label, br.right() + 8.0f, br.center().y, 13.0f, FontWeight::Regular, tc.textPrimary, 0, 1, clip);
+                         float x, float y, bool checked, const std::string& label, Vec4 clip = {},
+                         const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}, bool mixed = false) {
+    detail::drawChoice(ctx, out, tc, x, y, checked, label, clip, cfg, state, mixed, false);
 }
 
 inline void drawRadioButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
-                            float x, float y, bool selected, const std::string& label, Vec4 clip = {}) {
-    Rect br = {x, y, 16.0f, 16.0f};
-    out.uiMainRects.push_back(makeRectCmd(ctx, br, 8.0f, selected ? tc.accentBlue : tc.borderedIdle,
-                                          selected ? Vec4{} : tc.fieldBorder, selected ? 0.0f : 1.0f,
-                                          {}, 0.0f, 0.0f, clip));
-    if (selected) out.uiMainRects.push_back(makeRectCmd(ctx, {br.x + 5.0f, br.y + 5.0f, 6.0f, 6.0f}, 3.0f, Vec4::rgba(1, 1, 1, 1), {}, 0.0f, {}, 0.0f, 0.0f, clip));
-    putTextCmd(ctx, out, label, br.right() + 8.0f, br.center().y, 13.0f, FontWeight::Regular, tc.textPrimary, 0, 1, clip);
+                            float x, float y, bool selected, const std::string& label, Vec4 clip = {},
+                            const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}) {
+    detail::drawChoice(ctx, out, tc, x, y, selected, label, clip, cfg, state, false, true);
 }
 
 // --- Multi-Shape SDF Liquid Morphing Container (NSGlassEffectContainerView) ---
 inline void drawMorphContainer(const ElementContext& ctx, DrawList& out,
                                const std::vector<GlassShapeGPU>& shapes, float mergeSmoothness,
                                GlassVariant variant, Vec4 tint = {}, Vec4 clip = {}) {
-    if (shapes.empty()) return;
-    const auto& s0 = shapes[0];
-    GlassCmdGPU cmd = makeGlassCmd(ctx, {s0.cx - s0.hx, s0.cy - s0.hy, s0.hx * 2.0f, s0.hy * 2.0f},
-                                   s0.radius, variant, tint, clip);
-    uint32_t n = std::min<uint32_t>((uint32_t)shapes.size(), (uint32_t)kMaxShapesPerGroup);
-    cmd.shapeCount = n;
-    cmd.mergeSmoothness = mergeSmoothness;
-    for (uint32_t i = 0; i < n; ++i) cmd.shapes[i] = shapes[i];
-    out.glassMain.push_back(cmd);
+    for (size_t first = 0; first < shapes.size(); first += kMaxShapesPerGroup) {
+        const auto& s = shapes[first];
+        auto cmd = makeGlassCmd(ctx, {s.cx - s.hx, s.cy - s.hy, 2*s.hx, 2*s.hy},
+                                s.radius, variant, tint, clip);
+        cmd.shapeCount = uint32_t(std::min<size_t>(shapes.size() - first, kMaxShapesPerGroup));
+        cmd.mergeSmoothness = mergeSmoothness;
+        std::copy_n(shapes.begin() + first, cmd.shapeCount, cmd.shapes);
+        out.glassMain.push_back(cmd);
+    }
 }
 
 // --- Liquid Glass Pop-up Menu (aligned directly OVER Pop-up button, 24pt rows, 14/9pt concentric) ---
@@ -1198,11 +1329,25 @@ inline Rect computePopUpMenuRect(const Rect& popBtn, int itemCount, int selected
     return {popBtn.x - 10.0f, menuY, std::max(menuW, popBtn.w + 18.0f), menuH};
 }
 
+// Context menus and beaked popovers share one shadow profile.
+// Keep explicit global overrides and scale the footprint with the reveal.
+inline void applyMenuShadow(const ElementContext& ctx, GlassCmdGPU& cmd, float scale = 1.f) {
+    const auto* style = ctx.custom ? &ctx.custom->globalGlass : nullptr;
+    if (!style || !style->shadowAlpha) cmd.shadowAlpha *= .92f;
+    if (!style || !style->shadowBlur) cmd.shadowBlur = 32.f;
+    if (!style || !style->shadowOffsetY) cmd.shadowOffsetY = 10.f;
+    cmd.shadowBlur *= scale;
+    cmd.shadowOffsetY *= scale;
+}
+
 inline void drawGlassMenu(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                           const Rect& mR, const std::vector<std::string>& labels,
                           const std::vector<std::string>& shortcuts,
                           int selectedIdx, int hoveredIdx) {
-    out.glassOverlay.push_back(makeGlassCmd(ctx, mR, 14.0f, GlassVariant::Menu));
+    auto menu = makeGlassCmd(ctx, mR, 14.0f, GlassVariant::Menu);
+    menu.menuSurface = 1;
+    applyMenuShadow(ctx, menu);
+    out.glassOverlay.push_back(menu);
     float padM = 5.0f;
     float rowH = labels.empty() ? 24.0f : (mR.h - padM * 2.0f) / (float)labels.size();
     int act = (hoveredIdx >= 0) ? hoveredIdx : selectedIdx;
@@ -1246,23 +1391,25 @@ struct PopoverTransform {
     }
 };
 
-inline PopoverTransform makePopoverTransform(Vec2 anchor, float animT) {
-    return {anchor, lerpf(0.62f, 1.0f, animT), clampf(animT * 1.45f, 0.0f, 1.0f)};
+inline PopoverTransform makePopoverTransform(Vec2 anchor, float animT, float initialScale = 0.62f) {
+    return {anchor, lerpf(initialScale, 1.0f, animT), clampf(animT * 1.45f, 0.0f, 1.0f)};
 }
 
 // --- Liquid Glass SDF-Beak Popover ---
 inline PopoverTransform drawGlassPopoverFrame(const ElementContext& ctx, DrawList& out,
-                                              const Rect& box, Vec2 anchor, float animT) {
-    PopoverTransform xf = makePopoverTransform(anchor, animT);
+                                              const Rect& box, Vec2 anchor, float animT,
+                                              float initialScale = 0.62f, GlassVariant variant = GlassVariant::Menu) {
+    PopoverTransform xf = makePopoverTransform(anchor, animT, initialScale);
     if (animT <= 0.02f) return xf;
     Rect pR = xf.rect(box);
-    GlassCmdGPU pc = makeGlassCmd(ctx, pR, 20.0f * xf.scale, GlassVariant::Menu);
+    GlassCmdGPU pc = makeGlassCmd(ctx, pR, 23.5f * xf.scale, variant);
+    applyMenuShadow(ctx, pc, xf.scale);
     pc.shadowAlpha *= xf.opacity;
     pc.fillColor.w *= xf.opacity;
     pc.shapeCount = 2;
     pc.mergeSmoothness = 4.0f * xf.scale;
-    Vec2 beak = xf.pt(anchor.x, box.y - 3.5f);
-    pc.shapes[1] = {beak.x, beak.y, 9.5f * xf.scale, 9.0f * xf.scale, -1.0f, 1.0f, 1.0f, 1.0f};
+    Vec2 beak = xf.pt(anchor.x, box.y - 4.f);
+    pc.shapes[1] = {beak.x, beak.y, 10.0f * xf.scale, 10.0f * xf.scale, -1.0f, 1.0f, 1.0f, 1.0f};
     out.glassOverlay.push_back(pc);
     return xf;
 }
@@ -1287,7 +1434,11 @@ inline Rect drawSidebarSurface(const ElementContext& ctx, DrawList& out, const T
         sbGlass.fillColor = tc.sidebarBg;
         sbGlass.shadowAlpha = 0.0f;
         sbGlass.rimHighlightAmount = 0.0f;
-        if (cfg) applyGlassOverride(sbGlass, cfg->surfaceGlass, false);
+        if (cfg) {
+            const auto& style = cfg->surfaceGlass;
+            if (style.variant) sbGlass = makeGlassCmd(ctx, sbR, r, *style.variant, {}, sbClip);
+            applyGlassOverride(sbGlass, style, ctx.windowActive && style.variant == GlassVariant::LensKnob);
+        }
         out.glassChrome.push_back(sbGlass);
         Vec4 divCol = (cfg && cfg->dividerColor) ? *cfg->dividerColor : tc.separator;
         float divW = cfg ? cfg->dividerWidth : 0.5f;
@@ -1318,7 +1469,12 @@ inline Rect drawSidebarSurface(const ElementContext& ctx, DrawList& out, const T
     sbGlass.shadowBlur         = 22.0f;
     sbGlass.shadowAlpha        = ctx.darkMode ? 0.36f : 0.09f;
     sbGlass.bleedAmount        = -1.0f; // suppress harsh outer dark ring; draw clean 0.6pt hairline below
-    if (cfg) applyGlassOverride(sbGlass, cfg->surfaceGlass, false);
+    if (cfg) {
+        const auto& style = cfg->surfaceGlass;
+        if (style.variant) sbGlass = makeGlassCmd(ctx, sbR, cr, *style.variant);
+        applyGlassOverride(sbGlass, style, ctx.windowActive && style.variant == GlassVariant::LensKnob);
+        cr = sbGlass.shapes[0].radius;
+    }
     out.glassOverlay.push_back(sbGlass);
     out.uiOverlayRects.push_back(makeRectCmd(ctx, sbR, cr, {},
                                              ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.10f) : Vec4::rgba(0, 0, 0, 0.055f),
@@ -1386,9 +1542,10 @@ inline Rect drawSidebarToggleButton(const ElementContext& ctx, DrawList& out, co
                                     : ((effPress > 0.01f) ? lerpf(1.0f, 1.042f, effPress)
                                                           : lerpf(1.0f, 1.016f, effHover));
     float cr = resolveCornerRadius(tb.cornerRadius, r.h);
-    GlassCmdGPU g = makeGlassCmd(ctx, r, cr, GlassVariant::ControlPill, {}, {},
-                                 effHover, effPress, 0.0f, effScale);
-    applyGlassOverride(g, tb.glass, false);
+    if (tb.glass.effectIsInteractive == false) effScale = 1;
+    auto variant = tb.glass.variant.value_or(GlassVariant::ControlPill);
+    GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {}, effHover, effPress, 0.0f, effScale);
+    applyGlassOverride(g, tb.glass, variant == GlassVariant::LensKnob && ctx.windowActive);
     out.glassOverlay.push_back(g);
 
     if (tb.customRender) {
@@ -1407,7 +1564,8 @@ inline void drawWindowTitlebar(const ElementContext& ctx, DrawList& out, float v
                                bool darkMode, const WindowConfig& wc) {
     if (wc.titlebarBlur && scrollY > 3.0f) {
         float fade = clampf((scrollY - 3.0f) / 36.0f, 0.0f, 1.0f);
-        GlassCmdGPU bar = makeGlassCmd(ctx, {0.0f, 0.0f, vpW, wc.titlebarHeight}, 0.0f, GlassVariant::Regular);
+        GlassCmdGPU bar = makeGlassCmd(ctx, {0.0f, 0.0f, vpW, wc.titlebarHeight}, 0.0f,
+                                       wc.titlebarGlass.variant.value_or(GlassVariant::Regular));
         bar.refractionHeight = 0.0f;
         bar.blurMix = 0.85f * fade;
         bar.fillColor = darkMode ? Vec4::rgba(0.10f, 0.11f, 0.15f, 0.42f * fade)
@@ -1431,35 +1589,69 @@ inline int hitTestTrafficLights(Vec2 p, float x0, float y0, const TrafficLightsC
     for (int i = 0; i < 3; ++i) {
         if (!enabled[i]) continue;
         Rect tr = {x0 + i * step, y0, d, d};
-        if (tr.inset(-3.0f).contains(p)) return i;
+        if (c.hitTest ? c.hitTest(i, tr, p) : tr.inset(-3.0f).contains(p)) return i;
     }
     return -1;
 }
 
 inline void drawTrafficLights(const ElementContext& ctx, DrawList& out, float x0, float y0, bool hovered,
-                              const TrafficLightsConfig* cfg = nullptr, bool windowActive = true) {
+                              const TrafficLightsConfig* cfg = nullptr, bool windowActive = true,
+                              int pressed = -1, bool overlay = true) {
     TrafficLightsConfig def{};
     const TrafficLightsConfig& c = cfg ? *cfg : def;
     if (!c.visible) return;
     bool enabled[3] = {c.showClose, c.showMinimize, c.showZoom};
-    Vec4 inactiveCol = c.inactiveColor.value_or(Vec4::rgba(0.55f, 0.55f, 0.58f, 0.55f));
+    windowActive = (windowActive && ctx.windowActive) || hovered;
+    Vec4 inactiveCol = c.inactiveColor.value_or(ctx.darkMode ? Vec4::hex(0x535357) : Vec4::hex(0xE9E9EB));
+    if (!windowActive && ctx.darkMode && ctx.blackBackdrop && !c.inactiveColor)
+        inactiveCol = Vec4::hex(0x313131);
     Vec4 cols[3] = {
-        windowActive ? c.closeColor.value_or(Vec4::hex(0xFF5F57)) : inactiveCol,
-        windowActive ? c.minimizeColor.value_or(Vec4::hex(0xFEBC2E)) : inactiveCol,
-        windowActive ? c.zoomColor.value_or(Vec4::hex(0x28C840)) : inactiveCol
+        windowActive ? c.closeColor.value_or(Vec4::hex(0xff655a)) : inactiveCol,
+        windowActive ? c.minimizeColor.value_or(Vec4::hex(0xffba20)) : inactiveCol,
+        windowActive ? c.zoomColor.value_or(Vec4::hex(0x55ce21)) : inactiveCol
     };
-    const char* gl[3] = {"×", "−", "+"};
     float step = c.spacing > 0.0f ? c.spacing : 23.0f;
     float d = c.diameter > 0.0f ? c.diameter : 14.0f;
     for (int i = 0; i < 3; ++i) {
         if (!enabled[i]) continue;
         Rect tr = {x0 + i * step, y0, d, d};
-        out.uiOverlayRects.push_back(makeRectCmd(ctx, tr, d * 0.5f, cols[i], Vec4::rgba(0, 0, 0, 0.12f), 0.5f));
-        if (hovered && c.showGlyphsOnHover) {
-            putTextCmd(ctx, out, gl[i], tr.center().x, tr.center().y - 0.5f, d * 0.75f,
-                       FontWeight::Bold, Vec4::rgba(0, 0, 0, 0.58f), 1, 2);
+        if (c.drawLight) {
+            c.drawLight(i, {out, tr, {}, overlay ? 2 : 1, ctx.darkMode, false, false, hovered, pressed == i});
+            continue;
         }
+        // Modes 4..7 use the same circular edge and glyph geometry on every GPU.
+        float mode = !windowActive ? 10.0f : hovered && c.showGlyphsOnHover ? 5.0f + i : 4.0f;
+        Vec4 fill = cols[i];
+        if (i == pressed) fill = lerp4(fill, Vec4::hex(0), 0.23f);
+        auto& layer = overlay ? out.uiOverlayRects : out.uiMainRects;
+        Vec4 edge = lerp4(fill, Vec4::hex(0xffffff), windowActive ? .10f : .18f);
+        if (windowActive) {
+            const Vec4 defaults[] = {Vec4::hex(0xf98981), Vec4::hex(0xffd33c), Vec4::hex(0x96de74)};
+            const bool custom[] = {bool(c.closeColor), bool(c.minimizeColor), bool(c.zoomColor)};
+            if (c.lowerColors[i] || !custom[i]) {
+                edge = c.lowerColors[i].value_or(defaults[i]);
+                if (i == pressed) edge = lerp4(edge, Vec4::hex(0), .23f);
+            }
+        }
+        if (ctx.darkMode && !windowActive && !c.inactiveColor)
+            edge = Vec4::hex(ctx.blackBackdrop ? 0x262626 : 0x737376);
+        layer.push_back(makeRectCmd(ctx, tr, d * 0.5f, fill, edge, ctx.darkMode ? .5f : 0.f, {}, 0, 0, {}, mode));
     }
 }
 
 } // namespace lg
+
+#include "control_elements.inl"
+#include "toolbar_elements.inl"
+#include "tab_elements.inl"
+#include "popover_elements.inl"
+#include "menu_elements.inl"
+#include "tab.inl"
+
+#include "value_elements.inl"
+#include "field_elements.inl"
+#include "sidebar_elements.inl"
+#include "layout_elements.inl"
+#include "view_elements.inl"
+#include "glass_group.inl"
+#include "toolbar_model.inl"

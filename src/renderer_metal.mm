@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "renderer.hpp"
+#include "sf_icons.hpp"
 #include <unordered_map>
 #include <algorithm>
 #include <cstdio>
@@ -70,8 +71,9 @@ struct TextRunKey {
     std::string text;
     int size10; // sizePt * 10
     uint8_t weight;
+    uint8_t toolbarCoverage;
     bool operator==(const TextRunKey& o) const {
-        return size10 == o.size10 && weight == o.weight && text == o.text;
+        return size10 == o.size10 && weight == o.weight && toolbarCoverage == o.toolbarCoverage && text == o.text;
     }
 };
 
@@ -79,6 +81,7 @@ struct TextRunKeyHash {
     size_t operator()(const TextRunKey& k) const {
         size_t h = std::hash<std::string>{}(k.text);
         h ^= (size_t)k.size10 * 2654435761u + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= (size_t)k.toolbarCoverage << 16;
         h ^= (size_t)k.weight * 1315423911u;
         return h;
     }
@@ -88,6 +91,9 @@ struct CachedTextRun {
     float u0, v0, u1, v1;
     float wPt, hPt;
     float baselineOffsetPt;
+    // Only mixed-color lines need an additional texture. Monochrome
+    // labels and symbols continue to share the single-channel atlas.
+    id<MTLTexture> colorLine = nil;
 };
 
 struct BlurParamsGPU {
@@ -112,6 +118,7 @@ struct MetalRenderer::Impl {
     id<MTLRenderPipelineState> pipeGlass = nil;
     id<MTLRenderPipelineState> pipeUIRect = nil;
     id<MTLRenderPipelineState> pipeText = nil;
+    id<MTLRenderPipelineState> pipeColorText = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
 
     // Offscreen textures for multi-tier 1-layer-behind optical compositing + 4-level Kawase blur pyramid
@@ -169,8 +176,8 @@ struct MetalRenderer::Impl {
         blurSixteenthB = makeTexture(pixelW / 16, pixelH / 16);
     }
 
-    const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight) {
-        TextRunKey key{text, (int)std::round(sizePt * 10.0f), (uint8_t)weight};
+    const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight, uint8_t toolbarCoverage = 0) {
+        TextRunKey key{text, (int)std::round(sizePt * 10.0f), (uint8_t)weight, toolbarCoverage};
         auto it = textCache.find(key);
         if (it != textCache.end()) return it->second;
 
@@ -182,48 +189,56 @@ struct MetalRenderer::Impl {
             case FontWeight::Bold:     nsWeight = NSFontWeightBold;     break;
         }
 
-        // Support crisp 2x Retina SF Symbols via "sf:<symbol.name>"
-        if (text.rfind("sf:", 0) == 0) {
-            NSString* symName = [NSString stringWithUTF8String:text.c_str() + 3];
-            NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:sizePt weight:nsWeight];
-            NSImage* img = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
-            if (img) {
-                NSSize sz = img.size;
-                float padPt = 2.0f;
-                int wPx = std::max(2, (int)std::ceil((sz.width + padPt * 2.0) * scale));
-                int hPx = std::max(2, (int)std::ceil((sz.height + padPt * 2.0) * scale));
-                if (atlasPenX + wPx + 2 >= kAtlasSize) { atlasPenX = 2; atlasPenY += atlasRowH + 2; atlasRowH = 0; }
-                if (atlasPenY + hPx + 2 >= kAtlasSize) { textCache.clear(); atlasPenX = 2; atlasPenY = 2; atlasRowH = 0; }
+        // Use the same analytic masks as GL and D3D for library artwork.
+        if (text.rfind("sf:", 0) == 0 || text.rfind("lg:", 0) == 0) {
+            std::vector<uint8_t> alpha;
+            int wPx = 0, hPx = 0;
+            if (text.rfind("lg:", 0) == 0) {
+                sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, wPx, hPx);
+            } else {
+                NSString* symName = [NSString stringWithUTF8String:text.c_str() + 3];
+                NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:sizePt weight:nsWeight];
+                NSImage* img = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+                if (img) {
+                    NSSize sz = img.size;
+                    float padPt = 2.0f;
+                    wPx = std::max(2, (int)std::ceil((sz.width + padPt * 2.0) * scale));
+                    hPx = std::max(2, (int)std::ceil((sz.height + padPt * 2.0) * scale));
+                    std::vector<uint8_t> rgba((size_t)wPx * hPx * 4, 0);
+                    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx * 4, cs,
+                                                             (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+                    CGContextScaleCTM(ctx, scale, scale);
+                    NSGraphicsContext* prev = [NSGraphicsContext currentContext];
+                    [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO]];
+                    [img drawInRect:NSMakeRect(padPt, padPt, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+                    [NSGraphicsContext setCurrentContext:prev];
+                    CGContextRelease(ctx);
+                    CGColorSpaceRelease(cs);
 
-                std::vector<uint8_t> rgba((size_t)wPx * hPx * 4, 0);
-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                CGContextRef ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx * 4, cs,
-                                                         (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
-                CGContextScaleCTM(ctx, scale, scale);
-                NSGraphicsContext* prev = [NSGraphicsContext currentContext];
-                [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO]];
-                [img drawInRect:NSMakeRect(padPt, padPt, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                [NSGraphicsContext setCurrentContext:prev];
-                CGContextRelease(ctx);
-                CGColorSpaceRelease(cs);
-
-                std::vector<uint8_t> alpha((size_t)wPx * hPx, 0);
-                for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = rgba[i * 4 + 3];
-                [textAtlas replaceRegion:MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx) mipmapLevel:0 withBytes:alpha.data() bytesPerRow:wPx];
-
-                CachedTextRun run{};
-                run.u0 = (float)atlasPenX / kAtlasSize;
-                run.v0 = (float)atlasPenY / kAtlasSize;
-                run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
-                run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
-                run.wPt = wPx / scale;
-                run.hPt = hPx / scale;
-                run.baselineOffsetPt = run.hPt * 0.5f;
-                atlasPenX += wPx + 2;
-                atlasRowH = std::max(atlasRowH, hPx);
-                auto [insIt, _] = textCache.emplace(std::move(key), run);
-                return insIt->second;
+                    alpha.resize((size_t)wPx * hPx);
+                    for (size_t i = 0; i < alpha.size(); ++i) alpha[i] = rgba[i * 4 + 3];
+                } else {
+                    sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, wPx, hPx);
+                }
             }
+            if (atlasPenX + wPx + 2 >= kAtlasSize) { atlasPenX = 2; atlasPenY += atlasRowH + 2; atlasRowH = 0; }
+            if (atlasPenY + hPx + 2 >= kAtlasSize) { textCache.clear(); atlasPenX = 2; atlasPenY = 2; atlasRowH = 0; }
+
+            [textAtlas replaceRegion:MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx) mipmapLevel:0 withBytes:alpha.data() bytesPerRow:wPx];
+
+            CachedTextRun run{};
+            run.u0 = (float)atlasPenX / kAtlasSize;
+            run.v0 = (float)atlasPenY / kAtlasSize;
+            run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
+            run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
+            run.wPt = wPx / scale;
+            run.hPt = hPx / scale;
+            run.baselineOffsetPt = run.hPt * 0.5f;
+            atlasPenX += wPx + 2;
+            atlasRowH = std::max(atlasRowH, hPx);
+            auto [insIt, _] = textCache.emplace(std::move(key), run);
+            return insIt->second;
         }
 
         NSFont* font = [NSFont systemFontOfSize:sizePt weight:nsWeight];
@@ -233,6 +248,11 @@ struct MetalRenderer::Impl {
             NSFontAttributeName: font,
             NSForegroundColorAttributeName: [NSColor whiteColor]
         };
+        // Strengthen the ink without changing glyph advances or truncation.
+        if (toolbarCoverage && scale >= 1.5f && weight == FontWeight::Regular) {
+            attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor whiteColor],
+                       NSStrokeWidthAttributeName: @(toolbarCoverage == 2 ? -1.30 : -0.94) };
+        }
         NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
         CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
         CGFloat ascent = 0, descent = 0, leading = 0;
@@ -257,13 +277,54 @@ struct MetalRenderer::Impl {
             atlasRowH = 0;
         }
 
+        CFArrayRef runs = CTLineGetGlyphRuns(line);
+        bool hasColor = false;
+        for (CFIndex i = 0; i < CFArrayGetCount(runs); ++i) {
+            auto glyphs = (CTRunRef)CFArrayGetValueAtIndex(runs, i);
+            auto fontRef = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(glyphs), kCTFontAttributeName);
+            if (fontRef && (CTFontGetSymbolicTraits(fontRef) & kCTFontTraitColorGlyphs)) {
+                hasColor = true;
+                break;
+            }
+        }
+        if (hasColor) {
+            // Preserve emoji in tab titles. Ordinary white glyphs in the same
+            // line are tinted by color_text_frag at draw time.
+            std::vector<uint8_t> rgba((size_t)wPx * hPx * 4);
+            auto cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            auto ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx*4, cs,
+                (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+            CGContextSetShouldSmoothFonts(ctx, !toolbarCoverage || scale < 1.5f);
+            CGContextScaleCTM(ctx, scale, scale);
+            CGContextSetTextPosition(ctx, padPt, descent + padPt);
+            CTLineDraw(line, ctx);
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            CFRelease(line);
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                width:wPx height:hPx mipmapped:NO];
+            desc.storageMode = MTLStorageModeShared;
+            CachedTextRun run{};
+            run.colorLine = [device newTextureWithDescriptor:desc];
+            [run.colorLine replaceRegion:MTLRegionMake2D(0,0,wPx,hPx) mipmapLevel:0
+                               withBytes:rgba.data() bytesPerRow:wPx*4];
+            run.u1 = run.v1 = 1;
+            run.wPt = wPx / scale;
+            run.hPt = hPx / scale;
+            // Charge these lines against the same pixel budget as mask runs.
+            atlasPenX += wPx + 2;
+            atlasRowH = std::max(atlasRowH, hPx);
+            return textCache.emplace(std::move(key), run).first->second;
+        }
         std::vector<uint8_t> pixels((size_t)wPx * hPx, 0);
         CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
         CGContextRef ctx = CGBitmapContextCreate(pixels.data(), wPx, hPx, 8, wPx, gray, kCGImageAlphaNone);
         CGContextSetAllowsAntialiasing(ctx, true);
         CGContextSetShouldAntialias(ctx, true);
-        CGContextSetAllowsFontSmoothing(ctx, true);
-        CGContextSetShouldSmoothFonts(ctx, true);
+        // Use grayscale coverage for Retina masks. Subpixel smoothing on a gray
+        // bitmap overweights small regular labels after the second compositing pass.
+        CGContextSetAllowsFontSmoothing(ctx, !toolbarCoverage || scale < 1.5f);
+        CGContextSetShouldSmoothFonts(ctx, !toolbarCoverage || scale < 1.5f);
         CGContextScaleCTM(ctx, scale, scale);
         CGContextSetTextPosition(ctx, padPt, descent + padPt);
         CTLineDraw(line, ctx);
@@ -321,11 +382,11 @@ struct MetalRenderer::Impl {
     void encodeTexts(id<MTLRenderCommandEncoder> enc,
                      const std::vector<DrawList::TextCall>& calls,
                      int tier, float vpW, float vpH) {
-        bool bound = false;
+        id<MTLTexture> bound = nil;
         TextUniformsGPU tu{vpW, vpH};
         for (const auto& tc : calls) {
             if (tc.tier != tier || tc.text.empty()) continue;
-            const CachedTextRun& run = getOrRasterizeText(tc.text, tc.sizePt, tc.weight);
+            const CachedTextRun& run = getOrRasterizeText(tc.text, tc.sizePt, tc.weight, tc.toolbarCoverage ? (tc.tier == 2 ? 2 : 1) : 0);
             float ds = tc.drawScale > 0.01f ? tc.drawScale : 1.0f;
             float wPt = run.wPt * ds;
             float hPt = run.hPt * ds;
@@ -356,11 +417,12 @@ struct MetalRenderer::Impl {
                 [enc setScissorRect:full];
             }
 
-            if (!bound) {
-                [enc setRenderPipelineState:pipeText];
+            id<MTLTexture> source = run.colorLine ?: textAtlas;
+            if (bound != source) {
+                [enc setRenderPipelineState:run.colorLine ? pipeColorText : pipeText];
                 [enc setVertexBytes:&tu length:sizeof(tu) atIndex:1];
-                [enc setFragmentTexture:textAtlas atIndex:0];
-                bound = true;
+                [enc setFragmentTexture:source atIndex:0];
+                bound = source;
             }
             TextVertexGPU q[6] = {
                 {x0, y0, run.u0, run.v0, tc.color.x, tc.color.y, tc.color.z, tc.color.w},
@@ -408,9 +470,11 @@ struct MetalRenderer::Impl {
     }
 
     void drawGlassCulled(id<MTLRenderCommandEncoder> enc, const std::vector<GlassCmdGPU>& cmds,
-                         id<MTLTexture> sharp, id<MTLTexture> blurMed, id<MTLTexture> blurHeavy) {
+                         id<MTLTexture> sharp, id<MTLTexture> blurMed, id<MTLTexture> blurHeavy,
+                         Vec4 sourceRect = {}) {
         if (cmds.empty()) return;
         [enc setRenderPipelineState:pipeGlass];
+        [enc setFragmentBytes:&sourceRect length:sizeof(sourceRect) atIndex:1];
         [enc setFragmentTexture:sharp atIndex:0];
         [enc setFragmentTexture:blurMed atIndex:1];
         [enc setFragmentTexture:blurHeavy atIndex:2];
@@ -524,6 +588,11 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     impl_->layer.maximumDrawableCount = 3;
     impl_->layer.displaySyncEnabled = YES;
     impl_->layer.framebufferOnly = NO; // allows clean readback for metrology captures
+    if (scaleFactor != impl_->scale) {
+        impl_->textCache.clear();
+        impl_->atlasPenX = impl_->atlasPenY = 2;
+        impl_->atlasRowH = 0;
+    }
     impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
 
     // Load shaders.metal from app bundle Resources, alongside executable, or repo src/
@@ -610,6 +679,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     tvd.attributes[2].offset = 16;
     tvd.attributes[2].bufferIndex = 0;
     tvd.layouts[0].stride = sizeof(TextVertexGPU);
+    impl_->pipeColorText = makePipe(@"text_vert", @"color_text_frag", true, tvd);
     impl_->pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
 
     MTLTextureDescriptor* ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -620,10 +690,15 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     ad.storageMode = MTLStorageModeShared;
     impl_->textAtlas = [impl_->device newTextureWithDescriptor:ad];
 
-    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeUIRect && impl_->pipeText;
+    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
+    if (scaleFactor != impl_->scale) {
+        impl_->textCache.clear();
+        impl_->atlasPenX = impl_->atlasPenY = 2;
+        impl_->atlasRowH = 0;
+    }
     impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
     impl_->layer.drawableSize = CGSizeMake(pixelW, pixelH);
     impl_->rebuildTargets(pixelW, pixelH);
@@ -638,6 +713,67 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
 bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     impl_->pendingCapturePath = path;
     return true;
+}
+
+// Draw a child panel without a backdrop blit, retaining transparency outside
+// the silhouette. The window and child share the command queue and glyph atlas.
+void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
+    const Rect b = popup.popupFrame;
+    if (!handle || b.w <= 0 || b.h <= 0 || !impl_->midSceneTex) return;
+    CAMetalLayer* layer = (__bridge CAMetalLayer*)handle;
+    if (!layer.device) {
+        layer.device = impl_->device;
+        layer.pixelFormat = impl_->layer.pixelFormat;
+        layer.colorspace = impl_->layer.colorspace;
+        layer.opaque = NO;
+    }
+    int pw = (int)std::round(b.w * impl_->scale), ph = (int)std::round(b.h * impl_->scale);
+    if (layer.drawableSize.width != pw || layer.drawableSize.height != ph)
+        layer.drawableSize = CGSizeMake(pw, ph);
+    id<CAMetalDrawable> target = [layer nextDrawable];
+    if (!target) return;
+    auto cb = [impl_->queue commandBuffer];
+    auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto enc = [cb renderCommandEncoderWithDescriptor:rp];
+    // Leave the main drawable dimensions intact after scissoring this pass.
+    int oldW = impl_->pixelW, oldH = impl_->pixelH;
+    impl_->pixelW = pw;
+    impl_->pixelH = ph;
+    auto clip = [&](Vec4& r) {
+        if (r.z > 0) { r.x -= b.x; r.y -= b.y; }
+    };
+    auto labels = popup.texts;
+    for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
+    auto tier = [&](std::vector<GlassCmdGPU> glass, std::vector<UIRectCmdGPU> rects, int level) {
+        for (auto& g : glass) {
+            g.viewportW = b.w; g.viewportH = b.h;
+            g.pointerX -= b.x; g.pointerY -= b.y;
+            clip(g.clipRect);
+            for (unsigned j=0; j<g.shapeCount && j<kMaxShapesPerGroup; ++j) {
+                g.shapes[j].cx -= b.x; g.shapes[j].cy -= b.y;
+            }
+        }
+        for (auto& r : rects) {
+            r.viewportW = b.w; r.viewportH = b.h;
+            r.x -= b.x; r.y -= b.y; clip(r.clipRect);
+        }
+        // Geometry is panel-local. Refraction samples parent coordinates at the original scale.
+        Vec4 sourceRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
+        impl_->drawGlassCulled(enc, glass, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB, sourceRect);
+        impl_->drawUIRectsCulled(enc,rects);
+        impl_->encodeTexts(enc, labels, level, b.w,b.h);
+    };
+    tier(popup.glassMain,popup.uiMainRects,1);
+    tier(popup.glassOverlay,popup.uiOverlayRects,2);
+    impl_->pixelW = oldW;
+    impl_->pixelH = oldH;
+    [enc endEncoding];
+    [cb presentDrawable:target];
+    [cb commit];
 }
 
 void MetalRenderer::render(const DrawList& list) {
@@ -735,8 +871,10 @@ void MetalRenderer::render(const DrawList& list) {
         }
 
         // --- PASS 3: Multi-layer Overlay Glass (Floating Sidebar, Toolbar Pills, Menu, Popover) + Overlay UI ---
-        bool hasTopLens = !list.glassTopLens.empty();
-        id<MTLTexture> pass3Target = hasTopLens ? impl_->sceneTex : drawable.texture;
+        // Preserve the completed scene and its matching blur pyramid for an overflow panel.
+        bool needsScene = !list.glassTopLens.empty() ||
+            (list.popupTarget && list.popupTarget->popupFrame.w > 0);
+        id<MTLTexture> pass3Target = needsScene ? impl_->sceneTex : drawable.texture;
         auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
         if (ovLayers.empty()) {
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -782,7 +920,7 @@ void MetalRenderer::render(const DrawList& list) {
         }
 
         // --- PASS 4 (Top Lens: Sidebar Glass Bubble / Toolbar Segmented Lens): Refract strictly 1 layer behind ---
-        if (hasTopLens) {
+        if (needsScene) {
             impl_->runBlurPyramid(cb, impl_->sceneTex);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = drawable.texture;

@@ -1,0 +1,188 @@
+#include "elements.hpp"
+#include <cstdlib>
+
+namespace {
+using namespace lg;
+using E = InputEvent;
+void check(bool ok) { if (!ok) std::abort(); }
+
+E mouse(E::Type type, float x) {
+    E e = E::signal(type);
+    e.x = x;
+    e.y = 10;
+    return e;
+}
+E key(uint32_t code) {
+    E e = E::signal(E::KeyDown);
+    e.keyCode = code;
+    return e;
+}
+
+void sliderTest() {
+    Slider s;
+    s.frame = {0, 0, 120, 30};
+    s.config.thumbWidth = 20;
+    s.config.trackHeight = 6;
+    s.config.lensWidth = 52;
+    s.config.lensGlass.blurMix = .25f;
+    s.config.tickColor = Vec4::hex(0xff0000);
+    s.config.spring.pressScale = 1;
+    s.ticks = 3;
+    s.setRange(-10, 10, 2);
+    std::vector<float> changes;
+    std::vector<bool> edits;
+    s.onChange = [&](float v) { changes.push_back(v); };
+    s.onEditingChanged = [&](bool b) { edits.push_back(b); };
+    s.setValue(-3.5f);
+    check(s.value() == -4 && changes.empty());
+    check(s.input(mouse(E::MouseDown, 110)) && s.value() == 10);
+    DrawList out;
+    s.draw({}, out);
+    check(out.uiMainRects.front().h == 6 && out.uiMainRects.at(4).fillColor.x == 1);
+    check(out.glassOverlay.size() == 1 && out.glassOverlay.front().shapes[0].hx == 26);
+    check(out.glassOverlay.front().blurMix == .25f);
+    check(s.input(mouse(E::MouseMove, -10)) && s.value() == -10);
+    check(s.input(key(KeyCode::Escape)) && s.value() == -4);
+    check(changes == std::vector<float>{10, -10, -4} && edits == std::vector<bool>{true, false});
+    check(s.input(key(KeyCode::RightArrow)) && s.value() == -2);
+    check(s.input(mouse(E::MouseDown, 70)) && s.input(mouse(E::MouseUp, 100)));
+    check(s.value() == 8 && !s.state().pressed);
+    s.setEnabled(false);
+    check(!s.input(mouse(E::MouseDown, 15)) && !s.state().focused);
+}
+
+void switchTest() {
+    Switch s;
+    s.config.trackWidth = 80;
+    s.config.knobWidth = 28;
+    int count = 0;
+    s.drawLabel = s.drawThumb = s.drawTrack = [&](auto&, auto&, Rect, ControlState) { ++count; };
+    check(s.bounds().w == 80 && s.input(mouse(E::MouseDown, 10)));
+    check(s.input(mouse(E::MouseMove, 65)) && s.value());
+    check(s.input(E::signal(E::FocusLost)) && !s.value());
+    check(s.input(mouse(E::MouseDown, 12)) && s.input(mouse(E::MouseUp, 12)) && s.value());
+    E space = key(0);
+    space.ch = ' ';
+    check(s.input(space) && !s.value());
+    DrawList out;
+    s.draw({}, out);
+    check(count == 3);
+}
+
+void segmentedTest() {
+    SegmentedControl s;
+    s.frame = {0, 0, 300, 0};
+    s.labels = {"One", "Two", "Three"};
+    s.config.useGlassThumb = true;
+    s.config.trackGlass.blurMix = .1f;
+    s.config.thumbGlass.blurMix = .3f;
+    s.setSegmentEnabled(1, false);
+    check(!s.input(mouse(E::MouseDown, 150)));
+    s.focus();
+    s.animated = true;
+    check(s.input(key(KeyCode::RightArrow)) && s.value() == 2);
+    s.tick(.5f);
+    DrawList out;
+    s.draw({}, out);
+    check(out.glassMain.size() == 2 && out.texts.size() == 3);
+    check(out.glassMain[0].blurMix == .1f && out.glassMain[1].blurMix == .3f);
+    check(out.glassMain[1].shapes[0].cx == 250);
+    check(s.input(mouse(E::MouseDown, 10)) && s.value() == 0);
+    check(s.input(E::signal(E::Cancel)) && s.value() == 2);
+    int painted = 0;
+    s.drawSegment = [&](auto&, auto&, Rect, ControlState state, int i) {
+        check(state.enabled == (i != 1) && state.selected == (i == 2));
+        ++painted;
+    };
+    s.draw({}, out);
+    check(painted == 3);
+}
+
+void verticalSliderTest() {
+    Slider s;
+    s.vertical = s.snapToTicks = true;
+    s.config.spring.hoverScale = 1;
+    s.continuous = false;
+    s.frame = {20, 30, 30, 120};
+    s.config.thumbWidth = 20;
+    s.config.trackHeight = 6;
+    s.ticks = 5;
+    s.tickPosition = Slider::TickPosition::Before;
+    s.setRange(0, 100, 2);
+    check(s.tickRect(0).center().y == 140 && s.tickRect(4).center().y == 40);
+    check(s.tickRect(0).right() < 32 && s.tickAt(s.tickRect(3).center()) == 3);
+    check(s.tickValue(3) == 75 && s.closestTickValue(68) == 75);
+    auto move = [&](E::Type type, float y) {
+        auto e = mouse(type, 35);
+        e.y = y;
+        check(s.input(e));
+    };
+    std::vector<float> changes, commits;
+    s.onChange = [&](float v) { changes.push_back(v); };
+    s.onCommit = [&](float v) { commits.push_back(v); };
+    move(E::MouseDown, 90);
+    move(E::MouseMove, 62);
+    check(s.value() == 75 && changes.empty());
+    check(s.input(E::signal(E::Cancel)) && s.value() == 0 && changes.empty() && commits.empty());
+    move(E::MouseDown, 90);
+    move(E::MouseUp, 65);
+    check(changes == std::vector<float>{75} && commits == changes);
+    DrawList list;
+    s.draw({}, list);
+    check(list.uiMainRects.at(0).w == 6 && list.uiMainRects.at(1).y == 65 && list.uiMainRects.at(1).h == 85);
+    check(list.uiMainRects.at(7).h == 20);
+    s.altIncrement = 50;
+    E alt = key(KeyCode::DownArrow);
+    alt.alt = true;
+    check(s.input(alt) && s.value() == 25 && commits.back() == 25);
+    check(s.input(key(KeyCode::UpArrow)) && s.value() == 50);
+}
+
+void segmentModesTest() {
+    using S = SegmentedControl;
+    S s;
+    s.labels = {"A", "B", "C"};
+    s.frame = {10, 0, 340, 30};
+    s.setSegmentWidth(0, 40);
+    s.measureSegment = [](size_t i) { return i == 1 ? 40.f : 80.f; };
+    check(s.segmentRect(0).w == 40 && s.segmentRect(1).w == 150);
+    s.distribution = S::Distribution::Fit;
+    check(s.segmentRect(2).right() == 170 && !s.input(mouse(E::MouseDown, 200)));
+    s.distribution = S::Distribution::Fill;
+    check(s.segmentRect(1).w == 130 && s.segmentRect(2).w == 170);
+    s.distribution = S::Distribution::FillProportionally;
+    check(s.segmentRect(1).w == 100 && s.segmentRect(2).w == 200);
+    s.setSegmentTag(1, 12);
+    s.setSegmentAlignment(0, S::Alignment::Trailing);
+    s.trackingMode = S::TrackingMode::SelectAny;
+    check(s.selectSegmentWithTag(12) && s.isSegmentSelected(1));
+    std::vector<int> activations;
+    s.onCommit = [&](int i) { activations.push_back(i); };
+    check(s.input(mouse(E::MouseDown, 20)) && s.isSegmentSelected(0));
+    check(s.input(E::signal(E::Cancel)) && !s.isSegmentSelected(0) && activations.empty());
+    check(s.input(mouse(E::MouseDown, 20)) && s.input(mouse(E::MouseUp, 20)));
+    check(s.isSegmentSelected(0) && s.isSegmentSelected(1));
+    DrawList list;
+    s.draw({}, list);
+    check(list.texts.at(0).align == 2 && list.texts.at(2).x == 250);
+    s.setSegmentEnabled(1, false);
+    check(!s.input(mouse(E::MouseDown, 90)) && !s.selectSegmentWithTag(12));
+    s.focus();
+    check(s.input(key(KeyCode::RightArrow)) && s.value() == 2 && activations.size() == 1);
+    check(s.input(key(KeyCode::Return)) && s.isSegmentSelected(2));
+    check(s.input(key(KeyCode::Return)) && !s.isSegmentSelected(2));
+    s.trackingMode = S::TrackingMode::Momentary;
+    check(s.input(mouse(E::MouseDown, 180)) && s.isSegmentSelected(2));
+    check(s.input(mouse(E::MouseUp, 180)) && !s.isSegmentSelected(2));
+    check(s.input(mouse(E::MouseDown, 20)) && s.input(mouse(E::MouseUp, 90)));
+    check(activations == std::vector<int>{0, 2, 2, 2});
+}
+} // namespace
+
+int main() {
+    sliderTest();
+    switchTest();
+    segmentedTest();
+    verticalSliderTest();
+    segmentModesTest();
+}

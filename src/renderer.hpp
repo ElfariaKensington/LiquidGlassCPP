@@ -80,7 +80,11 @@ struct alignas(16) GlassCmdGPU {
     float hdrHoverShine;      // Hover shine intensity (0 disables hover shine)
     float hdrPressShine;      // Touch / mouse-down shine intensity (0 disables press shine)
     float hdrMaxHeadroom;     // Max extended-sRGB headroom (1.0 = pure SDR, default ~1.26)
-    float padHdr0;
+    float hoverRimBias; // 0..1, suppress broad hover lighting while preserving the rim
+    uint32_t menuSurface = 0; // Context menu material has a narrow contact line and broad shadow.
+    float tabContact = 0; // Nonzero for the selected tab. Controls the narrow outer contour.
+    uint32_t toolbarSurface = 0;
+    float transparency = 0; // Final coverage reduction, including material, lens and shadow.
 };
 
 struct alignas(16) UIRectCmdGPU {
@@ -95,7 +99,7 @@ struct alignas(16) UIRectCmdGPU {
     Vec4 clipRect;            // x, y, w, h (w <= 0 means unclipped)
     float viewportW;
     float viewportH;
-    float isCircleOrSoft;     // 0 = standard squircle, 1 = soft radial glow, 2 = scroll edge blur fade
+    float isCircleOrSoft;     // -1 = pixel-aligned selection, 0 = standard squircle, 1 = focus ring, 2 = scroll fade, 3 = wallpaper, 4..7 = traffic lights, 8/9 = active/inactive capsule, 10 = inactive light, 11 = address ring
     float pad0;
 };
 
@@ -138,11 +142,22 @@ struct DrawList {
         int align; // 0 = left, 1 = center, 2 = right
         int tier;  // 0 = backdrop, 1 = main UI, 2 = overlay UI
         Vec4 clipRect;
-        float drawScale = 1.0f; // GPU quad scale (avoids CPU re-rasterization during smooth animations!)
+        float drawScale = 1.0f; // GPU quad scale during animations
+        bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
     };
     std::vector<TextCall> texts;
+    bool textCursor = false; // Request an I-beam over editable text.
+
+    // Optional host-owned popup canvas. Set before building a frame, with
+    // room beyond the right edge in points. Commands use parent coordinates.
+    DrawList* popupTarget = nullptr;
+    float popupRoom = 0;
+    Rect popupFrame{};
+    bool popupIgnoresMouse = false;
 
     void clear() {
+        popupFrame = {};
+        popupIgnoresMouse = false;
         backdropRects.clear();
         glassMain.clear();
         uiMainRects.clear();
@@ -151,6 +166,7 @@ struct DrawList {
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();
+        textCursor = false;
     }
 };
 
@@ -162,6 +178,9 @@ public:
     bool init(void* caMetalLayer, float scaleFactor);
     void resize(int pixelW, int pixelH, float scaleFactor);
     void render(const DrawList& list);
+#ifdef __APPLE__
+    void renderPopup(void* layer, const DrawList& popup);
+#endif
     bool captureNextFrameToPNG(const std::string& path);
     float measureTextWidth(const std::string& text, float sizePt, FontWeight weight);
 

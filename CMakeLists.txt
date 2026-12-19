@@ -22,6 +22,7 @@ else()
 endif()
 
 add_library(LiquidGlass STATIC ${LG_PLATFORM_SOURCES})
+target_compile_features(LiquidGlass PUBLIC cxx_std_20)
 target_include_directories(LiquidGlass PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 if(APPLE)
@@ -85,4 +86,21 @@ if(LG_BUILD_DEMO)
             "$<TARGET_FILE_DIR:LiquidGlassDemo>/"
         COMMENT "Copying shader source alongside LiquidGlassDemo"
     )
+endif()
+
+option(LG_BUILD_TESTS "Build customization and interaction tests" OFF)
+if(LG_BUILD_TESTS)
+    enable_testing()
+    foreach(test IN ITEMS control_customization menu_customization tab_customization
+                          field_customization sidebar_customization value_customization layout_customization
+                          view_customization selection_customization toolbar_model)
+        add_executable(${test} tests/${test}.cpp)
+        target_link_libraries(${test} PRIVATE LiquidGlass)
+        if(MSVC)
+            target_compile_options(${test} PRIVATE /UNDEBUG /utf-8)
+        else()
+            target_compile_options(${test} PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME ${test} COMMAND ${test})
+    endforeach()
 endif()

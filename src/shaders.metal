@@ -61,7 +61,8 @@ struct GlassCmdGPU {
     float hdrHoverShine;
     float hdrPressShine;
     float hdrMaxHeadroom;
-    float padHdr0;
+    float hoverRimBias;
+    uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
 };
 
 struct UIRectCmdGPU {
@@ -302,9 +303,16 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
                            texture2d<float> sharpTex     [[texture(0)]],
                            texture2d<float> blurMedTex   [[texture(1)]],
                            texture2d<float> blurHeavyTex [[texture(2)]],
-                           constant GlassCmdGPU& cmd     [[buffer(0)]]) {
+                           constant GlassCmdGPU& cmd     [[buffer(0)]],
+                           constant float4& sourceRect  [[buffer(1)]]) {
     float2 viewport = float2(cmd.viewportW, cmd.viewportH);
     float2 pt = in.uv * viewport;
+
+    float2 sourceUV = in.uv;
+    if (sourceRect.z > 0.0 && sourceRect.w > 0.0) {
+        viewport = sourceRect.zw;
+        sourceUV = (pt + sourceRect.xy) / viewport;
+    }
 
     if (cmd.clipRect.z > 0.0 && cmd.clipRect.w > 0.0) {
         if (pt.x < cmd.clipRect.x || pt.x > cmd.clipRect.x + cmd.clipRect.z ||
@@ -318,11 +326,11 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         float yBot = cmd.shapes[0].cy + cmd.shapes[0].hy;
         float topFade = smoothstep(yBot, yBot - 6.0, pt.y);
         if (topFade < 0.002) discard_fragment();
-        float3 bCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv, cmd.blurMix);
+        float3 bCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV, cmd.blurMix);
         bCol = adjustSaturation(bCol, cmd.saturation);
         bCol = bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
         bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a);
-        return float4(clamp(bCol, 0.0, 1.0), topFade);
+        return float4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - cmd.transparency));
     }
 
     float d = evalGlassGroupSDF(pt, cmd);
@@ -330,7 +338,13 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     if (d > maxOutside) discard_fragment();
 
     bool dark = (cmd.darkMode != 0u);
-    float aa = 0.50;
+    // At 2x, resolve the silhouette and its adjoining half-point stroke
+    // separately. A fixed one-point fade blends away the contact line.
+    bool controlPill = !dark && cmd.shapeCount == 1u && cmd.blurMix >= 0.25 && cmd.blurMix <= 0.45;
+    bool popover = cmd.shapeCount == 2u && cmd.shapes[1].radius < -0.5;
+    bool menu = cmd.menuSurface != 0u;
+    bool selectedTab = cmd.tabContact > 0.0;
+    float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
     // 1. Outside Elevation Shadow + EXACT 0.5pt (1-Retina-px) Outer Hairline + Focus Ring
     float4 outsideCol = float4(0.0);
@@ -339,7 +353,15 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float dShadow = evalGlassGroupSDF(pt - float2(0.0, cmd.shadowOffsetY), cmd);
             // Only cast shadow where dShadow is close/inside the shifted silhouette (prevents upward smudge above top edge!)
             float shadowFactor = smoothstep(cmd.shadowBlur * 1.6, 0.0, max(0.0, dShadow));
-            float shA = cmd.shadowAlpha * shadowFactor * shadowFactor * smoothstep(-aa, aa, d);
+            if (menu || popover) {
+                // Integrated Gaussian across the shifted edge. Keep negative
+                // distances so the shadow falls off even under the lower lip.
+                float z = 2.0 * dShadow / cmd.shadowBlur;
+                shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+            } else {
+                shadowFactor *= shadowFactor;
+            }
+            float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = float4(0.0, 0.0, 0.0, shA);
         }
 
@@ -347,11 +369,11 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         // On Light Mode pills (blurMix ~0.36), match measured 2x Retina ControlPill: soft top/bottom hairline
         // letting specular white rim shine through inside the held bubble, crisp curved side caps!
         float2 nOut = evalGlassNormal(pt, cmd);
-        float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 : (
-            (cmd.blurMix >= 0.25 && cmd.blurMix <= 0.45 && cmd.shapeCount == 1u)
-                ? (0.042 + 0.115 * pow(abs(nOut.x), 1.8) + 0.018 * max(0.0, nOut.y))
-                : 0.135
-        );
+        // On light material the side wall is denser than the horizontal lip.
+        float capWeight = pow(abs(nOut.x), 2.4);
+        if (controlPill) outsideCol.a *= max(0.0, nOut.y);
+        float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 :
+            (controlPill ? 0.078 + 0.173 * capWeight + 0.002 * max(0.0, nOut.y) : 0.135);
         float contactWidth = 0.55;
         float contactCenter = 0.25;
         if (cmd.blurMix < 0.01) {
@@ -367,6 +389,15 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
                 contactWidth = 0.52;
                 contactCenter = 0.06;
             }
+        }
+        if (selectedTab) {
+            outsideCol.a *= max(0.0, nOut.y);
+            contactAlpha = (dark ? 0.94 * capWeight : 0.042 + 0.115 * capWeight) * cmd.tabContact;
+            contactWidth = 0.50;
+        }
+        if ((menu || popover) && contactAlpha > 0.001) {
+            contactAlpha = 0.09 + 0.19 * capWeight;
+            contactWidth = 0.50;
         }
         if (contactAlpha > 0.001) {
             float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
@@ -384,7 +415,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 
     if (d > aa) {
         if (outsideCol.a < 0.002) discard_fragment();
-        return outsideCol;
+        outsideCol.a *= 1.0 - cmd.transparency; return outsideCol;
     }
 
     // 2. Inside Liquid Glass Body
@@ -422,7 +453,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
             refractPt -= fromCenter * 0.042 * lensFade * magMask;
         }
-        float2 baseUV = in.uv + refractPt / viewport;
+        float2 baseUV = sourceUV + refractPt / viewport;
 
         // 5-tap smooth Cauchy spectral dispersion across outer glassForeground edge band (0..0.165*h ~ 7.5pt)
         // Gives silk-smooth blue-outer / amber-inner prism on dragged text AND micro-fringe on ControlPill borders!
@@ -449,7 +480,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         // while strictly gating out high-contrast text edges so dragged glyphs never double-ghost!
         float echoBand = pow(abs(n.x), 1.4) * exp(-pow((distIn - 5.1 * sH) / (1.8 * sH), 2.0)) * lensFade;
         if (echoBand > 0.01) {
-            float2 echoUV = clamp(in.uv - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
+            float2 echoUV = clamp(sourceUV - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
             float2 eDisp = (-n * 0.42 * cmd.dispersion) / viewport;
             float3 echoCol = float3(
                 sharpTex.sample(lensSamp, clamp(echoUV + eDisp, float2(0.0005), float2(0.9995))).r,
@@ -568,7 +599,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         } else {
             outCol = float4(0.0);
         }
-        return outCol;
+        outCol.a *= 1.0 - cmd.transparency; return outCol;
     }
 
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(1.0 - u, 2.35) : pow(1.0 - u, 1.80);
@@ -586,16 +617,16 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float rimBlurFloor = (cmd.blurMix > 0.75) ? 0.88 : 0.32;
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
-    float3 colR = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv + refractUV + dispUV, localBlur);
-    float3 colG = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv + refractUV,          localBlur);
-    float3 colB = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv + refractUV - dispUV, localBlur);
+    float3 colR = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
+    float3 colG = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV,          localBlur);
+    float3 colB = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
     float3 refracted = float3(colR.r, colG.g, colB.b);
 
     // True outward optical rim bleed (matches CCD5257C bottom: soft colorful bevel glow blooming 4-6pt inward!)
     float3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        outwardCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv + n * (14.0 / viewport), 0.42);
+        outwardCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), 0.42);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
     }
@@ -644,6 +675,8 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         bevelGlow
     );
     // Boost specular rim around pressed glass (scaled cleanly by hdrPressShine so press shine can be turned off!)
+    if (controlPill) spec *= 1.0 - n.x * n.x;
+    if ((popover || menu) && !dark) spec *= abs(n.y);
     float pressShineGain = clamp(cmd.hdrPressShine / 0.25, 0.0, 1.35);
     float hoverShineGain = clamp(cmd.hdrHoverShine / 0.20, 0.0, 1.35);
     float pressMask = (cmd.shapeCount > 1u)
@@ -652,14 +685,42 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
     // Tint rim & bevel glow with the outward refracted color so glass edges bloom organically like CCD5257C bottom!
     float3 rimTint = mix(float3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), cmd.bleedAmount * 0.75);
+    if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
+        // Horizontal highlights taper off before the vertical cap.
+        float lip = distIn / 0.85;
+        spec = cmd.rimHighlightAmount * (exp(-lip * lip) + 0.30 * exp(-distIn / 2.7))
+             * (selectedTab ? n.y * n.y : 0.16 + 0.84 * n.y * n.y);
+    }
     glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
 
     // Subtle vertical glass trough for frosted pills / cards (isLens returned early above)
-    if (cmd.shapeCount == 1u && !dark) {
+    if (selectedTab) {
+        // Preserve the translucent face and lift only the two horizontal lips.
+        glassCol += (dark ? 0.004 : 0.006) * abs(n.y) * exp(-distIn / 5.0);
+    } else if (menu && !dark) {
+        // Keep the center neutral, with a shallow trough just inside the rim.
+        float shoulder = (distIn - 9.0) / 9.0;
+        glassCol -= 0.020 * exp(-shoulder * shoulder) * (0.8 + 0.2 * max(0.0, -n.y));
+    } else if (popover && !dark) {
+        float depth = distIn / max(1.0, H);
+        float upper = max(0.0, -n.y);
+        float shoulder = (depth - 0.92) / 0.76;
+        float shade = 0.017 * upper * exp(-shoulder * shoulder)
+                    + 0.014 * n.x * n.x * exp(-depth * 1.4);
+        glassCol -= float3(shade);
+    } else if (cmd.shapeCount == 1u && !dark) {
         float h = max(1.0, cmd.shapes[0].hy * 2.0);
         float yNorm = clamp((pt.y - (cmd.shapes[0].cy - cmd.shapes[0].hy)) / h, 0.0, 1.0);
-        float lipMask = smoothstep(2.2, 5.0, distIn);
+        float lipMask = controlPill ? smoothstep(0.35, 2.9, distIn) : smoothstep(2.2, 5.0, distIn);
         float trough = exp(-pow((yNorm - 0.28) / 0.24, 2.0)) * 0.022 + (1.0 - smoothstep(0.55, 0.90, yNorm)) * 0.004;
+        // Continue the inner shade around the curved ends instead of a
+        // saturated white halo. Preserve the thin highlight along the top.
+        if (controlPill) {
+            float side = n.x * n.x;
+            float wall = exp(-distIn / 4.5) * side;
+            lipMask += (1.0 - lipMask) * side * 0.68;
+            trough += wall * 0.035 + 0.005 * smoothstep(0.36, 0.75, yNorm);
+        }
         glassCol -= float3(trough * lipMask);
     } else {
         float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
@@ -689,7 +750,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 
         // Extended Dynamic Range (EDR > 1.0) shine scaled linearly by library hdrHoverShine / hdrPressShine
         float darkBody = dark ? 0.30 : 1.00;
-        float3 hdrHover = (float3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0))
+        float3 hdrHover = (float3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0) * (1.0 - cmd.hoverRimBias))
                          + float3(0.28, 0.30, 0.34) * hoverRim) * cmd.hdrHoverShine;
         float3 hdrTouch = (float3(0.46, 0.49, 0.54) * (touchCore * darkBody)
                          + float3(0.18, 0.20, 0.23) * (touchHalo * darkBody)
@@ -706,7 +767,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     } else {
         outCol = float4(0.0);
     }
-    return outCol;
+    outCol.a *= 1.0 - cmd.transparency; return outCol;
 }
 
 // ============================================================================
@@ -728,6 +789,65 @@ fragment float4 ui_rect_frag(FullscreenOut in [[stage_in]],
         if (pt.x < u.x || pt.x > u.x + u.w || pt.y < u.y || pt.y > u.y + u.h) discard_fragment();
         float t = clamp((pt.y - u.y) / max(1.0, u.h), 0.0, 1.0);
         return float4(u.fillColor.rgb, pow(1.0 - t, 1.8) * u.fillColor.a);
+    }
+
+    // Address focus expands from the outside of the capsule.
+    if (u.mode > 10.5) {
+        float2 q = abs(pt - float2(u.x + u.w * 0.5, u.y + u.h * 0.5));
+        float radius = u.h * 0.5;
+        float edge = length(float2(max(0.0, q.x - u.w * 0.5 + radius), q.y)) - radius;
+        float aa = clamp(0.65 * fwidth(pt.x), 0.22, 0.65);
+        float band = smoothstep(-0.45 - aa, -0.45 + aa, edge) * (1.0 - smoothstep(3.0 - aa, 3.0 + aa, edge));
+        return float4(u.fillColor.rgb, u.fillColor.a * band);
+    }
+
+    // Modes 8 and 9 draw active and inactive capsules with an outer contact line.
+    if (u.mode > 7.5 && u.mode < 9.5) {
+        float2 q = abs(pt - float2(u.x + u.w * 0.5, u.y + u.h * 0.5));
+        float radius = u.h * 0.5;
+        float dx = max(0.0, q.x - u.w * 0.5 + radius);
+        float edge = length(float2(dx, q.y)) - radius;
+        float aa = clamp(0.5 * fwidth(pt.x), 0.18, 0.5);
+        float face = 1.0 - smoothstep(-aa, aa, edge);
+        float shell = 1.0 - smoothstep(0.5 - aa, 0.5 + aa, edge);
+        float side = clamp(dx / max(1.0, radius), 0.0, 1.0);
+        float stroke = (shell - face) * u.borderColor.a * (u.mode > 8.5 ? 0.67 + 0.33 * side * side : 0.33 + 0.67 * side * side);
+        float alpha = face * u.fillColor.a + stroke;
+        float3 color = (u.fillColor.rgb * face * u.fillColor.a + u.borderColor.rgb * stroke) / max(alpha, 0.0001);
+        return float4(color, alpha);
+    }
+
+    // Circular window controls. Normalize to a 14 pt disc for custom diameters.
+    if (u.mode > 3.5) {
+        float2 q = (pt - float2(u.x, u.y)) * (14.0 / u.w) - float2(7.0, 7.0);
+        float edge = length(q) - 7.0;
+        if (edge > 0.55) discard_fragment();
+        float3 rgb = u.fillColor.rgb;
+        rgb = mix(rgb, u.borderColor.rgb, smoothstep(-4.75, 4.5, q.y));
+        float rim = smoothstep(-1.1, -0.10, edge);
+        // Inactive discs catch light above and below, with stronger side edges.
+        bool inactiveDisc = u.mode > 9.5;
+        float side = abs(q.x) / 7.0;
+        float shade = inactiveDisc ? 0.06 + 0.35 * side * side : 0.20 + 0.075 * side;
+        rgb *= 1.0 - rim * shade;
+        if (u.borderWidth > 0.0) {
+            float lip = smoothstep(-1.6 * u.borderWidth, -0.25 * u.borderWidth, edge);
+            float top = max(0.0, -q.y / 7.0);
+            rgb += lip * (0.03 + 0.44 * top * top + 0.26 * max(0.0, q.y / 7.0));
+        }
+        float ink = 10.0;
+        if (inactiveDisc) {
+            rgb *= 1.0 + 0.018 * smoothstep(4.5, 6.5, abs(q.y));
+        } else if (u.mode > 6.5) {
+            ink = max(max(abs(q.x), abs(q.y)) - 3.1, (1.7 - abs(q.x + q.y)) * 0.707);
+        } else if (u.mode > 5.5) {
+            ink = max(abs(q.x) - 3.7, abs(q.y) - 0.72);
+        } else if (u.mode > 4.5) {
+            float2 v = abs(float2(q.x + q.y, q.x - q.y)) * 0.707;
+            ink = max(max(v.x, v.y) - 3.85, min(v.x, v.y) - 0.7);
+        }
+        rgb *= 0.32 + 0.68 * smoothstep(-0.36, 0.36, ink);
+        return float4(rgb, u.fillColor.a * (1.0 - smoothstep(-0.57, 0.57, edge)));
     }
 
     // Mode 3: Vibrant Wallpaper Showcase Card (behind Glass Materials & Morphing!)
@@ -765,7 +885,7 @@ fragment float4 ui_rect_frag(FullscreenOut in [[stage_in]],
         return float4(u.fillColor.rgb, a);
     }
 
-    float aa = 0.55;
+    float aa = u.mode < -0.5 ? clamp(0.55 * fwidth(pt.x), 0.18, 0.55) : 0.55;
     float4 col = float4(0.0);
 
     if (u.shadowColor.a > 0.001 && u.shadowBlur > 0.0) {
@@ -827,6 +947,14 @@ vertex TextVertOut text_vert(TextVertexIn in [[stage_in]],
     out.uv = in.uv;
     out.color = in.color;
     return out;
+}
+
+fragment float4 color_text_frag(TextVertOut in [[stage_in]], texture2d<float> line [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 pixel = line.sample(s, in.uv);
+    if (pixel.a < 0.005) discard_fragment();
+    float3 rgb = pixel.rgb / pixel.a;
+    return float4(all(rgb > 0.995) ? in.color.rgb : rgb, in.color.a * pixel.a);
 }
 
 fragment float4 text_frag(TextVertOut in [[stage_in]],

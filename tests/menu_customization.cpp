@@ -1,0 +1,209 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "context_menu.hpp"
+#include <cassert>
+
+using namespace lg;
+
+static InputEvent key(uint32_t code) {
+    auto event = InputEvent::signal(InputEvent::KeyDown);
+    event.keyCode = code;
+    return event;
+}
+
+static int click(ContextMenu &menu, float x, float y) {
+    auto event = InputEvent::signal(InputEvent::MouseDown);
+    event.x = x;
+    event.y = y;
+    menu.input(event);
+    event.type = InputEvent::MouseUp;
+    return menu.input(event);
+}
+
+static void menuCommands() {
+    ContextMenu menu;
+    menu.addItem("One", 1).selectionGroup = "size";
+    auto second = menu.insertItem(1, {"Two", 2});
+    assert(second && menu.itemAt(1) == second && menu.indexOfTitle("Two") == 1);
+    second->selectionGroup = "size";
+    second->subtitle = "Larger";
+    second->indentationLevel = 2;
+    second->mixed = true;
+    second->symbol = "X";
+    second->imageVisible = false;
+    second->badge = "9";
+    menu.style.selectionMode = ContextMenu::SelectionMode::SelectOne;
+    menu.addItem("Remove", 3);
+    assert(menu.removeItem(menu.indexOfId(3)) && !menu.itemAt(2));
+    assert(!menu.removeItem(2) && !menu.insertItem(3, {}));
+    menu.openPullDown({}, 600, 400);
+    menu.input(key(KeyCode::End));
+    assert(menu.highlightedItem()->id == 2);
+    DrawList list;
+    menu.draw({}, list);
+    assert(list.texts.size() == 5 && list.texts[1].text == "−" && list.texts[2].text == "9");
+    assert(list.texts[3].text == "Larger" && list.texts[4].x == list.texts[0].x + 24);
+    assert(menu.input(key(KeyCode::Return)) == 2 && menu.selectedIds() == std::vector<int>{2});
+    assert(menu.performAction(0) == 1 && menu.selectedIds() == std::vector<int>{1});
+    menu.style.selectionMode = ContextMenu::SelectionMode::SelectAny;
+    assert(menu.performAction(1) == 2 && menu.selectedIds().size() == 2);
+    assert(menu.performAction(1) == 2 && menu.selectedIds() == std::vector<int>{1});
+
+    menu.addSubmenu("Tools").addItem("Zoom", 4).shortcut = {.key = 'z'};
+    auto event = key(0);
+    event.ch = 'z';
+    assert(menu.performKeyEquivalent(event) == 4);
+    auto &child = menu.items.back().children.front();
+    child.hidden = true;
+    assert(menu.performKeyEquivalent(event) == 0);
+    child.allowsShortcutWhenHidden = true;
+    assert(menu.performKeyEquivalent(event) == 4);
+    child.hidden = false;
+    menu.prepare = [](auto &rows) { rows.erase(rows.begin()); };
+    menu.validate = [](const auto &row) { return row.id != 4; };
+    menu.open({}, 600, 400);
+    menu.input(key(KeyCode::DownArrow));
+    assert(menu.highlightedItem()->id == 2 && menu.items.size() == 3);
+    assert(!menu.input(event) && menu.isOpen());
+    menu.validate = {};
+    menu.open({}, 600, 400);
+    assert(menu.input(event) == 4 && !menu.isOpen());
+}
+
+static void lifecycle() {
+    PopoverMenu menu;
+    int shown = 0, closed = 0, cancelled = 0;
+    menu.onShow = [&] { ++shown; };
+    menu.onClose = [&] { ++closed; };
+    menu.style.revealCurve = Animation::linear();
+    menu.style.revealDuration = .25f;
+    menu.addItem("Action", 1).onInput = [&](const InputEvent &event, Rect r) {
+        if (event.type == InputEvent::Cancel) ++cancelled;
+        return event.type == InputEvent::MouseDown && r.contains({event.x, event.y});
+    };
+    menu.openRelativeTo({100, 20, 200, 30}, 600, 400);
+    assert(menu.anchor().x == 200 && menu.anchor().y == 50 && !shown);
+    menu.tick(.3f);
+    menu.tick(.1f);
+    assert(shown == 1 && !closed);
+    menu.shouldClose = [] { return false; };
+    menu.input(key(KeyCode::Escape));
+    assert(menu.isOpen() && !menu.requestClose());
+    assert(!click(menu, 200, 88) && menu.isOpen());
+    auto down = InputEvent::signal(InputEvent::MouseDown);
+    down.x = 200;
+    down.y = 88;
+    menu.input(down);
+    menu.input(InputEvent::signal(InputEvent::Cancel));
+    assert(cancelled == 1 && closed == 1 && !menu.isOpen());
+    menu.style.animates = false;
+    menu.open({}, 600, 400);
+    menu.shouldClose = [&] {
+        menu.open({70, 40}, 600, 400);
+        return true;
+    };
+    assert(!menu.requestClose() && menu.isOpen() && menu.anchor().x == 70);
+    menu.clear();
+
+    auto owner = std::make_unique<ContextMenu>();
+    owner->addItem("Remove", 1).onInput = [&](const InputEvent &, Rect) {
+        owner.reset();
+        return false;
+    };
+    owner->openPullDown({}, 600, 400);
+    owner->input(key(KeyCode::DownArrow));
+    owner->input(key(KeyCode::Return));
+    assert(!owner);
+    owner = std::make_unique<ContextMenu>();
+    owner->prepare = [&](auto &) { owner.reset(); };
+    owner->open({}, 600, 400);
+    assert(!owner);
+}
+
+int main() {
+    menuCommands();
+    lifecycle();
+    ContextMenu menu;
+    menu.items = {{"Hidden", 20}, {"Group", 10}, {"Open", 1}, {}, {"Close", 2}};
+    menu.items[0].hidden = true;
+    menu.items[1].isSectionHeader = true;
+    menu.items[2].shortcut = {.key = 'o', .cmd = true};
+    menu.items[4].height = 47;
+    menu.style.minimumWidth = 250;
+    menu.style.fontWeight = FontWeight::Medium;
+    menu.style.fontSize = 16;
+    menu.style.rowHeight = 31;
+    menu.style.separatorHeight = 15;
+    menu.style.selectionColor = Vec4::hex(0xff0000);
+    menu.openPullDown({0, 0}, 600, 400);
+    assert(menu.bounds().h == 134 && menu.bounds().w == 250);
+    menu.style.rowHeight = 24; // Existing presentation keeps its geometry.
+    assert(click(menu, 20, 12) == 0 && menu.isOpen());
+    menu.input(key(KeyCode::DownArrow));
+    DrawList list;
+    menu.draw({}, list);
+    assert(list.texts.size() == 4 && list.texts[0].text == "Group");
+    assert(list.texts[1].text == "Cmd+O");
+    assert(list.texts[2].sizePt == 16 && list.texts[2].weight == FontWeight::Medium);
+    assert(list.uiOverlayRects[0].fillColor.x == 1 && list.uiOverlayRects[0].y == 36);
+    assert(click(menu, 20, 82) == 2 && !menu.isOpen());
+    menu.open({100, 100}, 600, 400);
+    auto command = key(0);
+    command.ch = 'O';
+    assert(!menu.input(command) && menu.isOpen());
+    command.cmd = true;
+    assert(menu.input(command) == 1 && !menu.isOpen());
+    menu.items[2].enabled = false;
+    menu.open({100, 100}, 600, 400);
+    assert(!menu.input(command) && menu.isOpen());
+
+    menu.clear();
+    menu.addSubmenu("Folder").addItem("Child", 3).height = 40;
+    menu.openPullDown({20, 10}, 800, 400);
+    menu.input(key(KeyCode::DownArrow));
+    menu.input(key(KeyCode::RightArrow));
+    assert(click(menu, 300, 50) == 3);
+
+    menu.clear();
+    menu.addItem("First", 1).height = 60;
+    menu.addItem("Last", 2).height = 40;
+    menu.openPullDown({0, 0}, 600, 60);
+    menu.input(key(KeyCode::End));
+    assert(click(menu, 20, 30) == 2);
+
+    PopoverMenu popover;
+    popover.style.animates = false;
+    popover.style.dismissOnOutsideClick = false;
+    popover.style.dismissOnFocusLoss = false;
+    bool drawn = false;
+    auto &custom = popover.addItem("", 9);
+    custom.height = 45;
+    custom.customContent = [&](const ContextMenu::RowContext &row) {
+        assert(row.rect.h == 45 && row.highlighted && row.transform.scale == 1);
+        drawPopoverRect(row.context, row.drawList, row.transform, row.rect, 5, row.foreground, row.clip);
+        drawn = true;
+    };
+    popover.open({250, 40}, 600, 400);
+    click(popover, 10, 10);
+    popover.input(InputEvent::signal(InputEvent::FocusLost));
+    popover.input(key(KeyCode::DownArrow));
+    list.clear();
+    popover.draw({}, list);
+    assert(drawn && list.uiOverlayRects.back().clipRect.w == 45);
+    assert(click(popover, 250, 110) == 9);
+
+    popover.clear();
+    auto &picker = popover.addPicker("Size", "Large");
+    picker.addItem("Small", 1).height = 37;
+    picker.addItem("Large", 2).height = 33;
+    popover.style.pickerWidth = 120;
+    popover.open({250, 150}, 600, 400);
+    click(popover, 250, 191);
+    list.clear();
+    popover.draw({}, list);
+    assert(list.glassOverlay.back().shapes[0].hx == 60);
+    assert(click(popover, 325, 191) == 2 && popover.isOpen());
+    popover.input(InputEvent::signal(InputEvent::Cancel));
+    assert(!popover.isOpen());
+}

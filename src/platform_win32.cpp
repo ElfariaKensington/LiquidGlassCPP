@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -57,6 +58,9 @@ struct Win32Host {
     POINT lastClickPt{0, 0};
     int clickCount = 1;
     wchar_t highSurrogate = 0;
+    UINT trackedButton = 0;
+    bool trackingLeave = false;
+    bool textCursor = false;
 };
 
 void fillMods(InputEvent& ie) {
@@ -66,10 +70,18 @@ void fillMods(InputEvent& ie) {
     ie.cmd   = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
 }
 
+void cancelCapture(Win32Host& host, HWND hwnd) {
+    if (host.trackedButton == 0) return;
+    host.trackedButton = 0;
+    if (GetCapture() == hwnd) ReleaseCapture();
+    host.app->onInput(InputEvent::signal(InputEvent::Cancel));
+}
+
 uint32_t mapVirtualKey(WPARAM vk) {
     switch (vk) {
         case VK_RETURN: return KeyCode::Return;
         case VK_BACK:   return KeyCode::Backspace;
+        case VK_TAB: return KeyCode::Tab;
         case VK_ESCAPE: return KeyCode::Escape;
         case VK_HOME:   return KeyCode::Home;
         case VK_DELETE: return KeyCode::ForwardDelete;
@@ -92,6 +104,12 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!host || !host->app) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && host->textCursor) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32513)));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_NCCALCSIZE: {
             if (wp == TRUE) {
                 auto* ncp = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
@@ -162,7 +180,39 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_SETFOCUS:
+            host->app->onInput(InputEvent::signal(InputEvent::FocusGained));
+            return 0;
+        case WM_KILLFOCUS:
+            cancelCapture(*host, hwnd);
+            host->app->onInput(InputEvent::signal(InputEvent::FocusLost));
+            return 0;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            cancelCapture(*host, hwnd);
+            return 0;
+        case WM_MOUSELEAVE: {
+            host->trackingLeave = false;
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            InputEvent ie{};
+            ie.type = InputEvent::PointerLeave;
+            ie.x = (float)pt.x / host->scale;
+            ie.y = (float)pt.y / host->scale;
+            host->app->onInput(ie);
+            return 0;
+        }
         case WM_MOUSEMOVE: {
+            if (!host->trackingLeave) {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                if (PtInRect(&client, pt)) {
+                    TRACKMOUSEEVENT tracking{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+                    host->trackingLeave = TrackMouseEvent(&tracking) != FALSE;
+                }
+            }
             InputEvent ie{};
             ie.type = InputEvent::MouseMove;
             ie.x = (float)GET_X_LPARAM(lp) / host->scale;
@@ -171,8 +221,30 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(ie);
             return 0;
         }
-        case WM_LBUTTONDOWN: {
+        case WM_LBUTTONDOWN:
+        case WM_MBUTTONDOWN:
+        case WM_RBUTTONDOWN: {
+            if (host->trackedButton != 0) return 0;
+            // Complete activation before a control takes mouse capture.
+            if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
+            if (GetForegroundWindow() != hwnd) return 0;
+            if (GetFocus() != hwnd) SetFocus(hwnd);
+            if (GetFocus() != hwnd) return 0;
+            if (msg == WM_LBUTTONDOWN) {
+                host->trackedButton = WM_LBUTTONUP;
+            } else {
+                host->trackedButton = msg == WM_MBUTTONDOWN ? WM_MBUTTONUP : WM_RBUTTONUP;
+            }
             SetCapture(hwnd);
+            if (msg != WM_LBUTTONDOWN) {
+                InputEvent ie{};
+                ie.type = msg == WM_MBUTTONDOWN ? InputEvent::MiddleMouseDown : InputEvent::ContextMenu;
+                ie.x = (float)GET_X_LPARAM(lp) / host->scale;
+                ie.y = (float)GET_Y_LPARAM(lp) / host->scale;
+                fillMods(ie);
+                host->app->onInput(ie);
+                return 0;
+            }
             DWORD now = GetMessageTime();
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             int dx = std::abs(pt.x - host->lastClickPt.x);
@@ -195,10 +267,14 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(ie);
             return 0;
         }
+        case WM_MBUTTONUP:
+        case WM_RBUTTONUP:
         case WM_LBUTTONUP: {
-            ReleaseCapture();
+            if (host->trackedButton != msg) return 0;
+            host->trackedButton = 0;
+            if (GetCapture() == hwnd) ReleaseCapture();
             InputEvent ie{};
-            ie.type = InputEvent::MouseUp;
+            ie.type = msg == WM_MBUTTONUP ? InputEvent::MiddleMouseUp : InputEvent::MouseUp;
             ie.x = (float)GET_X_LPARAM(lp) / host->scale;
             ie.y = (float)GET_Y_LPARAM(lp) / host->scale;
             fillMods(ie);
@@ -209,6 +285,10 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             InputEvent ie{};
             ie.type = InputEvent::Scroll;
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            ie.x = (float)pt.x / host->scale;
+            ie.y = (float)pt.y / host->scale;
             ie.dy = ((float)delta / (float)WHEEL_DELTA) * 48.0f;
             host->app->onInput(ie);
             return 0;
@@ -375,6 +455,7 @@ int runPlatformApp(PlatformApp& app) {
         else if (action == 2) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
     });
 
+    app.onInput(InputEvent::signal(InputEvent::FocusLost));
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
@@ -397,6 +478,12 @@ int runPlatformApp(PlatformApp& app) {
         lastTime = now;
         app.tick(dt);
         app.buildDrawList(drawList, renderer);
+        if (host.textCursor != drawList.textCursor) {
+            host.textCursor = drawList.textCursor;
+            POINT pt;
+            if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd)
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(host.textCursor ? 32513 : 32512)));
+        }
         renderer.render(drawList);
     }
     return 0;

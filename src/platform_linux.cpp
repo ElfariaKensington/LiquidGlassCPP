@@ -5,6 +5,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/cursorfont.h>
 #include <X11/XKBlib.h>
 #include <GL/gl.h>
 #include <GL/glx.h>
@@ -106,6 +107,7 @@ uint32_t mapKeySym(KeySym ks) {
         case XK_Return:    return KeyCode::Return;
         case XK_KP_Enter:  return KeyCode::KeypadEnter;
         case XK_BackSpace: return KeyCode::Backspace;
+        case XK_Tab: case XK_ISO_Left_Tab: return KeyCode::Tab;
         case XK_Escape:    return KeyCode::Escape;
         case XK_Home:      return KeyCode::Home;
         case XK_Delete:    return KeyCode::ForwardDelete;
@@ -210,7 +212,7 @@ int runPlatformApp(PlatformApp& app) {
     XSetWindowAttributes swa{};
     swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
     swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
-                     ButtonReleaseMask | PointerMotionMask;
+                     ButtonReleaseMask | PointerMotionMask | LeaveWindowMask | FocusChangeMask;
 
     Window win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 120, 100, (unsigned int)winW, (unsigned int)winH,
                                0, vi->depth, InputOutput, vi->visual, CWColormap | CWEventMask, &swa);
@@ -261,6 +263,8 @@ int runPlatformApp(PlatformApp& app) {
     app.setViewport((float)winW / scale, (float)winH / scale);
     renderer.resize(winW, winH, scale);
 
+    Cursor iBeam = XCreateFontCursor(dpy, XC_xterm);
+    bool textCursor = false;
     bool running = true;
     app.setWindowActionCallback([&](int action) {
         if (action == 0) running = false;
@@ -271,6 +275,15 @@ int runPlatformApp(PlatformApp& app) {
     Time lastClickTime = 0;
     int lastClickX = 0, lastClickY = 0;
     int clickCount = 1;
+    unsigned int trackedButton = 0;
+    bool focused = false;
+    auto cancelCapture = [&] {
+        if (!trackedButton) return;
+        trackedButton = 0;
+        XUngrabPointer(dpy, CurrentTime);
+        app.onInput(InputEvent::signal(InputEvent::Cancel));
+    };
+    app.onInput(InputEvent::signal(InputEvent::FocusLost));
     DrawList drawList;
     auto lastFrame = std::chrono::steady_clock::now();
 
@@ -306,6 +319,27 @@ int runPlatformApp(PlatformApp& app) {
                     app.setViewport((float)winW / scale, (float)winH / scale);
                     renderer.resize(winW, winH, scale);
                 }
+            } else if (ev.type == FocusIn || ev.type == FocusOut) {
+                if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
+                    ev.xfocus.detail == NotifyInferior) continue;
+                bool gained = ev.type == FocusIn;
+                if (gained != focused) {
+                    focused = gained;
+                    if (!focused) cancelCapture();
+                    app.onInput(InputEvent::signal(focused ? InputEvent::FocusGained : InputEvent::FocusLost));
+                }
+            } else if (ev.type == UnmapNotify) {
+                cancelCapture();
+                if (focused) {
+                    focused = false;
+                    app.onInput(InputEvent::signal(InputEvent::FocusLost));
+                }
+            } else if (ev.type == LeaveNotify && ev.xcrossing.mode == NotifyNormal) {
+                InputEvent ie{};
+                ie.type = InputEvent::PointerLeave;
+                ie.x = (float)ev.xcrossing.x / scale;
+                ie.y = (float)ev.xcrossing.y / scale;
+                app.onInput(ie);
             } else if (ev.type == MotionNotify) {
                 InputEvent ie{};
                 ie.type = InputEvent::MouseMove;
@@ -317,12 +351,45 @@ int runPlatformApp(PlatformApp& app) {
                 ie.cmd   = (ev.xmotion.state & Mod4Mask) != 0;
                 app.onInput(ie);
             } else if (ev.type == ButtonPress) {
+                // Some window managers forward a click before FocusIn. Keep
+                // tab presses and context menus behind the same focus check.
+                if (!focused && ev.xbutton.button >= Button1 && ev.xbutton.button <= Button3) {
+                    XWindowAttributes attrs{};
+                    if (!XGetWindowAttributes(dpy, win, &attrs) || attrs.map_state != IsViewable) continue;
+                    XRaiseWindow(dpy, win);
+                    XSetInputFocus(dpy, win, RevertToParent, ev.xbutton.time);
+                    Window target{};
+                    int revert{};
+                    XGetInputFocus(dpy, &target, &revert);
+                    if (target != win) continue;
+                    focused = true;
+                    app.onInput(InputEvent::signal(InputEvent::FocusGained));
+                }
                 if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
                     InputEvent ie{};
                     ie.type = InputEvent::Scroll;
+                    ie.x = (float)ev.xbutton.x / scale;
+                    ie.y = (float)ev.xbutton.y / scale;
                     ie.dy = (ev.xbutton.button == Button4) ? 42.0f : -42.0f;
                     app.onInput(ie);
-                } else if (ev.xbutton.button == Button1) {
+                } else if (ev.xbutton.button == Button3 && trackedButton == 0) {
+                    trackedButton = Button3;
+                    InputEvent ie{};
+                    ie.type = InputEvent::ContextMenu;
+                    ie.x = (float)ev.xbutton.x / scale;
+                    ie.y = (float)ev.xbutton.y / scale;
+                    ie.shift = (ev.xbutton.state & ShiftMask) != 0;
+                    ie.ctrl  = (ev.xbutton.state & ControlMask) != 0;
+                    ie.alt   = (ev.xbutton.state & Mod1Mask) != 0;
+                    ie.cmd   = (ev.xbutton.state & Mod4Mask) != 0;
+                    app.onInput(ie);
+                } else if (ev.xbutton.button == Button2 && trackedButton == 0) {
+                    trackedButton = Button2;
+                    InputEvent ie = InputEvent::signal(InputEvent::MiddleMouseDown);
+                    ie.x = (float)ev.xbutton.x / scale;
+                    ie.y = (float)ev.xbutton.y / scale;
+                    app.onInput(ie);
+                } else if (ev.xbutton.button == Button1 && trackedButton == 0) {
                     float lx = (float)ev.xbutton.x / scale;
                     float ly = (float)ev.xbutton.y / scale;
                     int bw = std::max(5, (int)std::round(6.0f * scale));
@@ -352,6 +419,7 @@ int runPlatformApp(PlatformApp& app) {
                     lastClickY = ev.xbutton.y;
 
                     InputEvent ie{};
+                    trackedButton = Button1;
                     ie.type = InputEvent::MouseDown;
                     ie.x = lx; ie.y = ly;
                     ie.clickCount = clickCount;
@@ -361,9 +429,10 @@ int runPlatformApp(PlatformApp& app) {
                     ie.cmd   = (ev.xbutton.state & Mod4Mask) != 0;
                     app.onInput(ie);
                 }
-            } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
+            } else if (ev.type == ButtonRelease && trackedButton != 0 && ev.xbutton.button == trackedButton) {
+                trackedButton = 0;
                 InputEvent ie{};
-                ie.type = InputEvent::MouseUp;
+                ie.type = ev.xbutton.button == Button2 ? InputEvent::MiddleMouseUp : InputEvent::MouseUp;
                 ie.x = (float)ev.xbutton.x / scale;
                 ie.y = (float)ev.xbutton.y / scale;
                 app.onInput(ie);
@@ -396,11 +465,17 @@ int runPlatformApp(PlatformApp& app) {
         lastFrame = now;
         app.tick(dt);
         app.buildDrawList(drawList, renderer);
+        if (textCursor != drawList.textCursor) {
+            textCursor = drawList.textCursor;
+            if (textCursor) XDefineCursor(dpy,win,iBeam);
+            else XUndefineCursor(dpy,win);
+        }
         renderer.render(drawList);
         glXSwapBuffers(dpy, win);
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
 
+    XFreeCursor(dpy,iBeam);
     glXMakeCurrent(dpy, None, nullptr);
     glXDestroyContext(dpy, glCtx);
     XDestroyWindow(dpy, win);

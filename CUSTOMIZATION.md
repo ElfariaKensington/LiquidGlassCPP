@@ -1,0 +1,170 @@
+# Customizing LiquidGlassCPP
+
+Include `elements.hpp` and link `LiquidGlass`. The library uses explicit layout and draw calls. Retain interactive controls between frames. Create controls with your own content and assign callbacks once. Send events to them, advance time in seconds, and draw into the host's `DrawList`.
+
+## Sharing layout, input and styles
+
+[View](src/view_elements.inl) describes one control, custom painter or group. A retained `ViewHost` lays out the hierarchy, routes input and tracks geometry by ID. Use it for groups that share styling or focus. You can continue to use each control directly. The following example binds a slider and switch to two fields on the same model.
+
+```cpp
+struct Settings { float amount = .4f; bool enabled = true; };
+Settings settings;
+lg::Binding<Settings> model(settings);
+lg::Slider amount;
+lg::Switch enabled;
+lg::ViewHost host;
+lg::View row("settings");
+row.style.axis = lg::ViewStyle::Axis::Horizontal;
+row.style.padding = lg::Insets::all(10);
+row.style.spacing = 16;
+row.style.tint = lg::Vec4::hex(0x2864dc);
+row.style.animation = lg::Playback{.duration=.18f, .curve=lg::Animation::easeOut()};
+row.add(lg::View::bound("amount", amount, model.member(&Settings::amount)));
+auto& toggle = row.add(lg::View::bound("enabled", enabled, model.member(&Settings::enabled)));
+toggle.style.width(54);
+toggle.style.height(24);
+toggle.semantics.label = "Enable adjustment";
+
+lg::ElementContext context;
+lg::DrawList list;
+host.draw(row, {0, 0, 320, 56}, context, list);
+```
+
+Keep the controls, binding sources, renderer and callbacks alive. `View::bound` installs the control's `onChange` setter and refreshes from the model when there is no active drag. To preserve an existing observer, use a getter/setter binding and call the observer inside its setter. `Binding<T>::constant` creates a read-only source. Use `View::control(id, item)` to mount an unbound control. For a text or search field, pass a renderer pointer as the third argument of `View::control` or the fourth argument of `View::bound`. For example, use `View::bound("query", search, Binding<std::string>(query), &renderer)`. External text replacements clear undo history and cancel any pending search. Unchanged text preserves selection and undo history.
+
+1. Draw once to resolve frames and text metrics. Route events to `host.input(event)`. Forward focus loss, cancellation, keyboard and captured pointer events. The host supports Tab, Shift-Tab, keyboard equivalents, tap counts, long press and drag. Route application shortcuts separately.
+2. Call `host.tick(seconds)` once per frame. It advances mounted controls, active layout transitions and gesture timers. Rebuild the draw list with `host.draw`. Give each interactive view a stable, unique ID. Unnamed nodes use their path. Avoid keeping references returned by `add` across vector mutations.
+3. When removing a control, keep it alive through the draw that removes it. Call `host.clear()` before destroying mounted objects. Defer structural edits from callbacks until the current traversal returns.
+4. Set `host.reduceMotion` to skip layout transitions. Control-specific animations have their own settings. A view's `environment` callback receives a scoped copy of the current `AppCustomization`. State retained in a control's own config stays local.
+
+Stacks reserve minimum sizes and share the remainder by weight up to each maximum. Enable `clipped` to constrain overflowing children and their hit areas. A custom `layout` callback can return a different arrangement with one rectangle per child. `zIndex` orders siblings within the renderer's fixed tiers. Opacity multiplies each emitted command, including glass coverage. Overlapping commands can therefore differ from a single offscreen group fade.
+
+Use `onGeometryChange` for initial and updated frames. `onAppear` and `onDisappear` follow registered IDs. `host.elements` exposes the semantic labels, roles, bounds and action callbacks supplied by the host. Native screen reader registration requires a platform adapter.
+
+## Glass identity and motion
+
+Use [GlassGroup](src/glass_group.inl) when a material needs to move between layouts. Give each shape a unique ID. Matching nonempty union IDs let shapes with the same opacity share a material. The group is the namespace. The shader supports eight rounded shapes per batch. Matching uses the current presentation frame, including when an animation reverses.
+
+```cpp
+lg::GlassGroup group;
+group.spacing = 20;
+lg::GlassGroup::Shape left{"left", {0,0,40,40}, "controls"};
+lg::GlassGroup::Shape right{"right", {48,0,40,40}, "controls"};
+group.update({left,right});
+right.frame.x = 100;
+group.update({left,right}, {.duration=.2f, .curve=lg::Animation::easeInOut()});
+group.tick(.1f);
+lg::DrawList surfaces;
+group.draw({}, surfaces);
+```
+
+Use `Transition::Identity` for immediate changes, `MatchedGeometry` for rectangle interpolation or `Materialize` for opacity. Removing an item releases its content painter and can animate out the material. The `update` call returns false for duplicate or empty IDs. [KeyframeTimeline](src/timeline.hpp) supports relative segments with `to`, instantaneous `move`, `hold`, and sampling by elapsed seconds or normalized progress.
+
+## Component behaviors
+
+| Area | Entry points and limits |
+| --- | --- |
+| Buttons | `GlassButton::Behavior` supports momentary, toggle and radio interactions. Use `allowsMixedState`, alternate labels and icons, image positions, key equivalents and opt-in repeat. Radio group exclusivity belongs to the host. |
+| Sliders and switches | Set `continuous = false` to defer changes until commit. Sliders support vertical orientation, tick snapping, alternate increments and tick hit testing. |
+| Segments | Choose single, multiple or momentary tracking. Set widths, tags, alignment and distribution. Supply `measureSegment` for measured label widths. The fallback estimates width. |
+| Fields | Configure `editor.isEditable`, `isSelectable`, alignment, undo, `inputFilter` and `shouldChangeText`. Range APIs use UTF-8 byte offsets. `maximumCharacters` counts Unicode scalars. Use `shouldBeginEditing`, `shouldEndEditing`, `validateSubmit` and `onRequestCompletion` for host policy. |
+| Search | `SearchPolicy` controls immediate, deferred or submission-only delivery through `onSearch`. Deferred delivery requires ticks. `maximumRecents` defaults to zero. The optional history stays in memory. |
+| Menus | Use `prepare` and `validate` before presentation. Items support subtitles, badges, image visibility, mixed state, indentation and custom input. Grouped selection uses a nonempty `selectionGroup` and unique positive IDs. `requestClose` checks `shouldClose`. Explicit `close` forces dismissal. `openRelativeTo` anchors a popover below a rectangle. |
+| [Selection](src/selection.hpp) | Call `setItems` with stable IDs and an optional enabled predicate. Selection and focus survive reorder. `select` supports toggle and range extension. Keyboard handlers can call `first`, `last`, `previous` and `next`. |
+| [Toolbar](src/toolbar_model.inl) | `ToolbarModel` starts empty. Add, reorder, remove and validate items by ID. `layout` returns visible frames and overflow IDs in display order. The host draws and presents the overflow menu and calls `perform`. |
+| Sidebar | `SidebarSplit.layout` returns sidebar, divider and content frames. Configure minimum and maximum width, preferred fraction, side and collapse policy. `input` rolls a resize back on cancellation. |
+| Cards, progress and dock | `layoutCard` and `cardFrameForContent` support independent title placement and measurement. `ProgressTrack` supports indeterminate bands or a spinner with explicit start, stop and tick. `drawDockItem` paints a host-supplied in-window icon and badge. |
+
+## Where to start
+
+| Component | Configuration and behavior | Custom content |
+| --- | --- | --- |
+| [Glass](src/control_elements.inl) | `GlassEffect`, `GlassStyleOverride`, `drawGroup`, identity, clipping and layer | `content` receives each rectangle and its state |
+| [Glass button](src/control_elements.inl) | `GlassButton.config`, `resolveStyle`, `hitTest`, `onClick` on config, `performClick` | Replace background, label and overlay separately |
+| [Push, pop-up and popover buttons](src/elements.hpp) | `PushButtonConfig`, `ControlState`, optional indicator or alternate title | Supply text and draw additional content in the same bounds |
+| [Checkbox and radio](src/elements.hpp) | `CheckboxRadioConfig`, mixed checkbox, host selection | Set label gap, glyph, label and state colors |
+| [Slider, switch and segments](src/value_elements.inl) | `Slider`, `Switch`, `SegmentedControl`, per-control config, `onChange`, `onEditingChanged`, custom hit testing | Replace track, thumb, label or each segment |
+| [Fields](src/field_elements.inl) | `TextField`, `SearchField`, `TextEditState`, selection and caret colors, `onChange`, `onSubmit`, `onCancel` | Leading and trailing accessory slots each have a width, painter and click handler |
+| [Tabs](src/tab.inl) | `Tab::Style`, `Tab::Item`, `TabTransition`, `TabDrag` | Empty by default. Add items with `drawWithState`, `hitTest` and `onInput`. Item input replaces the click handler |
+| [Menus](src/menu_elements.inl) | `ContextMenu`, `PopoverMenu`, `style`, `glassStyle`, `applyStyle(OverlayConfig)` | Add actions, nested menus, pickers, headers, separators, shortcuts and custom rows |
+| [Floating panels](src/popover_elements.inl) | `drawFloatingPopover`, `PopoverTransform`, `drawGlassCloseButton`, `drawRoundAction` | Supply the entire panel body and its actions. Apply the same transform to text and rectangles |
+| [Toolbar](src/toolbar_elements.inl) | `ToolbarConfig`, `layoutToolbarItems`, `drawToolbarSlot`, `ToolbarIcon`, `BadgeStyle`, `ToolTipStyle` | Supply artwork, tint, optical offsets and custom items. Zero widths share free space |
+| [Sidebar](src/sidebar_elements.inl) | `layoutSidebar`, `SidebarMetrics`, `SidebarItemStyle`, `SidebarState`, `sidebarWidthForDrag` | Use `drawSidebarRow` independently or `drawSidebarContent` with header, footer, item and widget callbacks |
+| [Cards and progress](src/layout_elements.inl) | `CardConfig`, `drawCardSurface`, `drawCardLabel`, `ProgressTrack` | Draw in the card's returned content rectangle. Replace progress track, fill or label |
+| [Dock](src/layout_elements.inl) | `layoutDock`, `DockConfig`, `drawDockSurface`, `DockLayout::hit` | Supply item content and per-item lift fractions. The dock is an in-window surface |
+| [Window and traffic lights](src/layout_elements.inl) | `WindowConfig`, `TrafficLightsConfig`, shared offsets for drawing and hit testing | Draw the background, title, titlebar, buttons and overlay separately. Override each light and hit region |
+
+## Shared styles and custom content
+
+Keep the object referenced by `ElementContext::custom` alive during drawing. Use `themeFor(ctx)` to resolve the palette for primitives that take explicit theme colors. Stateful controls own their configurations. Copy shared defaults into the control before changing individual values. The host decides which toolbar items to show and how to arrange them.
+
+```cpp
+lg::AppCustomization defaults;
+defaults.theme.accentColor = lg::Vec4::hex(0x2856b6);
+lg::ElementContext ctx;
+ctx.custom = &defaults;
+lg::DrawList out;
+
+lg::Slider level;
+level.config = defaults.controls.slider;
+level.frame = {20, 30, 240, 28};
+level.setRange(-12, 12, .5f);
+level.neutralValue = 0;
+level.ticks = 9;
+level.setValue(2);
+level.drawThumb = [](const lg::ElementContext& c, lg::DrawList& list,
+                     lg::Rect r, lg::ControlState state) {
+    lg::GlassEffect lens;
+    lens.style.variant = lg::GlassVariant::Clear;
+    lens.style.tintColor = lg::themeFor(c).accentBlue;
+    lens.style.effectIsInteractive = state.enabled;
+    lens.draw(c, list, r, state);
+};
+level.draw(ctx, out);
+```
+
+`ControlState` carries selection, hover, press, keyboard focus and enabled state. The window's activation is independent in `ctx.windowActive`. A painter can issue multiple draw commands or draw nothing. Layer order matters. Draw backgrounds in `backdropRects`, ordinary content on the main tier and floating content on the overlay tier. A material samples earlier layers. A group can merge up to eight rounded rectangles, circles or capsules per GPU command. Larger groups split into independent batches.
+
+## Input and animation
+
+- The host routes focus, shortcuts and capture. Give the open menu the first chance at input. Forward cancellation, lost focus, pointer leave and captured releases even outside the control. Call `focus()` and `blur()` when keyboard focus changes.
+- `setValue` and `editor.setText` are silent. User changes invoke callbacks. A cancelled drag restores the original value and reports the rollback. Draw fields with a renderer before relying on text hit positions or clear-button bounds. `TextFieldConfig` defaults to a solid background. Enable `useGlassSurface` for a glass field.
+- Menu openings snapshot the visible rows and style. Set `style.selectionColor`, `style.rowHeight` and per-item `height` before opening. A shortcut matches the character and exact modifiers delivered to the active panel. `customContent` replaces row drawing and retains menu selection. Use the row's transform and clip. Context menus and submenus open immediately. Anchored popovers accept `style.revealCurve` and `style.revealDuration`, or `style.animates = false`.
+- The host owns sidebar scrolling and selection. Use `layout.hitTest(point, items)` and `activateSidebarItem` for enabled rows. Keep row indices synchronized when rebuilding the model.
+
+```cpp
+lg::Tab tab;
+tab.frame = {0, 0, 160, 36};
+tab.transition.duration = .18f;
+tab.transition.curve = lg::Animation::easeInOut();
+tab.moveTo({172, 0, 220, 36});
+
+lg::Animated<float> opacity(0);
+opacity.animateTo(1, {.duration=.2f, .curve=lg::Animation::linear(), .delay=.05f});
+```
+
+Advance both objects with `tick(seconds)` each frame. Use `opacity.value()` when drawing. Retargeting starts from the current sample. Curves take normalized time. The duration, delay and clock speed live in `Playback`. Zero repeats loops indefinitely. An autoreversing pass includes the return journey. `stop()` holds the current value. Pass `true` as the third argument to `animateTo` to skip motion. Use `Animated<T, Mix>` for a custom interpolator or `TabTransition::sample` for a custom path. Value controls accept an optional `transition` when `animated` is enabled.
+
+## Inspecting the APIs
+
+On a Mac with Xcode and Python 3, run this from the repository root. The output is a local, self-contained HTML file. The C++ library has no Swift or Python runtime dependency.
+
+```sh
+python3 tools/swift_reference.py ../Swift-API.html
+```
+
+The generator reads public SwiftUI, SwiftUICore and AppKit symbol graphs for the installed macOS target, including extensions. It also reads Clang's declarations for the C++ headers. Use **Reset** for the complete inventory, a control family for browsing, or the type field for superclass lookup. For example, select `NSButton` with inherited members enabled and search for `isEnabled`. Select `LiquidGlassCPP` and `Slider` to see its own and inherited fields. **Mapped Swift only** shows manually selected analogues. **Unmapped Swift only** lists declarations with no recorded link. An unlinked declaration may still be achievable by combining controls or supplying a painter. The member index omits synthesized members, private implementation and inherited protocol expansion. A related entry can cover just part of a Swift capability.
+
+For shared behavior see [Binding](https://developer.apple.com/documentation/swiftui/binding), [EnvironmentValues](https://developer.apple.com/documentation/swiftui/environmentvalues) and [GlassEffectContainer](https://developer.apple.com/documentation/swiftui/glasseffectcontainer). Other Apple references include [custom glass](https://developer.apple.com/documentation/swiftui/applying-liquid-glass-to-custom-views), [button styles](https://developer.apple.com/documentation/swiftui/buttonstyle), [toggle styles](https://developer.apple.com/documentation/swiftui/togglestyle), [animation](https://developer.apple.com/documentation/swiftui/animation), [menu items](https://developer.apple.com/documentation/appkit/nsmenuitem) and [sliders](https://developer.apple.com/documentation/appkit/nsslider).
+
+These APIs provide explicit C++ building blocks. Automatic SwiftUI identity inference, native accessibility registration, native responder chains, arbitrary path materials and platform services require additional host or backend work. The curves and shaders are portable implementations. Apple's public declarations do not specify private renderer behavior.
+
+## Verification
+
+```sh
+cmake -S . -B build -DLG_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+The [tests](tests) exercise control behavior and drawing commands. A passing run does not verify native window integration or GPU output on another platform.

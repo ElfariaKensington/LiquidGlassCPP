@@ -17,6 +17,78 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 - **Configurable HDR / EDR Touch Shine:** Independently enable/disable or tune hover shine, mouse-down touch shine, and maximum EDR headroom globally (`lg::ElementContext`, `lg::AppCustomization`) or per surface (`lg::GlassStyleOverride`).
 - **Full Native Controls:** Switches and sliders with default liquid-gel drag wobble, calibrated LiftLayer toolbar segmented control, toolbar Liquid Glass Search Bar, frosted Liquid Glass Text Field with `lg::TextEditState` (word/line navigation, selection, clipboard Cut/Copy/Paste, Undo/Redo, click/drag/double/triple-click), over-button Glass Menus, bouncy SDF-beak Popovers, and a deeply customizable Docked/Floating Sidebar (`lg::SidebarConfig`) with an animated sidebar-owned hide/show toggle button.
 
+## Independent elements
+
+Include `elements.hpp` and link the C++20 `LiquidGlass` target. Keep the adjacent `.inl` files with the headers. Ship the matching `shaders.metal`, `shaders.hlsl` or `shaders.glsl` resource with the application. Set `LG_BUILD_DEMO=OFF` to build just the library.
+
+Use [View and ViewHost](src/view_elements.inl) for optional shared layout, styling and focus. [Bindings and keyframes](src/timeline.hpp), [selection](src/selection.hpp) and [glass groups](src/glass_group.inl) work independently.
+
+See the [customization guide](CUSTOMIZATION.md) for shared styling, input, animation, the control map and a searchable Swift and C++ API reference generator.
+
+### Tabs
+
+An [lg::Tab](src/tab.inl) starts empty. The host supplies the frame in points and owns selection, ordering, content and actions. For example, create this once and retain it between frames.
+
+```cpp
+lg::Tab tab;
+tab.frame = {12, 8, 210, 36};
+tab.addItem({0, [](const lg::ElementContext& c, lg::DrawList& out, lg::Rect slot) {
+    lg::drawTabLabel(c, out, "Notes", slot.x, slot.center().y, slot.x, slot.right(), true);
+}});
+tab.onClose = [] { /* Remove this tab from the host model. */ };
+tab.onReload = [] { /* Refresh the host content. */ };
+tab.contextMenu.addItem("Duplicate", [] { /* Duplicate the host item. */ });
+tab.showMoreOptions = true;
+```
+
+Forward events to `tab.input(event, context)`, advance `tab.tick(seconds)` and call `tab.draw(context, drawList, &renderer)`. Set `context.vpW`, `vpH` and `windowActive` from the window. Route events to the open menu first and deliver focus loss, cancellation, pointer leave and captured mouse releases. Right-click and More Options use the same menu. Middle-click invokes an assigned close action on release inside the tab.
+
+- Each item has an optional click handler. Set `edge` to `lg::Tab::Edge::Trailing` for placement from the right. Positive widths reserve space and zero widths divide the remainder. `itemRect(index)` exposes the slot for custom input. Use `removeItem(index)` or `clearItems()` to update the contents.
+- Set `shareCloseSlot` on the first leading icon to let Close replace it in narrow layouts. Hover leaves the other items in place. Set `showActionsOnHover = false` to keep optional actions visible.
+- `tab.moveTo(rect)` starts at the current frame. The default duration is 174 ms. Set `tab.transition.duration = 0` for immediate placement. Supply a custom sampler for complete control over the intermediate rectangle.
+
+```cpp
+tab.transition.duration = .2f;
+tab.transition.sample = [](lg::Rect a, lg::Rect b, float t) {
+    return lg::Rect{lg::lerpf(a.x,b.x,t), lg::lerpf(a.y,b.y,t),
+                    lg::lerpf(a.w,b.w,t), lg::lerpf(a.h,b.h,t)};
+};
+tab.moveTo({240, 8, 210, 36});
+```
+
+For custom strips, use [tabSlot, nextTabIndex, TabDrag and TabTransition](src/tab_elements.inl) separately. `TabDrag::update` tracks departure and reentry. Pass the visible slots and relative indices to `reflow`. The host decides what to do on drop. `AddressSlide` provides a reversible 120 ms linear transition for editable content.
+
+### Context and popover menus
+
+[ContextMenu and PopoverMenu](src/menu_elements.inl) share an item API. Configure the menu before opening it. Each opening takes a snapshot of its items. A callback runs after dismissal. A positive numeric ID is returned by `input` for hosts that dispatch commands themselves.
+
+```cpp
+lg::ContextMenu menu;
+menu.addItem("Open", 1).symbol = "sf:doc";
+menu.addSeparator();
+menu.addSubmenu("Move").addItem("Archive", 2);
+menu.open({120, 80}, 960, 640);
+
+lg::PopoverMenu options;
+auto& zoom = options.addPicker("Zoom", "100%");
+zoom.addItem("75%", 75);
+zoom.addItem("100%", 100);
+options.open({480, 44}, 960, 640);
+```
+
+Call `input(event)`, `tick(seconds)` and `draw(context, drawList, &renderer)` for an open menu. Use `close()` to dismiss it or `clear()` to remove the model as well. Menus support disabled and checked items, keyboard navigation, submenus, custom artwork and separators. References returned by add functions follow vector invalidation rules.
+
+### Drawing primitives
+
+| Source | Individual elements |
+| --- | --- |
+| [Toolbar](src/toolbar_elements.inl) | Surface, press state, icon, badge, divider, floating panel and tooltip |
+| [Tab](src/tab_elements.inl) | Track, divider, selection, focus ring, label, address text, close, reload, more options and lifted surface |
+| [Popover](src/popover_elements.inl) | Frame, label, rectangle, glass close button, file icon, progress track and round action |
+| [Window](src/elements.hpp) | `drawTrafficLights` and `hitTestTrafficLights` share the existing `TrafficLightsConfig` |
+
+For patterned content draw the background into the backdrop layer. Use `context.adaptToBackdrop(color)` for a representative sRGB sample. Menus and popovers share the same shadow profile. Their translucent fills can be adjusted with `glassStyle.fillColor`. The macOS overflow panel samples the parent scene and clamps at its edges. The Windows and Linux hosts keep popups inside the client area.
+
 ## Building
 
 ### macOS (`build.sh` or CMake)
