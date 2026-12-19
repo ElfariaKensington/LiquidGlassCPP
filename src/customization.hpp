@@ -8,6 +8,15 @@
 
 namespace lg {
 
+// Shared style input. Window activation is a separate ElementContext property.
+struct ControlState {
+    bool selected = false;
+    bool hovered = false;
+    bool pressed = false;
+    bool focused = false;
+    bool enabled = true;
+};
+
 // ============================================================================
 // UNIVERSAL LIQUID GLASS OPTICAL OVERRIDE
 // Attach to ANY glass surface (sidebar, item bubble, button, card, pill, etc.)
@@ -38,10 +47,18 @@ struct GlassStyleOverride {
     std::optional<bool>  enablePressHdrShine; // false => disables mouse-down/touch pointer-following shine
     std::optional<float> hdrHoverShine;       // Hover HDR shine intensity (0 = off, ~0.16 subtle, 1.0 strong)
     std::optional<float> hdrPressShine;       // Touch/press HDR shine intensity (0 = off, ~0.24 subtle, 1.0 strong)
+    std::optional<float> hoverRimBias;
+    std::optional<bool> effectIsInteractive; // Set false to disable material hover, press and lift
+    std::optional<float> opacity; // Final surface alpha, independent of fill and tint
     std::optional<float> hdrMaxHeadroom;      // Max extended-sRGB headroom (>= 1.0; 1.0 = pure SDR)
 };
 
 inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, bool isLens = false) {
+    if (ov.opacity) cmd.transparency = 1.f - clampf(*ov.opacity, 0, 1);
+    if (ov.hoverRimBias) cmd.hoverRimBias = std::clamp(*ov.hoverRimBias, 0.f, 1.f);
+    if (ov.effectIsInteractive == false) {
+        cmd.hoverAmount = cmd.pressAmount = 0;
+    }
     if (ov.cornerRadius && cmd.shapeCount >= 1u) {
         float maxR = std::min(cmd.shapes[0].hx, cmd.shapes[0].hy);
         cmd.shapes[0].radius = std::clamp(*ov.cornerRadius, 0.0f, maxR);
@@ -323,14 +340,18 @@ struct TrafficLightsConfig {
     bool  showMinimize      = true;
     bool  showZoom          = true;
     float diameter          = 14.0f;
-    float spacing           = 20.0f;
-    float offsetX           = 16.0f;
+    float spacing           = 23.0f;
+    float offsetX           = 19.0f;
     float offsetY           = 19.0f;
     std::optional<Vec4> closeColor;
     std::optional<Vec4> minimizeColor;
     std::optional<Vec4> zoomColor;
     std::optional<Vec4> inactiveColor;
     bool  showGlyphsOnHover = true;
+    // Optional lower hemisphere colors, ordered close, minimize, zoom.
+    std::optional<Vec4> lowerColors[3]{};
+    std::function<bool(int, Rect, Vec2)> hitTest;
+    std::function<void(int, const SidebarCustomContext&)> drawLight;
 };
 
 struct WindowConfig {
@@ -354,6 +375,7 @@ struct WindowConfig {
     GlassStyleOverride  titlebarGlass;
     SidebarRenderFn     customTitlebarContent;
     SidebarRenderFn     customWindowOverlay;
+    bool forwardCloseShortcut = false; // Deliver Cmd+W to a tabbed host.
 };
 
 struct SearchBarConfig {
@@ -372,6 +394,10 @@ struct SearchBarConfig {
     float       focusRingWidth  = 2.0f;
     bool        showClearButton = true;
     GlassStyleOverride glass;
+    std::optional<Vec4> selectionColor{};
+    float leadingInset = 0, trailingInset = 0;
+    FontWeight fontWeight = FontWeight::Regular;
+    std::optional<Vec4> caretColor{};
 };
 
 struct ToolbarConfig {
@@ -504,6 +530,10 @@ struct TextFieldConfig {
     float focusBorderWidth = 2.0f;
     bool  useGlassSurface  = false;
     GlassStyleOverride glass;
+    std::optional<Vec4> selectionColor{};
+    float leadingInset = 0, trailingInset = 0;
+    FontWeight fontWeight = FontWeight::Medium;
+    bool showClearButton = true;
 };
 
 struct OverlayConfig {

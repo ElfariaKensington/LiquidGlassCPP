@@ -554,7 +554,7 @@ struct MetalRenderer::Impl {
         if (it != textCache.end()) return it->second;
 
         // Crisp analytic vector SF Symbol rasterizer (`sf:*`)
-        if (text.size() > 3 && text.compare(0, 3, "sf:") == 0) {
+        if (text.size() > 3 && (text.compare(0, 3, "sf:") == 0 || text.compare(0, 3, "lg:") == 0)) {
             std::vector<uint8_t> alpha;
             int pw = 0, ph = 0;
             sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, pw, ph);

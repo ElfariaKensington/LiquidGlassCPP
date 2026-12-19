@@ -539,7 +539,7 @@ struct MetalRenderer::Impl {
         auto it = textCache.find(key);
         if (it != textCache.end()) return it->second;
 
-        if (text.size() > 3 && text.compare(0, 3, "sf:") == 0) {
+        if (text.size() > 3 && (text.compare(0, 3, "sf:") == 0 || text.compare(0, 3, "lg:") == 0)) {
             std::vector<uint8_t> alpha;
             int pw = 0, ph = 0;
             sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, pw, ph);

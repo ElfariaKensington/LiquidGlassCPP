@@ -191,7 +191,8 @@ layout(std140) uniform GlassCmdGPU {
     float hdrHoverShine;
     float hdrPressShine;
     float hdrMaxHeadroom;
-    float padHdr0;
+    float hoverRimBias;
+    uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
 } cmd;
 
 float sdSquircleBox(vec2 p, vec2 b, float r) {
@@ -199,8 +200,8 @@ float sdSquircleBox(vec2 p, vec2 b, float r) {
     float rc = clamp(r, 0.0, minB);
     vec2 q = abs(p) - (b - vec2(rc));
     vec2 o = max(q, 0.0);
-    float outside = (rc > 1.0)
-        ? pow(pow(o.x, 2.35) + pow(o.y, 2.35), 1.0 / 2.35)
+    float outside = (rc > 0.001 && rc < minB - 0.5)
+        ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
         : length(o);
     return outside + min(max(q.x, q.y), 0.0) - rc;
 }
@@ -283,7 +284,7 @@ void main() {
         bCol = adjustSaturation(bCol, cmd.saturation);
         bCol = bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
         bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a);
-        fragColor = vec4(clamp(bCol, 0.0, 1.0), topFade);
+        fragColor = vec4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - cmd.transparency));
         return;
     }
 
@@ -292,23 +293,37 @@ void main() {
     if (d > maxOutside) discard;
 
     bool dark = (cmd.darkMode != 0u);
-    float aa = 0.50;
+    // At 2x, resolve the silhouette and its adjoining half-point stroke
+    // separately. A fixed one-point fade blends away the contact line.
+    bool controlPill = !dark && cmd.shapeCount == 1u && cmd.blurMix >= 0.25 && cmd.blurMix <= 0.45;
+    bool popover = cmd.shapeCount == 2u && cmd.shapes[1].radScaleStretch.x < -0.5;
+    bool menu = cmd.menuSurface != 0u;
+    bool selectedTab = cmd.tabContact > 0.0;
+    float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
     vec4 outsideCol = vec4(0.0);
     if (d > -aa) {
         if (cmd.shadowAlpha > 0.001 && cmd.shadowBlur > 0.1) {
             float dShadow = evalGlassGroupSDF(pt - vec2(0.0, cmd.shadowOffsetY));
             float shadowFactor = smoothstep(cmd.shadowBlur * 1.6, 0.0, max(0.0, dShadow));
-            float shA = cmd.shadowAlpha * shadowFactor * shadowFactor * smoothstep(-aa, aa, d);
+            if (menu || popover) {
+                // Integrated Gaussian across the shifted edge. Keep negative
+                // distances so the shadow falls off even under the lower lip.
+                float z = 2.0 * dShadow / cmd.shadowBlur;
+                shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+            } else {
+                shadowFactor *= shadowFactor;
+            }
+            float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = vec4(0.0, 0.0, 0.0, shA);
         }
 
         vec2 nOut = evalGlassNormal(pt);
-        float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 : (
-            (cmd.blurMix >= 0.25 && cmd.blurMix <= 0.45 && cmd.shapeCount == 1u)
-                ? (0.042 + 0.115 * pow(max(0.0, abs(nOut.x)), 1.8) + 0.018 * max(0.0, nOut.y))
-                : 0.135
-        );
+        // On light material the side wall is denser than the horizontal lip.
+        float capWeight = pow(abs(nOut.x), 2.4);
+        if (controlPill) outsideCol.a *= max(0.0, nOut.y);
+        float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 :
+            (controlPill ? 0.078 + 0.173 * capWeight + 0.002 * max(0.0, nOut.y) : 0.135);
         float contactWidth = 0.55;
         float contactCenter = 0.25;
         if (cmd.blurMix < 0.01) {
@@ -322,6 +337,15 @@ void main() {
                 contactWidth = 0.52;
                 contactCenter = 0.06;
             }
+        }
+        if (selectedTab) {
+            outsideCol.a *= max(0.0, nOut.y);
+            contactAlpha = (dark ? 0.94 * capWeight : 0.042 + 0.115 * capWeight) * cmd.tabContact;
+            contactWidth = 0.50;
+        }
+        if ((menu || popover) && contactAlpha > 0.001) {
+            contactAlpha = 0.09 + 0.19 * capWeight;
+            contactWidth = 0.50;
         }
         if (contactAlpha > 0.001) {
             float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
@@ -338,7 +362,7 @@ void main() {
 
     if (d > aa) {
         if (outsideCol.a < 0.002) discard;
-        fragColor = outsideCol;
+        outsideCol.a *= 1.0 - cmd.transparency; fragColor = outsideCol;
         return;
     }
 
@@ -490,7 +514,7 @@ void main() {
         } else {
             outCol = vec4(0.0);
         }
-        fragColor = outCol;
+        outCol.a *= 1.0 - cmd.transparency; fragColor = outCol;
         return;
     }
 
@@ -554,6 +578,8 @@ void main() {
         bevelGlow
     );
 
+    if (controlPill) spec *= 1.0 - n.x * n.x;
+    if ((popover || menu) && !dark) spec *= abs(n.y);
     float pressShineGain = clamp(cmd.hdrPressShine / 0.25, 0.0, 1.35);
     float hoverShineGain = clamp(cmd.hdrHoverShine / 0.20, 0.0, 1.35);
     float pressMask = (cmd.shapeCount > 1u)
@@ -562,13 +588,41 @@ void main() {
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
 
     vec3 rimTint = mix(vec3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), max(0.0, cmd.bleedAmount) * 0.75);
+    if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
+        // Horizontal highlights taper off before the vertical cap.
+        float lip = distIn / 0.85;
+        spec = cmd.rimHighlightAmount * (exp(-lip * lip) + 0.30 * exp(-distIn / 2.7))
+             * (selectedTab ? n.y * n.y : 0.16 + 0.84 * n.y * n.y);
+    }
     glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
 
-    if (cmd.shapeCount == 1u && !dark) {
+    if (selectedTab) {
+        // Preserve the translucent face and lift only the two horizontal lips.
+        glassCol += (dark ? 0.004 : 0.006) * abs(n.y) * exp(-distIn / 5.0);
+    } else if (menu && !dark) {
+        // Keep the center neutral, with a shallow trough just inside the rim.
+        float shoulder = (distIn - 9.0) / 9.0;
+        glassCol -= 0.020 * exp(-shoulder * shoulder) * (0.8 + 0.2 * max(0.0, -n.y));
+    } else if (popover && !dark) {
+        float depth = distIn / max(1.0, H);
+        float upper = max(0.0, -n.y);
+        float shoulder = (depth - 0.92) / 0.76;
+        float shade = 0.017 * upper * exp(-shoulder * shoulder)
+                    + 0.014 * n.x * n.x * exp(-depth * 1.4);
+        glassCol -= vec3(shade);
+    } else if (cmd.shapeCount == 1u && !dark) {
         float h = max(1.0, cmd.shapes[0].posHalf.w * 2.0);
         float yNorm = clamp((pt.y - (cmd.shapes[0].posHalf.y - cmd.shapes[0].posHalf.w)) / h, 0.0, 1.0);
-        float lipMask = smoothstep(2.2, 5.0, distIn);
+        float lipMask = controlPill ? smoothstep(0.35, 2.9, distIn) : smoothstep(2.2, 5.0, distIn);
         float trough = exp(-pow((yNorm - 0.28) / 0.24, 2.0)) * 0.022 + (1.0 - smoothstep(0.55, 0.90, yNorm)) * 0.004;
+        // Continue the inner shade around the curved ends instead of a
+        // saturated white halo. Preserve the thin highlight along the top.
+        if (controlPill) {
+            float side = n.x * n.x;
+            float wall = exp(-distIn / 4.5) * side;
+            lipMask += (1.0 - lipMask) * side * 0.68;
+            trough += wall * 0.035 + 0.005 * smoothstep(0.36, 0.75, yNorm);
+        }
         glassCol -= vec3(trough * lipMask);
     } else {
         float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
@@ -594,7 +648,7 @@ void main() {
         float touchRim  = rimEdge * exp(-(ptrDist * ptrDist) / (98.0 * 98.0)) * effPressAmt;
 
         float darkBody = dark ? 0.30 : 1.00;
-        vec3 hdrHover = (vec3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0))
+        vec3 hdrHover = (vec3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0) * (1.0 - cmd.hoverRimBias))
                        + vec3(0.28, 0.30, 0.34) * hoverRim) * cmd.hdrHoverShine;
         vec3 hdrTouch = (vec3(0.46, 0.49, 0.54) * (touchCore * darkBody)
                        + vec3(0.18, 0.20, 0.23) * (touchHalo * darkBody)
@@ -611,7 +665,7 @@ void main() {
     } else {
         outCol = vec4(0.0);
     }
-    fragColor = outCol;
+    outCol.a *= 1.0 - cmd.transparency; fragColor = outCol;
 }
 
 // === SHADER: ui_rect_frag ===
@@ -640,8 +694,8 @@ float sdSquircleBox(vec2 p, vec2 b, float r) {
     float rc = clamp(r, 0.0, minB);
     vec2 q = abs(p) - (b - vec2(rc));
     vec2 o = max(q, 0.0);
-    float outside = (rc > 1.0)
-        ? pow(pow(o.x, 2.35) + pow(o.y, 2.35), 1.0 / 2.35)
+    float outside = (rc > 0.001 && rc < minB - 0.5)
+        ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
         : length(o);
     return outside + min(max(q.x, q.y), 0.0) - rc;
 }
@@ -660,6 +714,66 @@ void main() {
         if (pt.x < u.x || pt.x > u.x + u.w || pt.y < u.y || pt.y > u.y + u.h) discard;
         float t = clamp((pt.y - u.y) / max(1.0, u.h), 0.0, 1.0);
         fragColor = vec4(u.fillColor.rgb, pow(max(0.0, 1.0 - t), 1.8) * u.fillColor.a);
+        return;
+    }
+
+    // Address focus expands from the outside of the capsule.
+    if (u.mode > 10.5) {
+        vec2 q = abs(pt - vec2(u.x + u.w * 0.5, u.y + u.h * 0.5));
+        float radius = u.h * 0.5;
+        float edge = length(vec2(max(0.0, q.x - u.w * 0.5 + radius), q.y)) - radius;
+        float aa = clamp(0.65 * fwidth(pt.x), 0.22, 0.65);
+        float band = smoothstep(-0.45 - aa, -0.45 + aa, edge) * (1.0 - smoothstep(3.0 - aa, 3.0 + aa, edge));
+        fragColor = vec4(u.fillColor.rgb, u.fillColor.a * band); return;
+    }
+
+    // Modes 8 and 9 draw active and inactive capsules with an outer contact line.
+    if (u.mode > 7.5 && u.mode < 9.5) {
+        vec2 q = abs(pt - vec2(u.x + u.w * 0.5, u.y + u.h * 0.5));
+        float radius = u.h * 0.5;
+        float dx = max(0.0, q.x - u.w * 0.5 + radius);
+        float edge = length(vec2(dx, q.y)) - radius;
+        float aa = clamp(0.5 * fwidth(pt.x), 0.18, 0.5);
+        float face = 1.0 - smoothstep(-aa, aa, edge);
+        float shell = 1.0 - smoothstep(0.5 - aa, 0.5 + aa, edge);
+        float side = clamp(dx / max(1.0, radius), 0.0, 1.0);
+        float stroke = (shell - face) * u.borderColor.a * (u.mode > 8.5 ? 0.67 + 0.33 * side * side : 0.33 + 0.67 * side * side);
+        float alpha = face * u.fillColor.a + stroke;
+        vec3 color = (u.fillColor.rgb * face * u.fillColor.a + u.borderColor.rgb * stroke) / max(alpha, 0.0001);
+        fragColor = vec4(color, alpha); return;
+    }
+
+    // Circular window controls. Normalize to a 14 pt disc for custom diameters.
+    if (u.mode > 3.5) {
+        vec2 q = (pt - vec2(u.x, u.y)) * (14.0 / u.w) - vec2(7.0, 7.0);
+        float edge = length(q) - 7.0;
+        if (edge > 0.55) discard;
+        vec3 rgb = u.fillColor.rgb;
+        rgb = mix(rgb, u.borderColor.rgb, smoothstep(-4.75, 4.5, q.y));
+        float rim = smoothstep(-1.1, -0.10, edge);
+        // Inactive discs catch light above and below, with stronger side edges.
+        bool inactiveDisc = u.mode > 9.5;
+        float side = abs(q.x) / 7.0;
+        float shade = inactiveDisc ? 0.06 + 0.35 * side * side : 0.20 + 0.075 * side;
+        rgb *= 1.0 - rim * shade;
+        if (u.borderWidth > 0.0) {
+            float lip = smoothstep(-1.6 * u.borderWidth, -0.25 * u.borderWidth, edge);
+            float top = max(0.0, -q.y / 7.0);
+            rgb += lip * (0.03 + 0.44 * top * top + 0.26 * max(0.0, q.y / 7.0));
+        }
+        float ink = 10.0;
+        if (inactiveDisc) {
+            rgb *= 1.0 + 0.018 * smoothstep(4.5, 6.5, abs(q.y));
+        } else if (u.mode > 6.5) {
+            ink = max(max(abs(q.x), abs(q.y)) - 3.1, (1.7 - abs(q.x + q.y)) * 0.707);
+        } else if (u.mode > 5.5) {
+            ink = max(abs(q.x) - 3.7, abs(q.y) - 0.72);
+        } else if (u.mode > 4.5) {
+            vec2 v = abs(vec2(q.x + q.y, q.x - q.y)) * 0.707;
+            ink = max(max(v.x, v.y) - 3.85, min(v.x, v.y) - 0.7);
+        }
+        rgb *= 0.32 + 0.68 * smoothstep(-0.36, 0.36, ink);
+        fragColor = vec4(rgb, u.fillColor.a * (1.0 - smoothstep(-0.57, 0.57, edge)));
         return;
     }
 
@@ -696,7 +810,7 @@ void main() {
         return;
     }
 
-    float aa = 0.55;
+    float aa = u.mode < -0.5 ? clamp(0.55 * fwidth(pt.x), 0.18, 0.55) : 0.55;
     vec4 col = vec4(0.0);
 
     if (u.shadowColor.a > 0.001 && u.shadowBlur > 0.0) {

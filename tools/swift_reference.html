@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LiquidGlassCPP · Swift and C++ API reference</title>
+<style>
+:root{color-scheme:light dark;--ink:light-dark(#182133,#eeeef7);--line:light-dark(#dbe1e8,#343940);--muted:light-dark(#536176,#b0bccd);--accent:light-dark(#0b6b60,#6ad6c3);--paper:light-dark(#fff,#13161b)}
+body{margin:0 auto;padding:36px 5%;max-width:1180px;color:var(--ink);background:var(--paper);font:15px/1.5 system-ui}
+h1{font-size:clamp(24px,3vw,36px);margin:4px 0;letter-spacing:-.04em}header b,small,a{color:var(--accent)}p{color:var(--muted);max-width:82ch;margin:8px 0}
+nav{padding:16px 0;background:var(--paper);border-bottom:1px solid var(--line);position:sticky;top:0}section{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,select,button{background:var(--paper);border:1px solid var(--line);border-radius:8px;font:inherit;padding:8px;color:inherit;max-width:100%}
+button{cursor:pointer;color:var(--accent)}input[type=search]{flex:1;min-width:min(275px,100%)}label{font-size:14px}#summary{margin:12px 0 0;display:block;color:var(--muted)}
+article{padding:17px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}article b{font-weight:600}code{display:block;white-space:pre-wrap;color:var(--muted);font:14px/1.5 ui-monospace,monospace;margin:5px 0}article p{color:var(--accent);margin:4px 0 0}small{font-size:13px;display:block}#more{margin-top:15px}
+@media(max-width:700px){nav{position:static}}
+</style>
+<header><b>LiquidGlassCPP</b><h1>Swift and C++ API reference</h1>
+<p id="meta"></p><p>Choose a control family or search across all modules. Reset clears all filters. Filter by LiquidGlassCPP for header locations. Links describe similar controls or customization hooks. An unlinked declaration has no recorded mapping. Overloads may share a link.</p></header>
+<nav><section>
+<input id="query" aria-label="Search declarations" placeholder="Search e.g. tintColor, NSMenuItem, drawThumb" type="search">
+<select id="family" aria-label="Control family"><option value="">All control families</option></select>
+<select id="module" aria-label="Framework"><option value="">All modules</option></select>
+<input list="owners" id="owner" aria-label="Type" placeholder="Type e.g. NSButton"><datalist id="owners"></datalist>
+<select id="kind" aria-label="Symbol kind"><option value="">All kinds</option></select>
+<label><input type="checkbox" id="bases" checked> Inherited</label>
+<label><input type="checkbox" id="related"> Mapped Swift only</label>
+<label><input type="checkbox" id="missing"> Unmapped Swift only</label>
+<button id="clear">Reset</button></section>
+<output id="summary" aria-live="polite"></output></nav>
+<main id="results"></main><button id="more">Load more</button>
+<footer><p>Source · C++ headers parsed by Clang and local Swift symbol graphs for the active macOS target. Includes Swift extensions. Requests omission of synthesized members. Private APIs are outside the export. Inherited entries follow exported superclasses, public C++ bases and field aliases. Protocol extensions remain under their declaring type.</p></footer>
+<script>
+const [sdk,rows,swiftBases,cppBases]=/*SDK_DATA*/;
+const get=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US');
+const pathRoot=p=>p.split('.')[0], roots=rows.map(r=>pathRoot(r[0]));
+const search=rows.map(r=>r.join(' ').toLowerCase());
+get('meta').textContent='macOS '+sdk+' SDK · '+fmt(rows.filter(r=>r[1]!=='LiquidGlassCPP').length)+' Swift declarations · '+fmt(rows.filter(r=>r[1]==='LiquidGlassCPP').length)+' C++ declarations · '+fmt(rows.filter(r=>r[5]).length)+' declarations with C++ links';
+for(const [id,values] of [['module',rows.map(r=>r[1])],['kind',rows.map(r=>r[2])],['owners',roots]])
+  for(const value of [...new Set(values)].sort())get(id).append(new Option(value,value));
+const families={
+ "Glass & materials":"Glass GlassGroup GlassStyleOverride GlassEffect GlassVariant GlassEffectContainer GlassEffectTransition NSGlassEffectView NSGlassEffectContainerView GlassShapeGPU GlassCmdGPU drawGlassSurface drawMorphContainer ThemeOverrides ElementContext AppCustomization",
+ "Animation":"Animation Animated Playback KeyframeTimeline Animatable CustomAnimation Spring Spring1D Spring2D SpringConfig TabTransition AddressSlide KeyframeAnimator PhaseAnimator ToolbarPress PopoverTransform",
+ "Buttons & choices":"Button ButtonStyle ButtonStyleConfiguration PrimitiveButtonStyle NSButton NSControl GlassButton GlassButtonConfig ControlState PushButtonConfig CheckboxRadioConfig drawCheckbox drawRadioButton drawPushButton drawPopUpButton drawPopoverButton",
+ "Switches & sliders":"Slider SliderConfig Switch SwitchConfig ValueControl Toggle ToggleStyle NSSwitch NSSlider NSControl",
+ "Segments & progress":"Picker PickerStyle NSSegmentedControl SegmentedControl SegmentedControlConfig ValueControl ProgressView ProgressViewStyle NSProgressIndicator ProgressTrack drawProgressTrack",
+ "Text & search":"TextField TextFieldStyle SearchField SearchBarConfig TextFieldConfig BasicTextField FieldActions SearchPolicy FieldAccessory TextEditState NSTextField NSSearchField TextEditor drawGlassSearchBar drawTextField",
+ "Menus & popovers":"ContextMenu PopoverMenu NSMenu NSMenuItem NSPopover Menu MenuStyle OverlayConfig drawGlassMenu drawFloatingPopover drawGlassPopoverFrame drawGlassCloseButton drawRoundAction drawFileIcon",
+ "Tabs":"Tab Selection TabView TabViewStyle NSTabView NSTabViewItem TabDrag TabTransition AddressSlide tabSlot nextTabIndex TabControls TabLabelLayout",
+ "Toolbars & badges":"ToolbarModel ToolbarLayout ToolbarIcon ToolbarPress ToolbarTransform ToolbarConfig ToolbarItem ToolbarItemGroup NSToolbar NSToolbarItem BadgeStyle ToolTipStyle layoutToolbarItems drawToolbarBadge drawToolbarSurface drawToolbarIcon drawToolTipLabel",
+ "Sidebars & lists":"Selection SidebarSplit SidebarConfig SidebarLayout SidebarItem SidebarItemStyle SidebarSelectionConfig SidebarMetrics SidebarState SidebarWidgetSlot SidebarRowState SidebarToggleButtonConfig layoutSidebar drawSidebarContent drawSidebarRow drawSidebarSurface drawSidebarToggleButton activateSidebarItem List NavigationSplitView NSSplitViewItem",
+ "Cards & dock":"GroupBox GroupBoxStyle NSBox CardConfig CardLayout CardTitle layoutCard drawCardTitle DockItem drawDockItem drawCardSurface drawCardLabel DockConfig DockLayout layoutDock drawDockSurface NSDockTile",
+ "Windows":"NSWindow Window WindowGroup WindowConfig TrafficLightsConfig drawTrafficLights hitTestTrafficLights drawWindowBackground drawWindowTitlebar drawWindowTitle drawWindowOverlay",
+ "Shared modifiers":"View ViewModifier EnvironmentValues ViewStyle ViewHost Semantics ViewEvents Insets Binding Selection layoutViews"
+};
+for(const family of Object.keys(families))get('family').append(new Option(family,family));
+let matches=[],cursor=0;
+function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+function show(){
+ const end=Math.min(cursor+100,matches.length);
+ for(;cursor<end;cursor++){
+  const [path,mod,kind,sig,avail,cpp]=rows[matches[cursor]], a=add(get('results'),'article','');
+  add(a,'small',[mod,kind,avail].filter(Boolean).join(' · '));
+  add(a,'b',path);add(a,'code',sig.trim());
+  if(cpp)add(a,'p','C++ · '+cpp);
+ }
+ get('more').hidden=cursor>=matches.length;
+}
+function filter(){
+ const words=get('query').value.toLowerCase().trim().split(/\s+/), owner=get('owner').value.trim().toLowerCase();
+ const family=get('family').value, scope=family ? new Set(families[family].split(' ')) : null;
+ const allowed=new Set([owner]);
+ for(const parents of [swiftBases,cppBases])
+ if(owner && get('bases').checked){
+  let key=Object.keys(parents).find(k=>k.toLowerCase()===owner);
+  while(key && Object.hasOwn(parents,key) && !allowed.has(parents[key].toLowerCase())){
+   key=parents[key];allowed.add(key.toLowerCase());
+  }
+ }
+ const mod=get('module').value,kind=get('kind').value,cpp=get('related').checked,missing=get('missing').checked;
+ matches=[];cursor=0;
+ rows.forEach((r,i)=>{
+  if((owner?allowed.has(roots[i].toLowerCase()):(!scope||scope.has(roots[i])))&&(!mod||mod===r[1])&&(!kind||kind===r[2])&&(!cpp||r[5])&&(!missing||(!r[5]&&r[1]!=='LiquidGlassCPP'))&&words.every(w=>search[i].includes(w)))matches.push(i)
+ });
+ get('summary').textContent=fmt(matches.length)+' results'+(allowed.size>1?' · Includes '+[...allowed].slice(1).join(', '):'');
+ get('results').replaceChildren();show();
+}
+get('clear').onclick=()=>{for(const id of ['query','family','module','owner','kind'])get(id).value='';get('bases').checked=true;get('related').checked=false;get('missing').checked=false;filter()};
+get('more').onclick=show;
+document.querySelector('nav').oninput=e=>{
+ if(e.target.id==='family')get('owner').value='';
+ if(e.target.id==='owner')get('family').value='';
+ if((e.target.id==='related'||e.target.id==='missing') && e.target.checked){
+  get(e.target.id==='related'?'missing':'related').checked=false;
+  if(get('module').value==='LiquidGlassCPP')get('module').value='';
+ }
+ if(e.target.id==='module' && e.target.value==='LiquidGlassCPP') get('missing').checked=get('related').checked=false;
+ filter();
+};
+get('family').value='Glass & materials';filter();
+</script></html>

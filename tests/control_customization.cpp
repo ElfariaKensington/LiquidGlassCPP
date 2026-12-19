@@ -1,0 +1,160 @@
+#include "elements.hpp"
+#include <cassert>
+#include <cmath>
+
+using namespace lg;
+static bool near(float a, float b) { return std::abs(a - b) < .0001f; }
+
+static void motion() {
+    auto curve = Animation::timingCurve(.25f, .1f, .25f, 1);
+    assert(near(curve(.5f), .802403f));
+    assert(near(Animation::easeInOut()(.5f), .5f));
+    assert(Animation::easeIn()(.5f) < .5f && Animation::easeOut()(.5f) > .5f);
+    for (float damping : {.5f, 1.f, 1.5f}) {
+        auto spring = Animation::spring(2, damping);
+        assert(spring(0) == 0 && spring(1) == 1 && std::isfinite(spring(.5f)));
+    }
+    Animated<float> a(2);
+    a.animateTo(10, {.duration=1, .delay=.5f, .speed=2});
+    assert(a.tick(.125f) == 2 && a.tick(.375f) == 6);
+    a.animateTo(0, {.duration=1, .repeats=2, .autoreverses=true});
+    assert(a.tick(.5f) == 3 && a.tick(.5f) == 0);
+    assert(a.tick(3) == 6 && !a.running());
+    a.animateTo(4, {.duration=1, .repeats=0});
+    assert(a.tick(12.5f) == 5 && a.running());
+    a.animateTo(4, {}, true);
+    assert(!a.running() && a.value() == 4);
+    Animated<Vec4> color(Vec4{});
+    color.animateTo({1,1,1,1}, {.duration=1});
+    assert(color.tick(.5f).w == .5f);
+    Animated<Rect> r({0,0,10,20});
+    r.animateTo({5,10,20,30}, {.duration=0});
+    assert(!r.running() && r.value().x == 5);
+    TabTransition transition;
+    transition.curve = Animation::linear();
+    assert(near(transition.interpolate({}, {8,0,0,0}, transition.duration*.25f).x, 2));
+}
+
+static void surfaces() {
+    ElementContext ctx;
+    DrawList out;
+    GlassEffect effect;
+    int painted = 0;
+    effect.content = [&](auto&, auto&, Rect, ControlState){ ++painted; };
+    effect.style.tintColor = Vec4{1,0,0,.4f};
+    effect.style.effectIsInteractive = false;
+    effect.style.cornerRadius = 12;
+    effect.drawGroup(ctx, out, std::vector<Rect>(10, {0,0,100,16}), 19, {.hovered=true});
+    assert(painted == 10 && out.glassMain.size() == 2);
+    assert(out.glassMain[0].shapeCount == 8 && out.glassMain[1].shapeCount == 2);
+    assert(out.glassMain[0].shapes[7].radius == 8 && out.glassMain[1].tintColor.w == .4f);
+    assert(out.glassMain[0].mergeSmoothness == 19 && out.glassMain[0].hoverAmount == 0);
+    effect.identity = true;
+    effect.draw(ctx, out, {0,0,40,40});
+    assert(painted == 11 && out.glassMain.size() == 2);
+    std::vector<GlassShapeGPU> shapes(17, {20,20,20,20,20,1,1,1});
+    shapes.back().cx = 100;
+    drawMorphContainer(ctx, out, shapes, 4, GlassVariant::Clear);
+    assert(out.glassMain.size() == 5 && out.glassMain.back().shapes[0].cx == 100);
+    PopoverMenu pop;
+    pop.style.revealCurve = Animation::linear();
+    pop.style.revealDuration = 1;
+    pop.addItem("Action", 1);
+    pop.open({200,30},600,500);
+    pop.tick(.5f);
+    pop.draw(ctx, out);
+    assert(near(out.glassOverlay.at(0).shapes[0].hx, 66));
+}
+
+static InputEvent pointer(InputEvent::Type type, float x, float y) {
+    auto e = InputEvent::signal(type);
+    e.x = x;
+    e.y = y;
+    return e;
+}
+
+static void button() {
+    int clicks = 0;
+    GlassButton button;
+    button.config.label = "Run";
+    button.config.onClick = [&] { ++clicks; };
+    button.frame = {0,0,120,0};
+    button.hitTest = [](Rect r, Vec2 p){ return r.inset(4).contains(p); };
+    button.resolveStyle = [](auto& config, ControlState state) {
+        if (state.pressed) config.fontSize = 17;
+    };
+    assert(!button.input(pointer(InputEvent::MouseDown,1,1)));
+    assert(button.input(pointer(InputEvent::MouseDown,10,10)));
+    DrawList out;
+    button.draw({},out);
+    assert(out.texts.at(0).sizePt == 17 && out.glassMain.at(0).pressAmount == 1);
+    assert(button.input(pointer(InputEvent::MouseMove,130,10)) && !button.state().pressed);
+    assert(button.input(pointer(InputEvent::MouseMove,10,10)) && button.state().pressed);
+    button.input(InputEvent::signal(InputEvent::FocusLost));
+    assert(!button.input(pointer(InputEvent::MouseUp,10,10)) && !clicks && !button.state().focused);
+    button.input(pointer(InputEvent::MouseDown,10,10));
+    button.input(pointer(InputEvent::MouseUp,140,10));
+    assert(!clicks);
+    button.input(pointer(InputEvent::MouseDown,10,10));
+    button.input(pointer(InputEvent::MouseUp,10,10));
+    auto e = InputEvent::signal(InputEvent::KeyDown);
+    e.keyCode = KeyCode::Return;
+    assert(button.input(e) && clicks == 2);
+    button.setEnabled(false);
+    assert(!button.performClick() && !button.input(e));
+    button.drawLabel = [](auto&, auto&, Rect, ControlState state){ assert(!state.enabled); };
+    button.draw({},out);
+    assert(out.texts.size() == 1);
+}
+static void buttonModes() {
+    using B = GlassButton;
+    B b;
+    b.frame = {0,0,120,60};
+    b.behavior = B::Behavior::Toggle;
+    b.allowsMixedState = true;
+    b.mixedTitle = "Some";
+    b.alternateTitle = "All";
+    b.alternateImage = "sf:checkmark";
+    b.imagePosition = B::ImagePosition::Above;
+    b.keyEquivalent = {.key='b', .cmd=true};
+    int clicks = 0, changes = 0;
+    b.config.onClick = [&] { ++clicks; };
+    b.onChange = [&](B::Value v) { assert(b.value() == v); ++changes; };
+    auto e = InputEvent::signal(InputEvent::KeyDown);
+    e.ch = 'B';
+    assert(!b.performKeyEquivalent(e));
+    e.cmd = true;
+    assert(b.input(e) && b.value() == B::Value::Mixed);
+    DrawList out;
+    b.draw({},out);
+    assert(out.texts.at(0).text == "Some");
+    assert(b.input(e) && b.state().selected);
+    b.backgroundColor = Vec4::hex(0xffffff);
+    b.borderColor = Vec4::hex(0);
+    out.clear();
+    b.draw({},out);
+    assert(out.glassMain.empty() && out.uiMainRects.at(0).borderWidth == 1);
+    assert(out.texts.at(1).text == "All" && out.texts[0].y < out.texts[1].y);
+    b.behavior = B::Behavior::Radio;
+    assert(b.performClick() && b.state().selected && changes == 2 && clicks == 3);
+    b.behavior = B::Behavior::Momentary;
+    b.continuous = true;
+    b.repeatDelay = .5f;
+    b.repeatInterval = .25f;
+    b.transparent = true;
+    out.clear();
+    b.draw({},out);
+    assert(out.texts.empty() && out.uiMainRects.empty());
+    assert(b.input(pointer(InputEvent::MouseDown,10,10)));
+    b.tick(.25f);
+    assert(clicks == 3);
+    b.tick(.25f);
+    b.tick(.25f);
+    assert(clicks == 5);
+    assert(b.input(pointer(InputEvent::MouseUp,10,10)) && clicks == 5);
+    assert(b.input(pointer(InputEvent::MouseDown,10,10)));
+    b.blur();
+    b.tick(1);
+    assert(clicks == 5);
+}
+int main() { motion(); surfaces(); button(); buttonModes(); }

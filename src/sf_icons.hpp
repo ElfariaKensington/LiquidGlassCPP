@@ -69,6 +69,90 @@ inline float sdStar4(float x, float y, float cx, float cy, float r) {
 // Evaluates normalized signed distance (in [-1, 1] icon coordinate space) for `name` (without "sf:" prefix).
 inline float evalSymbolSDF(const std::string& name, float x, float y) {
     const float stroke = 0.085f;
+    if (name == "minus") return sdBox(x,y,0,0,.62f,.11f,.09f);
+    if (name == "shield.fill") {
+        float half = std::fabs(x);
+        float top = -.63f-.11f*std::max(0.f,1.f-half*1.55f);
+        float bottom = .775f - .8f * half * half - .24f * half;
+        return std::max({half-.69f, top-y, y-bottom});
+    }
+    if (name == "appearance") {
+        float r = std::hypot(x,y);
+        float disk = std::max(r-.71f, std::min(std::max(-x,.28f-r),std::max(x,r-.28f)));
+        return std::min(disk,std::fabs(r-.66f)-.052f);
+    }
+    if (name == "gear") {
+        float r = std::hypot(x,y);
+        float spokes = 1.f;
+        for (int i=0; i<3; ++i) {
+            float a = i * 2.0943951f;
+            spokes = std::min(spokes, sdSeg(x,y,0,0,.56f*std::cos(a),.56f*std::sin(a),.047f));
+        }
+        float teeth = std::max(std::fabs(r-.64f)-.094f, .57f-std::cos(20*std::atan2(y,x)));
+        return std::min({std::fabs(r-.56f)-.064f,teeth,spokes});
+    }
+    if (name == "file.sheet") {
+        return std::max(sdBox(x,y,0,0,.562f,.74f,.058f), (x-y-.88f)*.7071f);
+    }
+    if (name == "file.fold") {
+        return sdTri(x,y,.15f,-.728f,.15f,-.333f,.545f,-.333f);
+    }
+    if (name == "file.edit") {
+        float outer = std::fabs(sdBox(x,y,0,0,.306f,.306f,.03f))-.023f;
+        float inner = std::fabs(sdBox(x,y,0,0,.19f,.19f,.01f))-.021f;
+        float slash = sdSeg(x,y,-.286f,.288f,.34f,-.307f,.025f);
+        return std::min(slash,std::max(std::min(outer,inner),.095f-std::fabs(x+y)));
+    }
+    if (name == "eye.slash") {
+        float eye = std::max(sdCircle(x,y,0,.42f,.95f),sdCircle(x,y,0,-.42f,.95f));
+        float lid = std::min(std::fabs(eye)-.065f,std::fabs(sdCircle(x,y,0,0,.23f))-.068f);
+        return std::min(std::max(lid,.17f-std::fabs(x-y)),sdSeg(x,y,-.69f,-.69f,.69f,.69f,.068f));
+    }
+    if (name == "plus.app") {
+        float box = std::fabs(sdBox(x,y,0,0,.68f,.68f,.22f))-.069f;
+        return std::min({box,sdSeg(x,y,0,-.34f,0,.34f,.07f),sdSeg(x,y,-.34f,0,.34f,0,.07f)});
+    }
+    if (name == "bell") {
+        float cap = sdCircle(x,y,0,-.19f,.47f);
+        float body = sdBox(x,y,0,.10f,.47f,.34f,.05f);
+        float base = sdBox(x,y,0,.37f,.61f,.09f,.08f);
+        return std::min({std::fabs(std::min({cap,body,base}))-.058f,
+            sdCircle(x,y,0,-.68f,.096f),sdCircle(x,y,0,.65f,.109f)});
+    }
+    if (name == "doc.text.magnifyingglass") {
+        float doc = std::fabs(sdBox(x,y,-.09f,-.08f,.53f,.67f,.12f))-.055f;
+        float lines = sdSeg(x,std::fabs(y+.34f),-.4f,.10f,.18f,.10f,.055f);
+        float lens = sdCircle(x,y,.27f,.26f,.30f);
+        return std::min({std::max(doc,.15f-lens),lines,std::fabs(lens)-.061f,
+                         sdSeg(x,y,.47f,.47f,.77f,.77f,.07f)});
+    }
+    if (name == "wrench") {
+        float jaw = sdCircle(x,y,.36f,-.36f,.32f);
+        float mouth = sdSeg(x,y,.36f,-.36f,.75f,-.75f,.135f);
+        float handle = sdSeg(x,y,-.55f,.55f,.18f,-.18f,.145f);
+        return std::fabs(std::max(std::min(jaw,handle),-mouth))-.052f;
+    }
+    if (name == "wave.circle") {
+        float edge = std::fabs(std::hypot(x,y) - .70f) - .071f;
+        float wave = std::fabs(y - .12f - .11f * std::sin(4.35f*x)) - .075f;
+        return std::min(edge, std::max(wave, std::fabs(x)-.66f));
+    }
+    if (name == "gearshape") {
+        float radius = std::hypot(x,y);
+        float outer = .65f+.085f*std::cos(10*std::atan2(y,x));
+        return std::min(std::fabs(radius-outer)-.07f,std::fabs(radius-.26f)-.075f);
+    }
+    if (name == "plus.magnifyingglass") {
+        return std::min({evalSymbolSDF("magnifyingglass",x,y),
+                         sdSeg(x,y,-.34f,-.14f,.06f,-.14f,.05f),
+                         sdSeg(x,y,-.14f,-.34f,-.14f,.06f,.05f)});
+    }
+    if (name == "globe") {
+        float outer=std::fabs(sdCircle(x,y,0,0,.74f))-.055f;
+        float longitude=std::fabs(sdCircle(x*2,y,0,0,.74f))-.069f;
+        float lines=std::min(std::fabs(x),std::fabs(std::fabs(y)-.23f))-.047f;
+        return std::min({outer,longitude,std::max(lines,sdCircle(x,y,0,0,.71f))});
+    }
     if (name == "magnifyingglass") {
         float ring = std::fabs(sdCircle(x, y, -0.14f, -0.14f, 0.44f)) - stroke;
         float handle = sdSeg(x, y, 0.19f, 0.19f, 0.66f, 0.66f, stroke * 1.05f);
@@ -179,6 +263,103 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float d1 = sdSeg(x, y, -0.38f,  0.18f, 0.0f,  0.54f, stroke * 0.90f);
         float d2 = sdSeg(x, y,  0.38f,  0.18f, 0.0f,  0.54f, stroke * 0.90f);
         return std::min({u1, u2, d1, d2});
+    }
+    if (name == "chevron.down" || name == "chevron.left" || name == "chevron.right") {
+        float u = x, v = y;
+        if (name == "chevron.left") {
+            u = y;
+            v = -x;
+        } else if (name == "chevron.right") {
+            u = y;
+            v = x;
+        }
+        return std::min(sdSeg(u, v, -0.50f, -0.25f, 0.0f, 0.25f, stroke),
+                        sdSeg(u, v,  0.50f, -0.25f, 0.0f, 0.25f, stroke));
+    }
+    if (name == "arrow.down.circle" || name == "play.circle" || name == "pause.circle") {
+        float ring = std::fabs(sdCircle(x, y, 0.0f, 0.0f, 0.73f)) - stroke * 0.92f;
+        if (name == "arrow.down.circle") {
+            float shaft = sdSeg(x, y, 0.0f, -0.40f, 0.0f, 0.40f, stroke);
+            float left = sdSeg(x, y, -0.30f, 0.08f, 0.0f, 0.40f, stroke);
+            float right = sdSeg(x, y, 0.30f, 0.08f, 0.0f, 0.40f, stroke);
+            return std::min({ring, shaft, left, right});
+        }
+        if (name == "play.circle") {
+            float triangle = sdTri(x, y, -0.23f, -0.36f, -0.23f, 0.36f, 0.38f, 0.0f);
+            return std::min(ring, triangle - 0.025f);
+        }
+        float left = sdBox(x, y, -0.15f, 0.0f, 0.085f, 0.34f, 0.035f);
+        float right = sdBox(x, y, 0.15f, 0.0f, 0.085f, 0.34f, 0.035f);
+        return std::min({ring, left, right});
+    }
+    if (name == "square.and.arrow.up") {
+        float frame = std::fabs(sdBox(x, y, 0.0f, 0.23f, 0.54f, 0.49f, 0.13f)) - stroke;
+        float opening = sdBox(x, y, 0.0f, -0.26f, 0.24f, 0.18f);
+        float shaft = sdSeg(x, y, 0.0f, 0.20f, 0.0f, -0.78f, stroke);
+        float left = sdSeg(x, y, -0.29f, -0.49f, 0.0f, -0.78f, stroke);
+        float right = sdSeg(x, y, 0.29f, -0.49f, 0.0f, -0.78f, stroke);
+        return std::min({std::max(frame, -opening), shaft, left, right});
+    }
+    if (name == "square.on.square") {
+        float front = std::fabs(sdBox(x, y, 0.18f, 0.18f, 0.49f, 0.49f, 0.12f)) - stroke;
+        float back = std::fabs(sdBox(x, y, -0.18f, -0.18f, 0.49f, 0.49f, 0.12f)) - stroke;
+        float mask = sdBox(x, y, 0.18f, 0.18f, 0.49f, 0.49f, 0.12f);
+        return std::min(front, std::max(back, -mask));
+    }
+    if (name == "line.3.horizontal.decrease") {
+        float top = sdSeg(x, y, -0.69f, -0.40f, 0.69f, -0.40f, stroke);
+        float middle = sdSeg(x, y, -0.47f, 0.0f, 0.47f, 0.0f, stroke);
+        float bottom = sdSeg(x, y, -0.23f, 0.40f, 0.23f, 0.40f, stroke);
+        return std::min({top, middle, bottom});
+    }
+    if (name == "arrow.clockwise") {
+        // The open circular stroke ends at the upper right, with a bent arrowhead.
+        const float radius = 0.58f;
+        const float endX = radius * 0.8660254f;
+        const float endY = -radius * 0.5f;
+        float angle = std::atan2(y, x);
+        float arc = std::fabs(sdCircle(x, y, 0.0f, 0.0f, radius)) - stroke;
+        if (angle > -0.5235988f && angle < 0.5235988f) {
+            arc = std::min(sdCircle(x, y, endX, -endY, stroke),
+                           sdCircle(x, y, endX, endY, stroke));
+        }
+        float horizontal = sdSeg(x, y, endX, endY, endX - 0.31f, endY, stroke);
+        float vertical = sdSeg(x, y, endX, endY, endX, endY - 0.34f, stroke);
+        return std::min({arc, horizontal, vertical});
+    }
+    if (name == "xmark.circle.fill") {
+        float disc = sdCircle(x, y, 0.0f, 0.0f, 0.73f);
+        float a = sdSeg(x, y, -0.25f, -0.25f, 0.25f, 0.25f, stroke * 0.88f);
+        float b = sdSeg(x, y, 0.25f, -0.25f, -0.25f, 0.25f, stroke * 0.88f);
+        return std::max(disc, -std::min(a, b));
+    }
+    if (name == "doc.fill") {
+        float body = sdBox(x, y, 0.0f, 0.0f, 0.53f, 0.73f, 0.12f);
+        float cornerClip = (-y + x - 0.83f) * 0.70710678f;
+        float foldGap = sdBox(x, y, 0.37f, -0.56f, 0.23f, 0.24f, 0.055f);
+        float fold = sdTri(x, y, 0.17f, -0.70f, 0.17f, -0.38f, 0.49f, -0.38f);
+        return std::min(std::max({body, cornerClip, -foldGap}), fold);
+    }
+    if (name == "star") {
+        float d = 2.0f;
+        for (int i = 0; i < 10; ++i) {
+            float angleA = i * 0.62831853f - 1.57079633f;
+            float angleB = (i + 1) * 0.62831853f - 1.57079633f;
+            float radiusA = i % 2 == 0 ? 0.75f : 0.35f;
+            float radiusB = i % 2 == 0 ? 0.35f : 0.75f;
+            d = std::min(d, sdSeg(x, y, std::cos(angleA) * radiusA, std::sin(angleA) * radiusA,
+                                  std::cos(angleB) * radiusB, std::sin(angleB) * radiusB, stroke));
+        }
+        return d;
+    }
+    if (name == "arrow.up.left.and.arrow.down.right" ||
+        name == "arrow.up.backward.and.arrow.down.forward") {
+        float upperX = -std::fabs(x);
+        float upperY = x <= 0.0f ? y : -y;
+        float shaft = sdSeg(upperX, upperY, -0.14f, -0.14f, -0.62f, -0.62f, stroke);
+        float horizontal = sdSeg(upperX, upperY, -0.62f, -0.62f, -0.24f, -0.62f, stroke);
+        float vertical = sdSeg(upperX, upperY, -0.62f, -0.62f, -0.62f, -0.24f, stroke);
+        return std::min({shaft, horizontal, vertical});
     }
     if (name == "play.fill") {
         return sdTri(x, y, -0.40f, -0.56f, -0.40f, 0.56f, 0.58f, 0.0f) - 0.04f;

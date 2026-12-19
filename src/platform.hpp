@@ -14,6 +14,13 @@ struct InputEvent {
         MouseUp,
         Scroll,
         KeyDown,
+        ContextMenu,
+        FocusLost,
+        FocusGained,
+        PointerLeave,
+        Cancel,
+        MiddleMouseDown,
+        MiddleMouseUp,
     };
     Type type;
     float x = 0.0f, y = 0.0f;
@@ -26,10 +33,17 @@ struct InputEvent {
     bool ctrl = false;
     int clickCount = 1;
     std::string text;
+
+    static InputEvent signal(Type type) {
+        InputEvent e{};
+        e.type = type;
+        return e;
+    }
 };
 
 // Cross-platform unified virtual key codes (mapped identically on macOS, Windows, and Linux)
 namespace KeyCode {
+    inline constexpr uint32_t Tab = 48;
     inline constexpr uint32_t Return        = 36;
     inline constexpr uint32_t Backspace     = 51;
     inline constexpr uint32_t Escape        = 53;

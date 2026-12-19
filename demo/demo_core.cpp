@@ -285,7 +285,7 @@ lg::ElementContext LiquidGlassDemoApp::makeContext() const {
     ctx.time = time_;
     ctx.mouse = gallerySpecSwitch_.on ? mouse_ : lg::Vec2{vpW_ * 0.22f, vpH_ * 0.16f};
     ctx.darkMode = darkMode_;
-    ctx.windowActive = true;
+    ctx.windowActive = windowActive_;
     ctx.pointerDown = mouseDown_;
     float hdrAmt = lg::clampf(optHdrShine_.value, 0.0f, 1.0f);
     ctx.enableHoverHdrShine = ctrlSwitches_[0].on && (hdrAmt > 0.005f);
@@ -303,6 +303,28 @@ lg::ElementContext LiquidGlassDemoApp::makeContext() const {
 
 void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
     switch (ev.type) {
+        case lg::InputEvent::FocusGained:
+            windowActive_ = true;
+            break;
+        case lg::InputEvent::FocusLost:
+            windowActive_ = false;
+            [[fallthrough]];
+        case lg::InputEvent::Cancel:
+            pressedLight_ = -1;
+            if (mouseDown_) {
+                mouseDown_ = false;
+                segDragging_ = false;
+                segPos_.target = float(activeTab_);
+                handleMouseUp({-100, -100});
+            }
+            [[fallthrough]];
+        case lg::InputEvent::PointerLeave:
+            mouse_ = {-100, -100};
+            break;
+        case lg::InputEvent::MiddleMouseDown:
+        case lg::InputEvent::MiddleMouseUp:
+        case lg::InputEvent::ContextMenu:
+            break;
         case lg::InputEvent::MouseMove:
             handleMouseMove({ev.x, ev.y});
             break;
@@ -320,7 +342,7 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
             float tlY = lg::lerpf(21.0f, 27.0f, tlF);
             int tlAction = lg::hitTestTrafficLights(p, tlX, tlY, &windowCfg_.trafficLights);
             if (tlAction >= 0) {
-                if (windowAction_) windowAction_(tlAction);
+                pressedLight_ = tlAction;
                 return;
             }
 
@@ -372,6 +394,13 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
         }
         case lg::InputEvent::MouseUp:
             mouseDown_ = false;
+            if (pressedLight_ >= 0) {
+                int action = std::exchange(pressedLight_, -1);
+                float t = activeTab_ == DemoTab::Controls ? sidebarAnim_.value * sidebarStylePos_.value : 0;
+                if (windowAction_ && action == lg::hitTestTrafficLights({ev.x, ev.y},
+                    20 + 4*t, 21 + 6*t, &windowCfg_.trafficLights)) windowAction_(action);
+                break;
+            }
             handleMouseUp({ev.x, ev.y});
             break;
         case lg::InputEvent::Scroll: {
@@ -892,7 +921,8 @@ void LiquidGlassDemoApp::drawTopChrome(const lg::ElementContext& ctx, lg::DrawLi
     float tlX = lg::lerpf(20.0f, 24.0f, tlF);
     float tlY = lg::lerpf(21.0f, 27.0f, tlF);
     bool tlHover = lg::Rect{tlX - 6.0f, tlY - 6.0f, 74.0f, 26.0f}.contains(mouse_);
-    lg::drawTrafficLights(ctx, out, tlX, tlY, tlHover, &windowCfg_.trafficLights);
+    lg::drawTrafficLights(ctx, out, tlX, tlY, tlHover, &windowCfg_.trafficLights, windowActive_,
+        lg::hitTestTrafficLights(mouse_, tlX, tlY, &windowCfg_.trafficLights) == pressedLight_ ? pressedLight_ : -1);
 
     if (activeTab_ == DemoTab::Controls) {
         // Sidebar toggle button belongs to the sidebar and is drawn by drawControlsScene;

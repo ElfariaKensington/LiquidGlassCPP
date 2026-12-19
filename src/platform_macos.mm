@@ -9,7 +9,13 @@
 @interface GlassMetalView : NSView
 @property (nonatomic) lg::MetalRenderer* renderer;
 @property (nonatomic) lg::PlatformApp* app;
-@property (nonatomic) lg::DrawList* drawList;
+@property (nonatomic) NSInteger trackedButton;
+@property (nonatomic) BOOL focused;
+@property (nonatomic) BOOL focusKnown;
+@property (strong) NSMutableArray<NSEvent*>* firstClick;
+- (void)updateFocus;
+- (void)pointerDown:(NSEvent*)event;
+- (void)pointerMotion:(NSEvent*)event;
 @end
 
 @implementation GlassMetalView
@@ -22,7 +28,7 @@
         self.wantsLayer = YES;
         self.layer = [CAMetalLayer layer];
         NSTrackingArea* ta = [[NSTrackingArea alloc] initWithRect:self.bounds
-                                                          options:(NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                                                          options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                             owner:self
                                                          userInfo:nil];
         [self addTrackingArea:ta];
@@ -31,6 +37,7 @@
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
 - (BOOL)isFlipped { return YES; }
 
 - (void)setFrameSize:(NSSize)newSize {
@@ -43,30 +50,30 @@
 }
 
 - (lg::Vec2)ptFromEvent:(NSEvent*)ev {
-    NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
+    NSPoint point = ev.locationInWindow;
+    if (ev.window && ev.window != self.window)
+        point = [self.window convertPointFromScreen:[ev.window convertPointToScreen:point]];
+    NSPoint p = [self convertPoint:point fromView:nil];
     return {(float)p.x, (float)p.y};
 }
 
 - (void)mouseMoved:(NSEvent*)ev {
+    // During capture only the matching dragged event owns the pointer.
+    // A tracking-area hover must not move a held tab or overwrite its drop.
+    if (self.trackedButton || self.firstClick) return;
     auto p = [self ptFromEvent:ev];
     lg::InputEvent ie{}; ie.type = lg::InputEvent::MouseMove; ie.x = p.x; ie.y = p.y;
     self.app->onInput(ie);
 }
-- (void)mouseDragged:(NSEvent*)ev {
+- (void)mouseExited:(NSEvent*)ev {
     auto p = [self ptFromEvent:ev];
-    lg::InputEvent ie{}; ie.type = lg::InputEvent::MouseMove; ie.x = p.x; ie.y = p.y;
-    self.app->onInput(ie);
+    lg::InputEvent ie{}; ie.type = lg::InputEvent::PointerLeave; ie.x = p.x; ie.y = p.y;
+    if (self.app) self.app->onInput(ie);
 }
-- (void)mouseDown:(NSEvent*)ev {
+- (void)dispatchPointerEvent:(NSEvent*)ev type:(lg::InputEvent::Type)type {
     auto p = [self ptFromEvent:ev];
-    if (self.app->windowConfig().movableByTitlebar && self.app->isEmptyTitlebar(p.x, p.y)) {
-        self.window.movable = YES;
-        [self.window performWindowDragWithEvent:ev];
-        self.window.movable = NO;
-        return;
-    }
     lg::InputEvent ie{};
-    ie.type = lg::InputEvent::MouseDown;
+    ie.type = type;
     ie.x = p.x;
     ie.y = p.y;
     NSEventModifierFlags mods = ev.modifierFlags;
@@ -77,14 +84,10 @@
     ie.clickCount = std::max(1, (int)ev.clickCount);
     self.app->onInput(ie);
 }
-- (void)mouseUp:(NSEvent*)ev {
-    auto p = [self ptFromEvent:ev];
-    lg::InputEvent ie{}; ie.type = lg::InputEvent::MouseUp; ie.x = p.x; ie.y = p.y;
-    self.app->onInput(ie);
-}
 - (void)scrollWheel:(NSEvent*)ev {
     float dy = (float)(ev.hasPreciseScrollingDeltas ? ev.scrollingDeltaY : ev.scrollingDeltaY * 12.0);
-    lg::InputEvent ie{}; ie.type = lg::InputEvent::Scroll; ie.dx = (float)ev.scrollingDeltaX; ie.dy = dy;
+    auto p = [self ptFromEvent:ev];
+    lg::InputEvent ie{}; ie.type = lg::InputEvent::Scroll; ie.x = p.x; ie.y = p.y; ie.dx = (float)ev.scrollingDeltaX; ie.dy = dy;
     self.app->onInput(ie);
 }
 - (BOOL)dispatchKeyEvent:(NSEvent*)ev {
@@ -100,7 +103,7 @@
             [NSApp terminate:nil];
             return YES;
         }
-        if (ch == 'w' || ch == 'W') {
+        if ((ch == 'w' || ch == 'W') && !self.app->windowConfig().forwardCloseShortcut) {
             [self.window performClose:nil];
             return YES;
         }
@@ -138,54 +141,170 @@
 - (void)keyDown:(NSEvent*)ev {
     [self dispatchKeyEvent:ev];
 }
+
+// NSWindow performs its normal activation, hit testing and mouse tracking.
+// Keep our click-through behavior on the actual first responder.
+static NSInteger pointerButton(NSEvent* event) {
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeLeftMouseUp: return 1;
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeRightMouseDragged:
+        case NSEventTypeRightMouseUp: return 2;
+        default: return event.buttonNumber + 1;
+    }
+}
+
+- (void)deliverPointer:(NSEvent*)event {
+    using E = lg::InputEvent;
+    NSInteger button = pointerButton(event);
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeOtherMouseDown: {
+            self.trackedButton = button;
+            BOOL context = button == 2 || (event.modifierFlags & NSEventModifierFlagControl);
+            [self dispatchPointerEvent:event type:button == 3 ? E::MiddleMouseDown : context ? E::ContextMenu : E::MouseDown];
+            break;
+        }
+        case NSEventTypeLeftMouseUp:
+        case NSEventTypeRightMouseUp:
+        case NSEventTypeOtherMouseUp:
+            self.trackedButton = 0;
+            [self dispatchPointerEvent:event type:button == 3 ? E::MiddleMouseUp : E::MouseUp];
+            break;
+        default: [self dispatchPointerEvent:event type:E::MouseMove]; break;
+    }
+}
+
+- (void)updateFocus {
+    BOOL active = NSApp.isActive && self.window.isKeyWindow;
+    if (self.focusKnown && active == self.focused) return;
+    self.focusKnown = YES;
+    self.focused = active;
+    using E = lg::InputEvent;
+    if (!active) {
+        self.firstClick = nil;
+        self.trackedButton = 0;
+    }
+    self.app->onInput(E::signal(active ? E::FocusGained : E::FocusLost));
+    // A background application may finish activating after mouse-up.
+    NSArray<NSEvent*>* click = self.firstClick;
+    self.firstClick = nil;
+    if (click && NSProcessInfo.processInfo.systemUptime - click.firstObject.timestamp < 1.0) {
+        for (NSEvent* event in click) {
+            if (!self.focused) break;
+            [self deliverPointer:event];
+        }
+    }
+}
+
+- (void)pointerDown:(NSEvent*)event {
+    if (!self.app) return;
+    if (self.trackedButton) {
+        if (pointerButton(event) != self.trackedButton) return;
+        self.trackedButton = 0;
+        self.app->onInput(lg::InputEvent::signal(lg::InputEvent::Cancel));
+    }
+    self.firstClick = nil;
+    NSWindow* window = self.window;
+    if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+    [window makeKeyAndOrderFront:nil];
+    [window makeFirstResponder:self];
+    [self updateFocus];
+
+    auto p = [self ptFromEvent:event];
+    if (event.window == window && event.type == NSEventTypeLeftMouseDown &&
+        !(event.modifierFlags & NSEventModifierFlagControl) && self.app->windowConfig().movableByTitlebar &&
+        self.app->isEmptyTitlebar(p.x, p.y)) {
+        if (event.clickCount == 2) [window performZoom:nil];
+        else {
+            window.movable = YES;
+            [window performWindowDragWithEvent:event];
+            window.movable = NO;
+        }
+        return;
+    }
+    if (self.focused) {
+        [self deliverPointer:event];
+        return;
+    }
+    self.firstClick = [NSMutableArray arrayWithObject:event];
+    // An activation denied by macOS must not suppress future hover or
+    // replay the click when the user later switches applications.
+    __weak GlassMetalView* view = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (view.firstClick.firstObject == event) view.firstClick = nil;
+    });
+}
+- (void)pointerMotion:(NSEvent*)event {
+    if (self.firstClick) {
+        if (pointerButton(self.firstClick.firstObject) == pointerButton(event)) [self.firstClick addObject:event];
+    } else if (self.trackedButton == pointerButton(event)) {
+        [self deliverPointer:event];
+    }
+}
+- (void)mouseDown:(NSEvent*)ev { [self pointerDown:ev]; }
+- (void)rightMouseDown:(NSEvent*)ev { [self pointerDown:ev]; }
+- (void)otherMouseDown:(NSEvent*)ev {
+    if (ev.buttonNumber == 2) [self pointerDown:ev];
+    else [super otherMouseDown:ev];
+}
+- (void)mouseDragged:(NSEvent*)ev { [self pointerMotion:ev]; }
+- (void)rightMouseDragged:(NSEvent*)ev { [self pointerMotion:ev]; }
+- (void)otherMouseDragged:(NSEvent*)ev { [self pointerMotion:ev]; }
+- (void)mouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
+- (void)rightMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
+- (void)otherMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
 @end
 
 @interface GlassWindow : NSWindow
-@property (weak) GlassMetalView* glassView;
-@property (nonatomic) BOOL trackingGlassMouse;
 @end
-
 @implementation GlassWindow
+// AppKit may consume Control-Tab for key-view traversal before keyDown:.
+- (BOOL)handleTabShortcut:(NSEvent*)event {
+    if (event.type != NSEventTypeKeyDown || event.keyCode != lg::KeyCode::Tab ||
+        !(event.modifierFlags & NSEventModifierFlagControl) || !self.contentView) return NO;
+    return [(GlassMetalView*)self.contentView dispatchKeyEvent:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent*)event {
+    return [self handleTabShortcut:event] || [super performKeyEquivalent:event];
+}
 - (void)sendEvent:(NSEvent*)event {
-    if (self.glassView && self.glassView.app) {
-        if (event.type == NSEventTypeLeftMouseDown) {
-            NSPoint p = [self.glassView convertPoint:event.locationInWindow fromView:nil];
-            NSRect b = self.glassView.bounds;
-            BOOL onResizeEdge = (p.x <= 5.0 || p.x >= b.size.width - 5.0 || p.y <= 5.0 || p.y >= b.size.height - 5.0);
-            if (!onResizeEdge) {
-                if (self.glassView.app->windowConfig().movableByTitlebar &&
-                    self.glassView.app->isEmptyTitlebar((float)p.x, (float)p.y)) {
-                    [self makeKeyAndOrderFront:nil];
-                    if (event.clickCount == 2) {
-                        [self performZoom:nil];
-                        return;
-                    }
-                    self.movable = YES;
-                    [self performWindowDragWithEvent:event];
-                    self.movable = NO;
-                    return;
-                }
-                self.trackingGlassMouse = YES;
-                [self makeKeyAndOrderFront:nil];
-                [self makeFirstResponder:self.glassView];
-                [self.glassView mouseDown:event];
-                return;
-            }
-        } else if (self.trackingGlassMouse && event.type == NSEventTypeLeftMouseDragged) {
-            [self.glassView mouseDragged:event];
-            return;
-        } else if (self.trackingGlassMouse && event.type == NSEventTypeLeftMouseUp) {
-            self.trackingGlassMouse = NO;
-            [self.glassView mouseUp:event];
-            return;
-        }
-    }
+    if ([self handleTabShortcut:event]) return;
     [super sendEvent:event];
 }
 @end
 
-@interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate>
+// Keep keyboard focus and command routing on the owning window.
+@interface GlassPopupPanel : NSPanel
+@property (weak) GlassMetalView* owner;
+@end
+@implementation GlassPopupPanel
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (void)sendEvent:(NSEvent*)event {
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeRightMouseDown:
+            [self.owner pointerDown:event];
+            break;
+        case NSEventTypeLeftMouseUp:
+        case NSEventTypeRightMouseUp:
+        case NSEventTypeLeftMouseDragged:
+        case NSEventTypeRightMouseDragged:
+            [self.owner pointerMotion:event];
+            break;
+        case NSEventTypeMouseMoved: [self.owner mouseMoved:event]; break;
+        case NSEventTypeScrollWheel: [self.owner scrollWheel:event]; break;
+        default: [super sendEvent:event]; break;
+    }
+}
+@end
+
+@interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) GlassWindow* window;
+@property (strong) GlassPopupPanel* popup;
 @property (strong) GlassMetalView* metalView;
 @property (strong) CADisplayLink* displayLink;
 @property (nonatomic) lg::PlatformApp* app;
@@ -193,7 +312,7 @@
 
 @implementation LiquidGlassHostDelegate {
     lg::MetalRenderer _renderer;
-    lg::DrawList _drawList;
+    lg::DrawList _drawList, _popupList;
     std::chrono::steady_clock::time_point _lastTime;
 }
 
@@ -211,6 +330,7 @@
     self.window.hasShadow = wc.hasShadow ? YES : NO;
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
+    self.window.title = [NSString stringWithUTF8String:wc.title.c_str()] ?: @"";
     NSToolbar* tb = [[NSToolbar alloc] initWithIdentifier:@"UnifiedChromeToolbar"];
     self.window.toolbar = tb;
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
@@ -225,9 +345,9 @@
     self.metalView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.metalView.renderer = &_renderer;
     self.metalView.app = self.app;
-    self.metalView.drawList = &_drawList;
     self.window.contentView = self.metalView;
-    self.window.glassView = self.metalView;
+    self.window.delegate = self;
+    [self.window makeFirstResponder:self.metalView];
 
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
     if (!_renderer.init((__bridge void*)self.metalView.layer, (float)scale)) {
@@ -250,10 +370,25 @@
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    [self.metalView updateFocus];
 
     self.displayLink = [self.metalView displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
     self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowVisibilityChanged:)
+        name:NSWindowDidChangeOcclusionStateNotification object:self.window];
+}
+
+- (void)windowDidBecomeKey:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)windowDidResignKey:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)applicationDidBecomeActive:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)applicationDidResignActive:(NSNotification*)note { [self.metalView updateFocus]; }
+
+- (void)windowVisibilityChanged:(NSNotification*)note {
+    // A display link can pause while a window is covered or on another Space.
+    // Draw the current key state as soon as the window becomes visible again.
+    if (self.displayLink && (self.window.occlusionState & NSWindowOcclusionStateVisible))
+        [self onDisplayLink:self.displayLink];
 }
 
 - (void)onDisplayLink:(CADisplayLink*)link {
@@ -261,8 +396,40 @@
     float dt = std::chrono::duration<float>(now - _lastTime).count();
     _lastTime = now;
     self.app->tick(dt);
+    _popupList.clear();
+    _drawList.popupTarget = &_popupList;
+    _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
+    bool wasText = _drawList.textCursor;
     self.app->buildDrawList(_drawList, _renderer);
+    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
+        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
     _renderer.render(_drawList);
+    const auto b = _popupList.popupFrame;
+    if (b.w <= 0 || !self.window.isKeyWindow) {
+        if (self.popup.isVisible) {
+            [self.window removeChildWindow:self.popup];
+            [self.popup orderOut:nil];
+        }
+        return;
+    }
+    NSRect screen = [self.window convertRectToScreen:[self.metalView convertRect:
+        NSMakeRect(b.x,b.y,b.w,b.h) toView:nil]];
+    if (!self.popup) {
+        self.popup = [[GlassPopupPanel alloc] initWithContentRect:screen
+            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+            backing:NSBackingStoreBuffered defer:NO];
+        self.popup.owner = self.metalView;
+        self.popup.opaque = NO;
+        self.popup.backgroundColor = NSColor.clearColor;
+        self.popup.hasShadow = NO;
+        self.popup.acceptsMouseMovedEvents = YES;
+        self.popup.contentView.wantsLayer = YES;
+        self.popup.contentView.layer = [CAMetalLayer layer];
+    }
+    self.popup.ignoresMouseEvents = _popupList.popupIgnoresMouse;
+    if (!NSEqualRects(self.popup.frame, screen)) [self.popup setFrame:screen display:NO];
+    if (!self.popup.isVisible) [self.window addChildWindow:self.popup ordered:NSWindowAbove];
+    _renderer.renderPopup((__bridge void*)self.popup.contentView.layer, _popupList);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {

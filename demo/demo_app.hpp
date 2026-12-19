@@ -169,6 +169,8 @@ private:
     DemoTab activeTab_ = DemoTab::Gallery;
     lg::Vec2 mouse_{640.0f, 420.0f};
     lg::Vec2 prevMouse_{640.0f, 420.0f};
+    int pressedLight_ = -1;
+    bool windowActive_ = true;
     bool mouseDown_ = false;
     int lastClickCount_ = 1;
     bool lastShiftHeld_ = false;

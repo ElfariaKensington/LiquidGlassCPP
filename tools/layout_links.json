@@ -1,0 +1,23 @@
+{
+  "NSProgressIndicator.increment(by:)": "ProgressTrack.increment(delta)",
+  "NSProgressIndicator.isDisplayedWhenStopped": "ProgressTrack.displayedWhenStopped",
+  "NSProgressIndicator.isIndeterminate": "ProgressTrack.indeterminate",
+  "NSProgressIndicator.startAnimation(_:)": "ProgressTrack.startAnimation() plus host tick(seconds)",
+  "NSProgressIndicator.stopAnimation(_:)": "ProgressTrack.stopAnimation()",
+  "NSProgressIndicator.style": "ProgressTrack.style (Bar or Spinning)",
+  "NSProgressIndicator.controlSize": "ProgressTrack.controlSize (points)",
+  "NSProgressIndicator.sizeToFit()": "ProgressTrack.sizeToFit()",
+  "NSDockTile.badgeLabel": "DockItem.badgeLabel (in-window only)",
+  "NSDockTile.showsApplicationBadge": "DockItem.showsBadge (in-window only)",
+  "NSDockTile.contentView": "DockItem.drawIcon / drawBadge (in-window painters)",
+  "NSDockTile.display()": "drawDockItem() (in-window drawing only)",
+  "NSDockTile.size": "DockLayout.items[i] (in-window bounds)",
+  "NSBox.borderRect": "layoutCard().border",
+  "NSBox.contentView": "drawCardSurface() content painter or layoutCard().content",
+  "NSBox.setFrameFromContentFrame(_:)": "cardFrameForContent()",
+  "NSBox.sizeToFit()": "cardFrameForContent() with host-measured content",
+  "NSBox.title": "CardTitle.text and drawCardTitle()",
+  "NSBox.titleFont": "CardTitle.fontSize / fontWeight",
+  "NSBox.titlePosition": "CardTitle.position (inside, outside, hidden)",
+  "NSBox.titleRect": "layoutCard().title"
+}
