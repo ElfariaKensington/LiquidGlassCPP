@@ -1,5 +1,7 @@
 #if defined(__linux__)
 #include "renderer.hpp"
+#include "image_renderer.inl"
+#include <png.h>
 #include "sf_icons.hpp"
 #include "png_writer.hpp"
 
@@ -25,6 +27,19 @@
 #include <vector>
 
 namespace lg {
+
+Image loadImage(std::span<const uint8_t> encoded) {
+    if (encoded.empty() || encoded.size() > 128u*1024*1024) return {};
+    png_image info{};
+    info.version = PNG_IMAGE_VERSION;
+    struct Free { png_image* image; ~Free() { png_image_free(image); } } cleanup{&info};
+    if (!png_image_begin_read_from_memory(&info,encoded.data(),encoded.size()) ||
+        !detail::validImageSize(info.width,info.height)) return {};
+    info.format = PNG_FORMAT_RGBA;
+    std::vector<uint8_t> pixels(PNG_IMAGE_SIZE(info));
+    if (!png_image_finish_read(&info,nullptr,pixels.data(),0,nullptr)) return {};
+    return Image::fromPixels(info.width,info.height,pixels);
+}
 
 namespace {
 
@@ -458,7 +473,55 @@ struct MetalRenderer::Impl {
         return true;
     }
 
-    void drawUIRectsCulled(const std::vector<UIRectCmdGPU>& rects) {
+    struct ImageTexture {
+        GLuint id = 0;
+        ~ImageTexture() { if (id) glDeleteTextures(1,&id); }
+    };
+    detail::ImageCache<ImageTexture> imageCache;
+    GLuint progImage = 0, uboImage = 0;
+
+    void drawImage(const Image& image, const detail::ImageUniforms& u) {
+        auto r = u.frame;
+        if (!setScissorBounds(r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
+        gl.ActiveTexture(GL_TEXTURE0);
+        auto texture = imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
+            if (!tex.id) {
+                glGenTextures(1,&tex.id);
+                if (!tex.id) return false;
+                glBindTexture(GL_TEXTURE_2D,tex.id);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,data.width,data.height,0,GL_RGBA,GL_UNSIGNED_BYTE,data.pixels.data());
+            } else {
+                glBindTexture(GL_TEXTURE_2D,tex.id);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,data.width,data.height,GL_RGBA,GL_UNSIGNED_BYTE,data.pixels.data());
+            }
+            return true;
+        });
+        if (texture) {
+            glEnable(GL_BLEND);
+            gl.BlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+            gl.UseProgram(progImage);
+            glBindTexture(GL_TEXTURE_2D,texture->id);
+            gl.BindBuffer(GL_UNIFORM_BUFFER,uboImage);
+            gl.BufferSubData(GL_UNIFORM_BUFFER,0,sizeof(u),&u);
+            gl.BindBufferBase(GL_UNIFORM_BUFFER,0,uboImage);
+            gl.BindVertexArray(vaoEmpty);
+            glDrawArrays(GL_TRIANGLES,0,3);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    void drawLayer(std::span<const UIRectCmdGPU> rects,
+                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+        detail::drawLayer(rects,images,layer,viewport,
+            [&](auto batch) { drawUIRectsCulled(batch); },
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); });
+    }
+
+    void drawUIRectsCulled(std::span<const UIRectCmdGPU> rects) {
         if (rects.empty()) return;
         glEnable(GL_BLEND);
         gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -718,6 +781,8 @@ struct MetalRenderer::Impl {
     }
 
     ~Impl() {
+        if (uboImage) gl.DeleteBuffers(1,&uboImage);
+        if (progImage) gl.DeleteProgram(progImage);
         destroyAllTargets();
         if (atlasTex) glDeleteTextures(1, &atlasTex);
         for (int i = 0; i < 4; ++i) if (ftFaces[i]) FT_Done_Face(ftFaces[i]);
@@ -749,6 +814,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     GLuint fsKd   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["kawase_down_frag"], "kawase_down_frag");
     GLuint fsKu   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["kawase_up_frag"],   "kawase_up_frag");
     GLuint fsGl   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["glass_frag"],       "glass_frag");
+    GLuint fsImg  = impl_->compileShader(GL_FRAGMENT_SHADER, sections["image_frag"], "image_frag");
     GLuint fsUr   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["ui_rect_frag"],     "ui_rect_frag");
     GLuint fsTx   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["text_frag"],        "text_frag");
     GLuint fsBl   = impl_->compileShader(GL_FRAGMENT_SHADER, sections["blit_frag"],        "blit_frag");
@@ -757,15 +823,16 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->progKawaseDown = impl_->linkProgram(vsFull, fsKd, "kawase_down");
     impl_->progKawaseUp   = impl_->linkProgram(vsFull, fsKu, "kawase_up");
     impl_->progGlass      = impl_->linkProgram(vsFull, fsGl, "glass");
+    impl_->progImage      = impl_->linkProgram(vsFull, fsImg, "image");
     impl_->progUIRect     = impl_->linkProgram(vsFull, fsUr, "ui_rect");
     impl_->progText       = impl_->linkProgram(vsText, fsTx, "text");
     impl_->progBlit       = impl_->linkProgram(vsFull, fsBl, "blit");
 
-    GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsUr, fsTx, fsBl};
+    GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsImg, fsUr, fsTx, fsBl};
     for (GLuint s : shaders) if (s) gl.DeleteShader(s);
 
     if (!impl_->progBackdrop || !impl_->progKawaseDown || !impl_->progKawaseUp ||
-        !impl_->progGlass || !impl_->progUIRect || !impl_->progText || !impl_->progBlit) {
+        !impl_->progGlass || !impl_->progImage || !impl_->progUIRect || !impl_->progText || !impl_->progBlit) {
         return false;
     }
 
@@ -777,6 +844,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     bindUBO(impl_->progKawaseDown, "BlurParams");
     bindUBO(impl_->progKawaseUp,   "BlurParams");
     bindUBO(impl_->progGlass,      "GlassCmdGPU");
+    bindUBO(impl_->progImage,      "ImageUniforms");
     bindUBO(impl_->progUIRect,     "UIRectCmdGPU");
     bindUBO(impl_->progText,       "TextUniforms");
 
@@ -788,6 +856,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     setTexUnit(impl_->progKawaseDown, "srcTex", 0);
     setTexUnit(impl_->progKawaseUp,   "srcTex", 0);
     setTexUnit(impl_->progBlit,       "srcTex", 0);
+    setTexUnit(impl_->progImage,      "pixels", 0);
     setTexUnit(impl_->progText,       "atlasTex", 0);
     setTexUnit(impl_->progGlass,      "sharpTex", 0);
     setTexUnit(impl_->progGlass,      "blurMedTex", 1);
@@ -809,6 +878,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->uboBackdrop = impl_->makeUBO(sizeof(BackdropUniforms));
     impl_->uboBlur     = impl_->makeUBO(sizeof(BlurParamsUBO));
     impl_->uboGlass    = impl_->makeUBO(sizeof(GlassCmdGPU));
+    impl_->uboImage    = impl_->makeUBO(sizeof(detail::ImageUniforms));
     impl_->uboUIRect   = impl_->makeUBO(sizeof(UIRectCmdGPU));
     impl_->uboText     = impl_->makeUBO(sizeof(TextUniformsUBO));
 
@@ -852,6 +922,7 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    impl_->imageCache.prune();
     if (impl_->pixelW < 2 || impl_->pixelH < 2) return;
     auto& gl = impl_->gl;
     float vpW = list.backdrop.viewportW;
@@ -869,7 +940,7 @@ void MetalRenderer::render(const DrawList& list) {
         gl.BindVertexArray(impl_->vaoEmpty);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
-        impl_->drawUIRectsCulled(list.backdropRects);
+        impl_->drawLayer(list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 0, vpW, vpH);
     }
 
@@ -880,7 +951,7 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->blitRT(impl_->sceneRT, impl_->midSceneRT.fbo, impl_->pixelW, impl_->pixelH);
         gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->midSceneRT.fbo);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawUIRectsCulled(list.uiMainRects);
+        impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 1, vpW, vpH);
     } else {
         FBO2D* srcRT = &impl_->sceneRT;
@@ -893,7 +964,7 @@ void MetalRenderer::render(const DrawList& list) {
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
             if (isLast) {
-                impl_->drawUIRectsCulled(list.uiMainRects);
+                impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 1, vpW, vpH);
             }
             srcRT = dstRT;
@@ -921,7 +992,7 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->blitRT(*overlaySrc, pass3Target->fbo, impl_->pixelW, impl_->pixelH);
         gl.BindFramebuffer(GL_FRAMEBUFFER, pass3Target->fbo);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawUIRectsCulled(list.uiOverlayRects);
+        impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 2, vpW, vpH);
     } else {
         FBO2D* ovSrc = overlaySrc;
@@ -936,7 +1007,7 @@ void MetalRenderer::render(const DrawList& list) {
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(ovLayers[li], *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
             if (isLast) {
-                impl_->drawUIRectsCulled(list.uiOverlayRects);
+                impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 2, vpW, vpH);
             }
             ovSrc = ovDst;

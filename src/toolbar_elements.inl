@@ -5,6 +5,14 @@ namespace lg {
 // The final argument is the current opacity, including inactive-window fading.
 using ToolbarArtwork = std::function<void(const ElementContext &, DrawList &, Rect, float)>;
 
+inline ToolbarArtwork imageArtwork(Image image, ImageStyle style = {}) {
+    return [image = std::move(image),style](const ElementContext&, DrawList& out, Rect box, float alpha) {
+        auto resolved = style;
+        resolved.opacity *= alpha;
+        out.drawImage(image,box,resolved);
+    };
+}
+
 inline Vec4 toolbarInk(const ElementContext &c, float opacity) {
     return Vec4::hex(c.darkMode ? 0xFFFFFF : 0, opacity);
 }
@@ -13,10 +21,15 @@ inline Vec4 toolbarInk(const ElementContext &c, float opacity) {
 inline void drawToolbarArtwork(const ElementContext &c, DrawList &out, const ToolbarArtwork &draw, Rect frame,
                                float opacity, float emphasis) {
     if (!draw) return;
+    auto image = out.images.size();
     auto first = out.uiMainRects.size();
     auto label = out.texts.size();
     draw(c, out, frame, opacity);
     if (c.windowActive) return;
+    for (; image < out.images.size(); ++image) {
+        out.images[image].inactive = clampf(1-emphasis,0,1);
+        out.images[image].dark = c.darkMode;
+    }
     auto mute = [&](Vec4 &color) {
         float luma = .213f * color.x + .715f * color.y + .072f * color.z;
         float tone = c.darkMode ? .59f - .42f * luma : .645f + .285f * clampf((luma - .56f) / .44f, 0, 1);

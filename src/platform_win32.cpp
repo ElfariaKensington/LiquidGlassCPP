@@ -7,6 +7,7 @@
 #endif
 
 #include <windows.h>
+#include <list>
 #include <windowsx.h>
 #include <dwmapi.h>
 
@@ -61,6 +62,9 @@ struct Win32Host {
     UINT trackedButton = 0;
     bool trackingLeave = false;
     bool textCursor = false;
+    double zoomDistance = 0;
+    POINT panPoint{};
+    bool momentum = false;
 };
 
 void fillMods(InputEvent& ie) {
@@ -281,6 +285,51 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(ie);
             return 0;
         }
+        case WM_GESTURE: {
+            GESTUREINFO info{};
+            info.cbSize = sizeof(info);
+            auto handle = reinterpret_cast<HGESTUREINFO>(lp);
+            if (!GetGestureInfo(handle,&info) || (info.dwID != GID_ZOOM && info.dwID != GID_PAN))
+                return DefWindowProcW(hwnd,msg,wp,lp);
+            POINT pt{info.ptsLocation.x,info.ptsLocation.y};
+            ScreenToClient(hwnd,&pt);
+            auto ie = InputEvent::signal(info.dwID == GID_ZOOM ? InputEvent::Magnify : InputEvent::Scroll);
+            ie.x = pt.x/host->scale;
+            ie.y = pt.y/host->scale;
+            ie.precise = true;
+            fillMods(ie);
+            ie.phase = info.dwFlags & GF_END ? ScrollPhase::Ended :
+                       info.dwFlags & GF_BEGIN ? ScrollPhase::Began : ScrollPhase::Changed;
+            if (info.dwID == GID_ZOOM) {
+                double distance = double(info.ullArguments & 0xffffffffu);
+                if (!(info.dwFlags & GF_BEGIN) && host->zoomDistance > 0 && distance > 0)
+                    ie.magnification = float(distance/host->zoomDistance-1);
+                host->zoomDistance = distance;
+            } else {
+                if (!(info.dwFlags & GF_BEGIN)) {
+                    ie.dx = (pt.x-host->panPoint.x)/host->scale;
+                    ie.dy = (pt.y-host->panPoint.y)/host->scale;
+                }
+                host->panPoint = pt;
+                if (info.dwFlags & GF_BEGIN) host->momentum = false;
+                if ((info.dwFlags & GF_INERTIA) && !host->momentum) {
+                    auto release = ie;
+                    release.phase = ScrollPhase::Ended;
+                    release.dx = release.dy = 0;
+                    host->app->onInput(release);
+                    host->momentum = true;
+                    ie.phase = ScrollPhase::MomentumBegan;
+                } else if (host->momentum) ie.phase = ScrollPhase::MomentumChanged;
+                if (info.dwFlags & GF_END) {
+                    ie.phase = host->momentum ? ScrollPhase::MomentumEnded : ScrollPhase::Ended;
+                    host->momentum = false;
+                }
+            }
+            CloseGestureInfoHandle(handle);
+            host->app->onInput(ie);
+            return 0;
+        }
+        case WM_MOUSEHWHEEL:
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             InputEvent ie{};
@@ -289,7 +338,11 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ScreenToClient(hwnd, &pt);
             ie.x = (float)pt.x / host->scale;
             ie.y = (float)pt.y / host->scale;
-            ie.dy = ((float)delta / (float)WHEEL_DELTA) * 48.0f;
+            fillMods(ie);
+            ie.precise = delta % WHEEL_DELTA != 0;
+            float distance = float(delta) / WHEEL_DELTA * 48.0f;
+            if (msg == WM_MOUSEHWHEEL) ie.dx = -distance;
+            else ie.dy = distance;
             host->app->onInput(ie);
             return 0;
         }
@@ -346,7 +399,11 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
-            PostQuitMessage(0);
+            host->hwnd = nullptr;
+            if (auto owner = GetWindow(hwnd,GW_OWNER)) {
+                EnableWindow(owner,TRUE);
+                SetActiveWindow(owner);
+            }
             return 0;
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -400,70 +457,93 @@ int runPlatformApp(PlatformApp& app) {
     wcex.lpszClassName = L"LiquidGlassCPPWindowClass";
     RegisterClassExW(&wcex);
 
-    const auto& wc = app.windowConfig();
-    Win32Host host{};
-    host.app = &app;
-    host.resizable = wc.resizable;
+    struct Window {
+        std::shared_ptr<PlatformApp> retained;
+        Win32Host host{};
+        MetalRenderer renderer;
+        DrawList list;
+        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    };
+    std::list<std::unique_ptr<Window>> windows;
+    std::function<bool(PlatformApp&,std::shared_ptr<PlatformApp>,HWND)> create;
+    create = [&](PlatformApp& app, std::shared_ptr<PlatformApp> retained, HWND owner) {
+        if (owner && !IsWindowEnabled(owner)) return false;
+        auto window = std::make_unique<Window>();
+        window->retained = std::move(retained);
+        const auto& wc = app.windowConfig();
+        auto& host = window->host;
+        host.app = &app;
+        host.resizable = wc.resizable;
 
-    UINT sysDpi = GetDpiForSystem();
-    host.scale = std::max(1.0f, (float)sysDpi / 96.0f);
-    int winW = (int)std::round(wc.defaultWidth * host.scale);
-    int winH = (int)std::round(wc.defaultHeight * host.scale);
-    int scrW = GetSystemMetrics(SM_CXSCREEN);
-    int scrH = GetSystemMetrics(SM_CYSCREEN);
-    int posX = std::max(0, (scrW - winW) / 2);
-    int posY = std::max(0, (scrH - winH) / 2);
+        UINT sysDpi = GetDpiForSystem();
+        host.scale = std::max(1.0f, (float)sysDpi / 96.0f);
+        int winW = (int)std::round(wc.defaultWidth * host.scale);
+        int winH = (int)std::round(wc.defaultHeight * host.scale);
+        int scrW = GetSystemMetrics(SM_CXSCREEN);
+        int scrH = GetSystemMetrics(SM_CYSCREEN);
+        int posX = std::max(0, (scrW - winW) / 2);
+        int posY = std::max(0, (scrH - winH) / 2);
 
-    std::wstring title = utf8ToWideClip(wc.title);
-    DWORD style = WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
-                  (wc.resizable ? WS_THICKFRAME : 0);
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wcex.lpszClassName, title.c_str(), style,
-                                posX, posY, winW, winH, nullptr, nullptr, hInst, &host);
-    if (!hwnd) return 1;
-    host.hwnd = hwnd;
+        std::wstring title = utf8ToWideClip(wc.title);
+        DWORD style = WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
+                      (wc.resizable ? WS_THICKFRAME : 0);
+        HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wcex.lpszClassName, title.c_str(), style,
+                                    posX, posY, winW, winH, owner, nullptr, hInst, &host);
+        if (!hwnd) return false;
+        host.hwnd = hwnd;
+        GESTURECONFIG gestures[] = {{GID_ZOOM,GC_ZOOM,0},{GID_PAN,GC_PAN | GC_PAN_WITH_INERTIA,0}};
+        SetGestureConfig(hwnd,0,2,gestures,sizeof(GESTURECONFIG));
 
-    UINT winDpi = GetDpiForWindow(hwnd);
-    if (winDpi > 0) host.scale = std::max(1.0f, (float)winDpi / 96.0f);
+        UINT winDpi = GetDpiForWindow(hwnd);
+        if (winDpi > 0) host.scale = std::max(1.0f, (float)winDpi / 96.0f);
 
-    // Native Windows 11 rounded corners + soft system drop shadow on borderless client window
-    int cornerPref = (wc.cornerRadius > 0.5f) ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
-    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
-    if (wc.hasShadow) {
-        MARGINS shadowMargins{0, 0, 0, 1};
-        DwmExtendFrameIntoClientArea(hwnd, &shadowMargins);
-    }
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // Native Windows 11 rounded corners + soft system drop shadow on borderless client window
+        int cornerPref = (wc.cornerRadius > 0.5f) ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+        if (wc.hasShadow) {
+            MARGINS shadowMargins{0, 0, 0, 1};
+            DwmExtendFrameIntoClientArea(hwnd, &shadowMargins);
+        }
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    MetalRenderer renderer;
-    if (!renderer.init(hwnd, host.scale)) {
-        DestroyWindow(hwnd);
-        return 1;
-    }
-    host.renderer = &renderer;
+        auto& renderer = window->renderer;
+        if (!renderer.init(hwnd, host.scale)) {
+            DestroyWindow(hwnd);
+            return false;
+        }
+        host.renderer = &renderer;
 
-    RECT crc{};
-    GetClientRect(hwnd, &crc);
-    int pw = std::max(2, (int)(crc.right - crc.left));
-    int ph = std::max(2, (int)(crc.bottom - crc.top));
-    app.setViewport((float)pw / host.scale, (float)ph / host.scale);
-    renderer.resize(pw, ph, host.scale);
+        RECT crc{};
+        GetClientRect(hwnd, &crc);
+        int pw = std::max(2, (int)(crc.right - crc.left));
+        int ph = std::max(2, (int)(crc.bottom - crc.top));
+        app.setViewport((float)pw / host.scale, (float)ph / host.scale);
+        renderer.resize(pw, ph, host.scale);
 
-    app.setWindowActionCallback([hwnd](int action) {
-        if (action == 0) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-        else if (action == 1) ShowWindow(hwnd, SW_MINIMIZE);
-        else if (action == 2) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
-    });
+        app.setWindowActionCallback([hwnd](int action) {
+            if (action == 0) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            else if (action == 1) ShowWindow(hwnd, SW_MINIMIZE);
+            else if (action == 2) ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        });
 
-    app.onInput(InputEvent::signal(InputEvent::FocusLost));
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+        detail::WindowAccess::attach(app,
+            [&,hwnd](std::shared_ptr<PlatformApp> child, WindowKind kind) {
+                auto* target = child.get();
+                return create(*target,std::move(child),kind == WindowKind::Sheet ? hwnd : nullptr);
+            }, [hwnd] { PostMessageW(hwnd,WM_CLOSE,0,0); });
+        windows.push_back(std::move(window));
+        if (owner) EnableWindow(owner,FALSE);
+        app.onInput(InputEvent::signal(InputEvent::FocusLost));
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
 
-    DrawList drawList;
-    auto lastTime = std::chrono::steady_clock::now();
+        return true;
+    };
+    if (!create(app,{},nullptr)) return 1;
     MSG msg{};
     bool running = true;
-    while (running) {
+    while (running && !windows.empty()) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
                 running = false;
@@ -473,18 +553,37 @@ int runPlatformApp(PlatformApp& app) {
             DispatchMessageW(&msg);
         }
         if (!running) break;
-        auto now = std::chrono::steady_clock::now();
-        float dt = std::chrono::duration<float>(now - lastTime).count();
-        lastTime = now;
-        app.tick(dt);
-        app.buildDrawList(drawList, renderer);
-        if (host.textCursor != drawList.textCursor) {
-            host.textCursor = drawList.textCursor;
-            POINT pt;
-            if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd)
-                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(host.textCursor ? 32513 : 32512)));
+        for (auto it=windows.begin();it!=windows.end();) {
+            auto& window = **it;
+            auto& host = window.host;
+            auto& app = *host.app;
+            if (!host.hwnd) {
+                detail::WindowAccess::detach(app);
+                it = windows.erase(it);
+                continue;
+            }
+            ++it;
+            auto hwnd = host.hwnd;
+            auto& renderer = window.renderer;
+            auto& drawList = window.list;
+            auto& lastTime = window.last;
+            auto now = std::chrono::steady_clock::now();
+            float dt = std::chrono::duration<float>(now - lastTime).count();
+            lastTime = now;
+            app.tick(dt);
+            app.buildDrawList(drawList, renderer);
+            if (host.textCursor != drawList.textCursor) {
+                host.textCursor = drawList.textCursor;
+                POINT pt;
+                if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd)
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(host.textCursor ? 32513 : 32512)));
+            }
+            renderer.render(drawList);
         }
-        renderer.render(drawList);
+    }
+    for (auto& w : windows) {
+        if (w->host.hwnd) DestroyWindow(w->host.hwnd);
+        detail::WindowAccess::detach(*w->host.app);
     }
     return 0;
 }

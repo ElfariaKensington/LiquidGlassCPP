@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "renderer.hpp"
+#include "image_renderer.inl"
 #include "sf_icons.hpp"
 #include <unordered_map>
 #include <algorithm>
@@ -14,6 +15,38 @@
 #include <cstring>
 
 namespace lg {
+
+Image loadImage(std::span<const uint8_t> encoded) {
+    if (encoded.empty() || encoded.size() > 128u*1024*1024) return {};
+    @autoreleasepool {
+        NSData* data = [NSData dataWithBytesNoCopy:const_cast<uint8_t*>(encoded.data())
+                                            length:encoded.size() freeWhenDone:NO];
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data,nullptr);
+        if (!src) return {};
+        NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,nullptr));
+        size_t w = [props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        size_t h = [props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        CGImageRef bitmap = detail::validImageSize(w,h) ? CGImageSourceCreateImageAtIndex(src,0,nullptr) : nullptr;
+        CFRelease(src);
+        if (!bitmap) return {};
+        Image image;
+        image.data_ = std::make_shared<detail::ImageData>();
+        auto& dst = *image.data_;
+        dst.width = int(w);
+        dst.height = int(h);
+        dst.pixels.resize(w*h*4);
+        auto cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        auto context = CGBitmapContextCreate(dst.pixels.data(),w,h,8,w*4,cs,
+                    CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!context) { CGImageRelease(bitmap); return {}; }
+        CGContextDrawImage(context,CGRectMake(0,0,w,h),bitmap);
+        CGContextRelease(context);
+        CGImageRelease(bitmap);
+        ++dst.revision;
+        return image;
+    }
+}
 
 namespace {
 
@@ -456,7 +489,41 @@ struct MetalRenderer::Impl {
         return true;
     }
 
-    void drawUIRectsCulled(id<MTLRenderCommandEncoder> enc, const std::vector<UIRectCmdGPU>& rects) {
+    id<MTLRenderPipelineState> pipeImage = nil;
+    struct ImageTexture { id<MTLTexture> value = nil; };
+    detail::ImageCache<ImageTexture> imageCache;
+
+    void drawImage(id<MTLRenderCommandEncoder> enc, const Image& image, const detail::ImageUniforms& u) {
+        auto r = u.frame;
+        if (!setScissorBounds(enc,r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
+        auto texture = imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
+            // A previous command buffer may still be sampling the old revision.
+            auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                           width:data.width height:data.height mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead;
+            tex.value = [device newTextureWithDescriptor:desc];
+            if (!tex.value) return false;
+            [tex.value replaceRegion:MTLRegionMake2D(0,0,data.width,data.height) mipmapLevel:0
+                           withBytes:data.pixels.data() bytesPerRow:data.width*4];
+            return true;
+        });
+        if (texture) {
+            [enc setRenderPipelineState:pipeImage];
+            [enc setFragmentTexture:texture->value atIndex:0];
+            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [enc setScissorRect:MTLScissorRect{0,0,(NSUInteger)pixelW,(NSUInteger)pixelH}];
+    }
+
+    void drawLayer(id<MTLRenderCommandEncoder> enc, std::span<const UIRectCmdGPU> rects,
+                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+        detail::drawLayer(rects,images,layer,viewport,
+            [&](auto batch) { drawUIRectsCulled(enc, batch); },
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(enc, image,u); });
+    }
+
+    void drawUIRectsCulled(id<MTLRenderCommandEncoder> enc, std::span<const UIRectCmdGPU> rects) {
         if (rects.empty()) return;
         [enc setRenderPipelineState:pipeUIRect];
         for (const auto& r : rects) {
@@ -651,6 +718,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     impl_->pipeKawaseDown = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
     impl_->pipeKawaseUp   = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
     impl_->pipeGlass      = makePipe(@"fullscreen_vert", @"glass_frag", true);
+    impl_->pipeImage      = makePipe(@"fullscreen_vert", @"image_frag", true);
     impl_->pipeUIRect     = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
 
     // Simple passthrough blit using kawase_down with offset 0? Better: tiny inline blit shader
@@ -690,7 +758,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     ad.storageMode = MTLStorageModeShared;
     impl_->textAtlas = [impl_->device newTextureWithDescriptor:ad];
 
-    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
+    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
@@ -764,7 +832,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         // Geometry is panel-local. Refraction samples parent coordinates at the original scale.
         Vec4 sourceRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
         impl_->drawGlassCulled(enc, glass, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB, sourceRect);
-        impl_->drawUIRectsCulled(enc,rects);
+        impl_->drawLayer(enc, rects, popup.images, level == 1 ? ImageLayer::Main : ImageLayer::Overlay, b);
         impl_->encodeTexts(enc, labels, level, b.w,b.h);
     };
     tier(popup.glassMain,popup.uiMainRects,1);
@@ -777,6 +845,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    impl_->imageCache.prune();
     @autoreleasepool {
         if (!impl_->sceneTex) return;
         id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
@@ -799,7 +868,7 @@ void MetalRenderer::render(const DrawList& list) {
             [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            impl_->drawUIRectsCulled(enc, list.backdropRects);
+            impl_->drawLayer(enc, list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH});
             impl_->encodeTexts(enc, list.texts, 0, vpW, vpH);
             [enc endEncoding];
         }
@@ -818,7 +887,7 @@ void MetalRenderer::render(const DrawList& list) {
             [enc setFragmentTexture:impl_->sceneTex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            impl_->drawUIRectsCulled(enc, list.uiMainRects);
+            impl_->drawLayer(enc, list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
             impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
             [enc endEncoding];
             curTex = impl_->midSceneTex;
@@ -841,7 +910,7 @@ void MetalRenderer::render(const DrawList& list) {
 
                 impl_->drawGlassCulled(enc, mainLayers[li], srcTex, impl_->blurHalfB, impl_->blurQuarterB);
                 if (isLast) {
-                    impl_->drawUIRectsCulled(enc, list.uiMainRects);
+                    impl_->drawLayer(enc, list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                     impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
                 }
                 [enc endEncoding];
@@ -887,7 +956,7 @@ void MetalRenderer::render(const DrawList& list) {
             [enc setFragmentTexture:overlaySourceTex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            impl_->drawUIRectsCulled(enc, list.uiOverlayRects);
+            impl_->drawLayer(enc, list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
             impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
             [enc endEncoding];
         } else {
@@ -911,7 +980,7 @@ void MetalRenderer::render(const DrawList& list) {
 
                 impl_->drawGlassCulled(enc, ovLayers[li], ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
                 if (isLast) {
-                    impl_->drawUIRectsCulled(enc, list.uiOverlayRects);
+                    impl_->drawLayer(enc, list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
                     impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
                 }
                 [enc endEncoding];

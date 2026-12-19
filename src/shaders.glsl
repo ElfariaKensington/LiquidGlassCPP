@@ -889,3 +889,39 @@ uniform sampler2D srcTex;
 void main() {
     fragColor = texture(srcTex, vTexUV);
 }
+
+// === SHADER: image_frag ===
+#version 330 core
+in vec2 vPtUV;
+out vec4 fragColor;
+uniform sampler2D pixels;
+layout(std140) uniform ImageUniforms {
+    vec4 imageFrame, imageUV, imageTint, imageViewport, imageLimits, imageClip;
+};
+void main() {
+    vec2 pt = vPtUV * imageViewport.xy;
+    vec2 pos = pt - imageFrame.xy;
+    vec2 sizePt = imageFrame.zw;
+    float coverage = 1.0;
+    if (imageViewport.z > 0.0) {
+        float radius = imageViewport.z;
+        vec2 q = abs(pos - sizePt*0.5) - sizePt*0.5 + radius;
+        float dist = length(max(q, vec2(0.0,0.0))) + min(max(q.x,q.y),0.0) - radius;
+        coverage = clamp(0.5 - dist / max(fwidth(dist),0.0001),0.0,1.0);
+    }
+    if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= sizePt.x || pos.y >= sizePt.y) discard;
+    if (imageClip.z > 0.0 && imageClip.w > 0.0 &&
+        (pt.x < imageClip.x || pt.y < imageClip.y ||
+         pt.x >= imageClip.x + imageClip.z || pt.y >= imageClip.y + imageClip.w)) discard;
+    vec2 coord = clamp(imageUV.xy + pos / sizePt * imageUV.zw, imageLimits.xy, imageLimits.zw);
+    vec4 color = texture(pixels,coord);
+    // Filter premultiplied texels, then supply straight alpha to the UI blend state.
+    vec3 rgb = color.rgb / max(color.a,0.00001) * imageTint.rgb;
+    if (imageViewport.w != 0.0) {
+        float luma = dot(rgb,vec3(0.213,0.715,0.072));
+        float tone = imageViewport.w < 0.0 ? 0.59 - 0.42*luma
+                   : 0.645 + 0.285*clamp((luma-0.56)/0.44,0.0,1.0);
+        rgb = mix(rgb,vec3(tone,tone,tone),abs(imageViewport.w));
+    }
+    fragColor = vec4(rgb,color.a * imageTint.a * coverage);
+}

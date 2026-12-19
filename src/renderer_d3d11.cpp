@@ -14,6 +14,8 @@
 #include <wrl/client.h>
 
 #include "renderer.hpp"
+#include "image_renderer.inl"
+#include <wincodec.h>
 #include "sf_icons.hpp"
 #include "png_writer.hpp"
 
@@ -32,6 +34,36 @@
 using Microsoft::WRL::ComPtr;
 
 namespace lg {
+
+Image loadImage(std::span<const uint8_t> encoded) {
+    if (encoded.empty() || encoded.size() > 128u*1024*1024) return {};
+    const HRESULT hr = CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return {};
+    struct Apartment { bool owned; ~Apartment() { if (owned) CoUninitialize(); } } apartment{SUCCEEDED(hr)};
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded.data()),DWORD(encoded.size()))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(),nullptr,WICDecodeMetadataCacheOnDemand,&decoder)) ||
+        FAILED(decoder->GetFrame(0,&frame)) || FAILED(frame->GetSize(&w,&h)) ||
+        !detail::validImageSize(w,h) || FAILED(factory->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(),GUID_WICPixelFormat32bppPRGBA,WICBitmapDitherTypeNone,
+                                     nullptr,0,WICBitmapPaletteTypeCustom))) return {};
+    Image image;
+    image.data_ = std::make_shared<detail::ImageData>();
+    auto& dst = *image.data_;
+    dst.width = int(w);
+    dst.height = int(h);
+    dst.pixels.resize(w*h*4);
+    if (FAILED(converter->CopyPixels(nullptr,w*4,UINT(dst.pixels.size()),dst.pixels.data()))) return {};
+    ++dst.revision;
+    return image;
+}
 
 namespace {
 
@@ -469,7 +501,58 @@ struct MetalRenderer::Impl {
         return true;
     }
 
-    void drawUIRectsCulled(const std::vector<UIRectCmdGPU>& rects) {
+    struct ImageTexture {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+    detail::ImageCache<ImageTexture> imageCache;
+    ComPtr<ID3D11PixelShader> psImage;
+    ComPtr<ID3D11Buffer> cbImage;
+
+    void drawImage(const Image& image, const detail::ImageUniforms& u) {
+        auto r = u.frame;
+        if (!setScissorBounds(r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
+        auto texture = imageCache.get(image,[&](ImageTexture& t, const detail::ImageData& data) {
+            if (!t.tex) {
+                D3D11_TEXTURE2D_DESC desc{};
+                desc.Width = data.width;
+                desc.Height = data.height;
+                desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+                desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (FAILED(device->CreateTexture2D(&desc,nullptr,&t.tex))) return false;
+            }
+            if (!t.srv && FAILED(device->CreateShaderResourceView(t.tex.Get(),nullptr,&t.srv))) return false;
+            ctx->UpdateSubresource(t.tex.Get(),0,nullptr,data.pixels.data(),data.width*4,0);
+            return true;
+        });
+        if (texture) {
+            ctx->OMSetBlendState(blendAlpha.Get(),nullptr,0xFFFFFFFFu);
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vsFullscreen.Get(),nullptr,0);
+            ctx->PSSetShader(psImage.Get(),nullptr,0);
+            updateCB(cbImage.Get(),&u,sizeof(u));
+            ctx->PSSetConstantBuffers(0,1,cbImage.GetAddressOf());
+            ctx->PSSetSamplers(0,1,samplerLinear.GetAddressOf());
+            ctx->PSSetShaderResources(0,1,texture->srv.GetAddressOf());
+            ctx->Draw(3,0);
+            ID3D11ShaderResourceView* empty = nullptr;
+            ctx->PSSetShaderResources(0,1,&empty);
+        }
+        D3D11_RECT full{0,0,pixelW,pixelH};
+        ctx->RSSetScissorRects(1,&full);
+    }
+
+    void drawLayer(std::span<const UIRectCmdGPU> rects,
+                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+        detail::drawLayer(rects,images,layer,viewport,
+            [&](auto batch) { drawUIRectsCulled(batch); },
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); });
+    }
+
+    void drawUIRectsCulled(std::span<const UIRectCmdGPU> rects) {
         if (rects.empty()) return;
         ctx->OMSetBlendState(blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
         ctx->IASetInputLayout(nullptr);
@@ -859,12 +942,13 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     auto psKdBlob   = compile("kawase_down_frag","ps_5_0");
     auto psKuBlob   = compile("kawase_up_frag",  "ps_5_0");
     auto psGlBlob   = compile("glass_frag",      "ps_5_0");
+    auto psImgBlob  = compile("image_frag",      "ps_5_0");
     auto psUrBlob   = compile("ui_rect_frag",    "ps_5_0");
     auto psTxBlob   = compile("text_frag",       "ps_5_0");
     auto psBlBlob   = compile("blit_frag",       "ps_5_0");
     auto psPrBlob   = compile("present_frag",    "ps_5_0");
     if (!vsFullBlob || !vsTextBlob || !psBgBlob || !psKdBlob || !psKuBlob ||
-        !psGlBlob || !psUrBlob || !psTxBlob || !psBlBlob || !psPrBlob) {
+        !psImgBlob || !psGlBlob || !psUrBlob || !psTxBlob || !psBlBlob || !psPrBlob) {
         return false;
     }
 
@@ -874,6 +958,8 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     impl_->device->CreatePixelShader(psKdBlob->GetBufferPointer(), psKdBlob->GetBufferSize(), nullptr, &impl_->psKawaseDown);
     impl_->device->CreatePixelShader(psKuBlob->GetBufferPointer(), psKuBlob->GetBufferSize(), nullptr, &impl_->psKawaseUp);
     impl_->device->CreatePixelShader(psGlBlob->GetBufferPointer(), psGlBlob->GetBufferSize(), nullptr, &impl_->psGlass);
+    if (FAILED(impl_->device->CreatePixelShader(psImgBlob->GetBufferPointer(), psImgBlob->GetBufferSize(),
+                                               nullptr, &impl_->psImage))) return false;
     impl_->device->CreatePixelShader(psUrBlob->GetBufferPointer(), psUrBlob->GetBufferSize(), nullptr, &impl_->psUIRect);
     impl_->device->CreatePixelShader(psTxBlob->GetBufferPointer(), psTxBlob->GetBufferSize(), nullptr, &impl_->psText);
     impl_->device->CreatePixelShader(psBlBlob->GetBufferPointer(), psBlBlob->GetBufferSize(), nullptr, &impl_->psBlit);
@@ -914,6 +1000,8 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     impl_->cbBackdrop = impl_->makeCB(sizeof(BackdropUniforms));
     impl_->cbBlur     = impl_->makeCB(sizeof(BlurParamsCB));
     impl_->cbGlass    = impl_->makeCB(sizeof(GlassCmdGPU));
+    impl_->cbImage    = impl_->makeCB(sizeof(detail::ImageUniforms));
+    if (!impl_->cbImage) return false;
     impl_->cbUIRect   = impl_->makeCB(sizeof(UIRectCmdGPU));
     impl_->cbText     = impl_->makeCB(sizeof(TextUniformsCB));
     impl_->cbPresent  = impl_->makeCB(sizeof(PresentParamsCB));
@@ -969,6 +1057,7 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    impl_->imageCache.prune();
     if (!impl_->device || impl_->pixelW < 2 || impl_->pixelH < 2) return;
     float vpW = list.backdrop.viewportW;
     float vpH = list.backdrop.viewportH;
@@ -989,7 +1078,7 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbBackdrop.GetAddressOf());
         impl_->ctx->Draw(3, 0);
 
-        impl_->drawUIRectsCulled(list.backdropRects);
+        impl_->drawLayer(list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 0, vpW, vpH);
     }
 
@@ -1001,7 +1090,7 @@ void MetalRenderer::render(const DrawList& list) {
         ID3D11RenderTargetView* rtv = impl_->midSceneTex.rtv.Get();
         impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawUIRectsCulled(list.uiMainRects);
+        impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 1, vpW, vpH);
     } else {
         RenderTarget2D* srcRT = &impl_->sceneTex;
@@ -1015,7 +1104,7 @@ void MetalRenderer::render(const DrawList& list) {
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
             if (isLast) {
-                impl_->drawUIRectsCulled(list.uiMainRects);
+                impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 1, vpW, vpH);
             }
             srcRT = dstRT;
@@ -1045,7 +1134,7 @@ void MetalRenderer::render(const DrawList& list) {
         ID3D11RenderTargetView* rtv = pass3Target->rtv.Get();
         impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawUIRectsCulled(list.uiOverlayRects);
+        impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
         impl_->encodeTexts(list.texts, 2, vpW, vpH);
     } else {
         RenderTarget2D* ovSrc = overlaySrc;
@@ -1061,7 +1150,7 @@ void MetalRenderer::render(const DrawList& list) {
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(ovLayers[li], *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
             if (isLast) {
-                impl_->drawUIRectsCulled(list.uiOverlayRects);
+                impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 2, vpW, vpH);
             }
             ovSrc = ovDst;

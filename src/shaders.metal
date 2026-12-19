@@ -964,3 +964,37 @@ fragment float4 text_frag(TextVertOut in [[stage_in]],
     if (a < 0.005) discard_fragment();
     return float4(in.color.rgb, in.color.a * a);
 }
+
+struct ImageUniforms {
+    float4 imageFrame, imageUV, imageTint, imageViewport, imageLimits, imageClip;
+};
+
+fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixels [[texture(0)]],
+                           constant ImageUniforms& u [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 pt = in.uv * u.imageViewport.xy;
+    float2 pos = pt - u.imageFrame.xy;
+    float2 sizePt = u.imageFrame.zw;
+    float coverage = 1.0;
+    if (u.imageViewport.z > 0.0) {
+        float radius = u.imageViewport.z;
+        float2 q = abs(pos - sizePt*0.5) - sizePt*0.5 + radius;
+        float dist = length(max(q, float2(0.0,0.0))) + min(max(q.x,q.y),0.0) - radius;
+        coverage = clamp(0.5 - dist / max(fwidth(dist),0.0001),0.0,1.0);
+    }
+    if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= sizePt.x || pos.y >= sizePt.y) discard_fragment();
+    if (u.imageClip.z > 0.0 && u.imageClip.w > 0.0 &&
+        (pt.x < u.imageClip.x || pt.y < u.imageClip.y ||
+         pt.x >= u.imageClip.x + u.imageClip.z || pt.y >= u.imageClip.y + u.imageClip.w)) discard_fragment();
+    float2 coord = clamp(u.imageUV.xy + pos / sizePt * u.imageUV.zw, u.imageLimits.xy, u.imageLimits.zw);
+    float4 color = pixels.sample(s,coord);
+    // Filter premultiplied texels, then supply straight alpha to the UI blend state.
+    float3 rgb = color.rgb / max(color.a,0.00001) * u.imageTint.rgb;
+    if (u.imageViewport.w != 0.0) {
+        float luma = dot(rgb,float3(0.213,0.715,0.072));
+        float tone = u.imageViewport.w < 0.0 ? 0.59 - 0.42*luma
+                   : 0.645 + 0.285*clamp((luma-0.56)/0.44,0.0,1.0);
+        rgb = mix(rgb,float3(tone,tone,tone),abs(u.imageViewport.w));
+    }
+    return float4(rgb,color.a * u.imageTint.a * coverage);
+}

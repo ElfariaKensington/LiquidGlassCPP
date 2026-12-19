@@ -3,6 +3,7 @@
 #include <memory>
 namespace lg {
 class ContextMenu {
+    friend class PopUpButton;
   public:
     enum class SelectionMode { Manual, SelectOne, SelectAny };
 
@@ -455,6 +456,11 @@ class ContextMenu {
                     drawAnchored(ctx, behind, panel, theme, renderer);
                     out.glassMain.insert(out.glassMain.end(), behind.glassOverlay.begin(),
                                          behind.glassOverlay.end());
+                    for (auto& image : behind.images) {
+                        image.style.layer = ImageLayer::Main;
+                        image.afterRects += out.uiMainRects.size();
+                        out.images.push_back(std::move(image));
+                    }
                     out.uiMainRects.insert(out.uiMainRects.end(), behind.uiOverlayRects.begin(),
                                            behind.uiOverlayRects.end());
                     for (auto &t : behind.texts) {
@@ -550,6 +556,15 @@ class ContextMenu {
         auto paint = item.artwork;
         paint(ctx, icon, box, xf.opacity);
         if (token.expired()) return false;
+        for (auto &image : icon.images) {
+            auto origin = xf.pt(image.frame.x,image.frame.y);
+            image.frame = {origin.x,origin.y,image.frame.w*xf.scale,image.frame.h*xf.scale};
+            image.style.radius *= xf.scale;
+            image.style.layer = ImageLayer::Overlay;
+            image.style.clipRect = clip;
+            image.afterRects += out.uiOverlayRects.size();
+            out.images.push_back(std::move(image));
+        }
         for (auto &r : icon.uiMainRects) {
             auto origin = xf.pt(r.x, r.y);
             r.x = origin.x;

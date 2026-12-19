@@ -2,6 +2,77 @@
 
 Include `elements.hpp` and link `LiquidGlass`. The library uses explicit layout and draw calls. Retain interactive controls between frames. Create controls with your own content and assign callbacks once. Send events to them, advance time in seconds, and draw into the host's `DrawList`.
 
+## Images and live frames
+
+[Image](src/image.hpp) stores a shared, top-down raster. Load files once and keep the handle. `loadImageFile` takes a filesystem path and `loadImage` accepts encoded bytes. PNG works with ImageIO on macOS, Windows Imaging Component on Windows and libpng 1.6 on Linux. Other formats depend on the system decoder. Empty handles signal failure. Limits are 128 MiB of encoded input, 16,384 pixels on either axis and 67,108,864 pixels per image.
+
+```cpp
+lg::Image icon = lg::loadImageFile("icon.png");
+lg::Image wallpaper = lg::loadImageFile("background.png");
+lg::DrawList out;
+if (wallpaper)
+    out.drawImage(wallpaper, {0,0,960,640},
+                  {.layer=lg::ImageLayer::Backdrop, .scale=lg::ImageScale::Fill});
+lg::ToolbarIcon button;
+if (icon) {
+    button.artwork = lg::imageArtwork(icon);
+    out.drawImage(icon, {12,12,24,24}, {.layer=lg::ImageLayer::Overlay, .radius=5});
+}
+```
+
+Use `ImageLayer::Backdrop` for content behind glass, `Main` for ordinary artwork and `Overlay` for floating controls. Images interleave with rectangles in submission order. Labels follow both. Supply `ImageStyle::source` in pixels and the destination, radius and clipping rectangle in logical points. Fit centers the whole image, Fill crops the center and Stretch fills both axes independently. Tint multiplies channels. View opacity and clipping also apply to images.
+
+For live content, copy the producer's complete buffer to the UI thread before the producer releases it. Use one handle per surface. Calling `update` copies bytes immediately. All handles and queued commands sharing it see the latest revision. Update before building the frame. Avoid concurrent access. Each renderer uploads a changed revision on its next draw and prunes expired resources on subsequent frames.
+
+```cpp
+lg::Image frame;
+auto submit = [&](int w, int h, std::span<const uint8_t> bytes, size_t pitch) {
+    constexpr auto format = lg::PixelFormat::PremultipliedBGRA8;
+    if (frame.width() == w && frame.height() == h)
+        return frame.update(bytes, format, pitch);
+    auto next = lg::Image::fromPixels(w, h, bytes, format, pitch);
+    if (!next) return false;
+    frame = std::move(next);
+    return true;
+};
+uint8_t pixels[] = {0,0,255,255, 255,0,0,255};
+lg::DrawList list;
+if (submit(2,1,pixels,8))
+    list.drawImage(frame, {0,52,960,480}, {.layer=lg::ImageLayer::Backdrop,
+                                         .scale=lg::ImageScale::Stretch});
+```
+
+Select RGBA8 or BGRA8 for straight alpha and PremultipliedRGBA8 or PremultipliedBGRA8 for associated alpha. A zero pitch means four bytes per pixel with no row padding. Invalid dimensions, stride or insufficient bytes fail without changing the current frame. The API accepts CPU pixels. Importing an external GPU surface or a native shared texture handle is outside this path.
+
+## Forms, scrolling and windows
+
+```cpp
+lg::PopUpButton choice;
+choice.addItem("Ask",1);
+choice.addItem("Deny",2);
+choice.addItem("Allow",3);
+choice.setValue(1);
+choice.onChange = [](int id) { /* store a changed choice */ };
+choice.overlay = true;
+lg::TextArea notes;
+notes.overlay = true;
+notes.config.wrap = true;
+notes.setValue("One\nTwo");
+lg::ModalSheet sheet;
+sheet.content = [&](const lg::ElementContext& ctx, lg::DrawList& list, lg::Rect r, lg::ControlState) {
+    lg::drawCheckbox(ctx,list,lg::themeFor(ctx),r.x+16,r.y+16,true,"Enabled",{},nullptr,{},false,true);
+    lg::drawRadioButton(ctx,list,lg::themeFor(ctx),r.x+16,r.y+48,true,"Selected",{},nullptr,{},true);
+};
+sheet.open();
+```
+
+- [PopUpButton](src/popup_button.inl) uses positive stable item IDs. Zero displays the placeholder. Set `onCommit` to receive every choice. Send `input(event,ctx)` and call `draw(ctx,list,&renderer)`. Draw the picker after siblings so the open menu remains visible. Use the last `overlay` argument on the stateless checkbox, radio, popup and popover button painters to put both marks and text above floating glass.
+- [TextArea](src/text_area.inl) also has the name `MultilineTextField`. Assign a frame, draw with `draw(ctx,list,renderer)` and send `input(event,ctx.time)`. Return inserts a newline. Use `View::bound` with a string binding and renderer for shared state. Selection uses UTF-8 byte offsets. Cursor geometry uses character advances, so complex ligatures and grapheme clusters can differ from a native editor.
+- [ScrollView](src/scroll_view.inl) takes `frame`, `contentSize` and a `content` painter. Draw relative to the translated rectangle passed to the painter. Route events through `input`, call `tick(dt)`, then `draw(ctx,list)`. Scrollbars are GPU-drawn with draggable thumbs, track paging and auto-hide. Enable `elastic` for edge stretch, `dragContent` to pan by pointer or `onPull` with elasticity for a pull action. Forward zero-delta releases, cancellation and momentum. Use `GridLayout{.columns=2}` as a view's layout for two columns or leave columns at zero for adaptive widths.
+- [ModalSheet](src/presentation.inl) draws an in-window glass panel. Set `content` and `onInput`, call `open()`, route events to `sheet.input(event)` before the underlying view and call `sheet.draw(ctx,list)` last. Send cancellation to the old focus owner when presenting. A `shouldDismiss` callback can veto dismissal. Close open menus before presenting.
+- For another native window, call `openWindow(child)` from a running [PlatformApp](src/platform.hpp) on the UI thread. Pass a new `std::shared_ptr` to a distinct app instance for each window. Use `openWindow(child, lg::WindowKind::Sheet)` for a modal child. The macOS host attaches a sheet, Windows disables the owner while the child is open and X11 sets modal and transient hints and blocks parent input. Check the returned bool before removing content from the original window. The host retains the child. Call `closeWindow()` on it to request closure and use `onWindowClosed()` for cleanup. Call `runPlatformApp` once per application.
+- macOS sends `Magnify`, `Swipe` and precise scroll phases. Windows sends pinch and pan from WM_GESTURE plus wheel events. Linux supports horizontal and vertical wheel events and optional XInput 2.4 pinch and swipe when available. `magnification` is a relative delta. A scroll phase of `Unspecified` means the backend supplied no phase. Two-finger navigation may arrive as horizontal scrolling. Interpretation belongs to the host.
+
 ## Sharing layout, input and styles
 
 [View](src/view_elements.inl) describes one control, custom painter or group. A retained `ViewHost` lays out the hierarchy, routes input and tracks geometry by ID. Use it for groups that share styling or focus. You can continue to use each control directly. The following example binds a slider and switch to two fields on the same model.
