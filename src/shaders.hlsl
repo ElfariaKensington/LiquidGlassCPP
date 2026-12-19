@@ -273,7 +273,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         bCol = adjustSaturation(bCol, saturation);
         bCol = bCol * (faceWhite - faceBlack) + faceBlack;
         bCol = lerp(bCol, fillColor.rgb, fillColor.a);
-        return float4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - cmd.transparency));
+        return float4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - transparency));
     }
 
     float d = evalGlassGroupSDF(pt);
@@ -350,7 +350,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
 
     if (d > aa) {
         if (outsideCol.a < 0.002) discard;
-        outsideCol.a *= 1.0 - cmd.transparency; return outsideCol;
+        outsideCol.a *= 1.0 - transparency; return outsideCol;
     }
 
     float insideMask = smoothstep(aa, -aa, d);
@@ -500,7 +500,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         } else {
             outCol = float4(0.0, 0.0, 0.0, 0.0);
         }
-        outCol.a *= 1.0 - cmd.transparency; return outCol;
+        outCol.a *= 1.0 - transparency; return outCol;
     }
 
     float bevelSlope = (blurMix < 0.05) ? pow(max(0.0, 1.0 - u), 2.35) : pow(max(0.0, 1.0 - u), 1.80);
@@ -650,7 +650,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     } else {
         outCol = float4(0.0, 0.0, 0.0, 0.0);
     }
-    outCol.a *= 1.0 - cmd.transparency; return outCol;
+    outCol.a *= 1.0 - transparency; return outCol;
 }
 
 // ============================================================================
