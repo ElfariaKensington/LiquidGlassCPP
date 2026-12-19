@@ -321,6 +321,8 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
         case lg::InputEvent::PointerLeave:
             mouse_ = {-100, -100};
             break;
+        case lg::InputEvent::Swipe:
+        case lg::InputEvent::Magnify:
         case lg::InputEvent::MiddleMouseDown:
         case lg::InputEvent::MiddleMouseUp:
         case lg::InputEvent::ContextMenu:

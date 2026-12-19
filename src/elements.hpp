@@ -324,29 +324,29 @@ inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect&
 inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                             const Rect& r, const std::string& selectedLabel, bool pressed = false,
                             Vec4 clip = {}, const PushButtonConfig* cfg = nullptr, ControlState state = {},
-                            const std::string& indicator = "sf:chevron.up.chevron.down") {
+                            const std::string& indicator = "sf:chevron.up.chevron.down", bool overlay = false) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
     state.pressed |= pressed;
     drawPushButton(ctx, out, r, {}, state.pressed ? tc.borderedClicked : tc.borderedIdle,
-                   tc.textPrimary, clip, false, 6, cfg, state);
+                   tc.textPrimary, clip, overlay, 6, cfg, state);
     auto color = cfg ? cfg->textColor.value_or(tc.textPrimary) : tc.textPrimary;
     if (!state.enabled) color.w *= .42f;
     float pad = cfg ? cfg->padX : 12.f;
     putTextCmd(ctx, out, selectedLabel, r.x + pad, r.center().y, cfg ? cfg->fontSize : 13.f,
-               cfg ? cfg->fontWeight : FontWeight::Medium, color, 0, 1, clip);
+               cfg ? cfg->fontWeight : FontWeight::Medium, color, 0, overlay ? 2 : 1, clip);
     if (!indicator.empty())
         putTextCmd(ctx, out, indicator, r.right() - pad - 1, r.center().y, 10.5f,
-                   FontWeight::Semibold, color, 1, 1, clip);
+                   FontWeight::Semibold, color, 1, overlay ? 2 : 1, clip);
 }
 
 inline void drawPopoverButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                               const Rect& r, bool isOpen, bool pressed = false, Vec4 clip = {},
                               const PushButtonConfig* cfg = nullptr, ControlState state = {},
                               const std::string& title = "Open Popover",
-                              const std::string& alternateTitle = "Close Popover") {
+                              const std::string& alternateTitle = "Close Popover", bool overlay = false) {
     state.pressed |= pressed;
     drawPushButton(ctx, out, r, isOpen ? alternateTitle : title,
-                   state.pressed ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, clip, false, 6, cfg, state);
+                   state.pressed ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, clip, overlay, 6, cfg, state);
 }
 
 // --- Crystal Lens Switch (uses canonical default LiquidGelWobble) ---
@@ -549,6 +549,7 @@ struct TextEditState {
     // These policies govern interactive edits. The host can still bind a
     // value with setText(). A nonselectable field is also read-only.
     bool isEditable = true, isSelectable = true, allowsUndo = true;
+    bool allowsNewlines = false;
     enum class Alignment { Left, Center, Right };
     Alignment alignment = Alignment::Left;
     bool centersPlaceholder = false;
@@ -716,7 +717,7 @@ struct TextEditState {
         if (!canEdit()) return false;
         if (!replacement.empty()) {
             if (inputFilter) replacement = inputFilter(replacement);
-            replacement = filterPrintableUTF8(replacement, !typing);
+            replacement = filterPrintableUTF8(replacement, !typing, allowsNewlines);
             if (replacement.empty()) return false;
         } else if (first == last) return false;
         if (!acceptsReplacement(first, last, replacement)) return false;
@@ -826,7 +827,7 @@ struct TextEditState {
         mouseSelecting = false;
     }
 
-    static std::string filterPrintableUTF8(const std::string& raw, bool replaceNewlinesWithSpace) {
+    static std::string filterPrintableUTF8(const std::string& raw, bool replaceNewlinesWithSpace, bool preserveNewlines = false) {
         std::string out;
         out.reserve(raw.size());
         size_t i = 0;
@@ -834,7 +835,8 @@ struct TextEditState {
             unsigned char b0 = (unsigned char)raw[i];
             if (b0 < 0x80) {
                 if (b0 == '\r' || b0 == '\n') {
-                    if (replaceNewlinesWithSpace) out.push_back(' ');
+                    if (preserveNewlines) out.push_back('\n');
+                    else if (replaceNewlinesWithSpace) out.push_back(' ');
                     if (b0 == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
                 } else if (b0 >= 0x20 && b0 != 0x7F) {
                     out.push_back((char)b0);
@@ -989,7 +991,7 @@ struct TextEditState {
         // Printable text insertion
         if (!ev.cmd && !ev.ctrl) {
             std::string raw = !ev.text.empty() ? ev.text : (ev.ch ? std::string(1, ev.ch) : std::string{});
-            std::string ins = filterPrintableUTF8(raw, false);
+            std::string ins = filterPrintableUTF8(raw, false, allowsNewlines);
             if (!ins.empty()) {
                 replaceRange(selMin(), selMax(), std::move(ins), nowTime, true);
                 return TextEditAction::Handled;
@@ -1261,7 +1263,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
 namespace detail {
 inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                        float x, float y, bool checked, const std::string& label, Vec4 clip,
-                       const CheckboxRadioConfig* cfg, ControlState state, bool mixed, bool radio) {
+                       const CheckboxRadioConfig* cfg, ControlState state, bool mixed, bool radio, bool overlay) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.checkboxRadio;
     const CheckboxRadioConfig defaults;
     const auto& style = cfg ? *cfg : defaults;
@@ -1275,7 +1277,7 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
     if (!state.enabled) { fill.w *= .5f; glyph.w *= .5f; text.w *= .42f; }
     else if (state.pressed) fill = lerp4(fill, on ? tc.accentBlueClicked : tc.borderedClicked, .45f);
     float radius = radio ? size * .5f : resolveCornerRadius(style.checkboxRadius, size);
-    auto& rects = out.uiMainRects;
+    auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
     if (state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, box.inset(-2), radius + 2, {}, tc.focusRing, 2, {}, 0, 0, clip));
     rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(tc.fieldBorder),
@@ -1284,23 +1286,24 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
         rects.push_back(makeRectCmd(ctx, box.inset(size * 5 / 16), size * 3 / 16, glyph, {}, 0, {}, 0, 0, clip));
     else if (on)
         putTextCmd(ctx, out, mixed ? "−" : "✓", box.center().x, box.center().y, size * 11 / 16,
-                   FontWeight::Bold, glyph, 1, 1, clip);
+                   FontWeight::Bold, glyph, 1, overlay ? 2 : 1, clip);
     putTextCmd(ctx, out, label, box.right() + style.labelGap, box.center().y,
-               style.labelFontSize, FontWeight::Regular, text, 0, 1, clip);
+               style.labelFontSize, FontWeight::Regular, text, 0, overlay ? 2 : 1, clip);
 }
 
 } // namespace detail
 
 inline void drawCheckbox(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                          float x, float y, bool checked, const std::string& label, Vec4 clip = {},
-                         const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}, bool mixed = false) {
-    detail::drawChoice(ctx, out, tc, x, y, checked, label, clip, cfg, state, mixed, false);
+                         const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}, bool mixed = false,
+                         bool overlay = false) {
+    detail::drawChoice(ctx, out, tc, x, y, checked, label, clip, cfg, state, mixed, false, overlay);
 }
 
 inline void drawRadioButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                             float x, float y, bool selected, const std::string& label, Vec4 clip = {},
-                            const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}) {
-    detail::drawChoice(ctx, out, tc, x, y, selected, label, clip, cfg, state, false, true);
+                            const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}, bool overlay = false) {
+    detail::drawChoice(ctx, out, tc, x, y, selected, label, clip, cfg, state, false, true, overlay);
 }
 
 // --- Multi-Shape SDF Liquid Morphing Container (NSGlassEffectContainerView) ---
@@ -1655,3 +1658,7 @@ inline void drawTrafficLights(const ElementContext& ctx, DrawList& out, float x0
 #include "view_elements.inl"
 #include "glass_group.inl"
 #include "toolbar_model.inl"
+#include "popup_button.inl"
+#include "text_area.inl"
+#include "scroll_view.inl"
+#include "presentation.inl"

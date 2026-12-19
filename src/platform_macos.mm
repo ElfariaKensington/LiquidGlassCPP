@@ -84,12 +84,45 @@
     ie.clickCount = std::max(1, (int)ev.clickCount);
     self.app->onInput(ie);
 }
-- (void)scrollWheel:(NSEvent*)ev {
-    float dy = (float)(ev.hasPreciseScrollingDeltas ? ev.scrollingDeltaY : ev.scrollingDeltaY * 12.0);
-    auto p = [self ptFromEvent:ev];
-    lg::InputEvent ie{}; ie.type = lg::InputEvent::Scroll; ie.x = p.x; ie.y = p.y; ie.dx = (float)ev.scrollingDeltaX; ie.dy = dy;
-    self.app->onInput(ie);
+static lg::ScrollPhase eventPhase(NSEvent* event) {
+    using Phase = lg::ScrollPhase;
+    switch (event.type == NSEventTypeScrollWheel ? event.momentumPhase : NSEventPhaseNone) {
+        case NSEventPhaseBegan: return Phase::MomentumBegan;
+        case NSEventPhaseChanged: return Phase::MomentumChanged;
+        case NSEventPhaseEnded: return Phase::MomentumEnded;
+        case NSEventPhaseCancelled: return Phase::Cancelled;
+        default: break;
+    }
+    switch (event.phase) {
+        case NSEventPhaseMayBegin: return Phase::MayBegin;
+        case NSEventPhaseBegan: return Phase::Began;
+        case NSEventPhaseChanged: return Phase::Changed;
+        case NSEventPhaseEnded: return Phase::Ended;
+        case NSEventPhaseCancelled: return Phase::Cancelled;
+        default: return Phase::Unspecified;
+    }
 }
+- (void)dispatchGesture:(NSEvent*)ev type:(lg::InputEvent::Type)type {
+    auto p = [self ptFromEvent:ev];
+    auto e = lg::InputEvent::signal(type);
+    e.x = p.x; e.y = p.y;
+    e.phase = eventPhase(ev);
+    e.precise = true;
+    e.cmd = (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
+    e.ctrl = (ev.modifierFlags & NSEventModifierFlagControl) != 0;
+    e.alt = (ev.modifierFlags & NSEventModifierFlagOption) != 0;
+    e.shift = (ev.modifierFlags & NSEventModifierFlagShift) != 0;
+    if (type == lg::InputEvent::Scroll) {
+        e.precise = ev.hasPreciseScrollingDeltas;
+        e.dx = ev.scrollingDeltaX * (e.precise ? 1 : 12);
+        e.dy = ev.scrollingDeltaY * (e.precise ? 1 : 12);
+    } else if (type == lg::InputEvent::Magnify) e.magnification = ev.magnification;
+    else { e.dx = ev.deltaX; e.dy = ev.deltaY; }
+    self.app->onInput(e);
+}
+- (void)scrollWheel:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Scroll]; }
+- (void)magnifyWithEvent:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Magnify]; }
+- (void)swipeWithEvent:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Swipe]; }
 - (BOOL)dispatchKeyEvent:(NSEvent*)ev {
     NSEventModifierFlags mods = ev.modifierFlags;
     bool cmd   = (mods & NSEventModifierFlagCommand) != 0;
@@ -179,6 +212,7 @@ static NSInteger pointerButton(NSEvent* event) {
 }
 
 - (void)updateFocus {
+    if (!self.app) return;
     BOOL active = NSApp.isActive && self.window.isKeyWindow;
     if (self.focusKnown && active == self.focused) return;
     self.focusKnown = YES;
@@ -302,8 +336,11 @@ static NSInteger pointerButton(NSEvent* event) {
 }
 @end
 
+static NSMutableSet* activeHosts;
+
 @interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) GlassWindow* window;
+- (BOOL)showWithParent:(NSWindow*)parent;
 @property (strong) GlassPopupPanel* popup;
 @property (strong) GlassMetalView* metalView;
 @property (strong) CADisplayLink* displayLink;
@@ -311,12 +348,18 @@ static NSInteger pointerButton(NSEvent* event) {
 @end
 
 @implementation LiquidGlassHostDelegate {
+    std::shared_ptr<lg::PlatformApp> _retainedApp;
     lg::MetalRenderer _renderer;
     lg::DrawList _drawList, _popupList;
     std::chrono::steady_clock::time_point _lastTime;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
+    activeHosts = [NSMutableSet set];
+    if (![self showWithParent:nil]) [NSApp terminate:nil];
+}
+
+- (BOOL)showWithParent:(NSWindow*)parent {
     const auto& wc = self.app->windowConfig();
     NSRect frame = NSMakeRect(120, 100, wc.defaultWidth, wc.defaultHeight);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -327,6 +370,7 @@ static NSInteger pointerButton(NSEvent* event) {
                                                  styleMask:mask
                                                    backing:NSBackingStoreBuffered
                                                      defer:NO];
+    self.window.releasedWhenClosed = NO;
     self.window.hasShadow = wc.hasShadow ? YES : NO;
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
@@ -352,15 +396,28 @@ static NSInteger pointerButton(NSEvent* event) {
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
     if (!_renderer.init((__bridge void*)self.metalView.layer, (float)scale)) {
         fprintf(stderr, "MetalRenderer init failed!\n");
-        [NSApp terminate:nil];
-        return;
+        return NO;
     }
     self.app->setViewport(wc.defaultWidth, wc.defaultHeight);
     __weak NSWindow* weakWin = self.window;
+    lg::detail::WindowAccess::attach(*self.app,
+        [weakWin](std::shared_ptr<lg::PlatformApp> child, lg::WindowKind kind) {
+            NSWindow* owner = weakWin;
+            if (!owner || (kind == lg::WindowKind::Sheet && owner.attachedSheet)) return false;
+            auto* host = [[LiquidGlassHostDelegate alloc] init];
+            host->_retainedApp = std::move(child);
+            host.app = host->_retainedApp.get();
+            return bool([host showWithParent:kind == lg::WindowKind::Sheet ? owner : nil]);
+        }, [weakWin] {
+            NSWindow* w = weakWin;
+            if (w.sheetParent) [w.sheetParent endSheet:w];
+            else [w close];
+        });
     self.app->setWindowActionCallback([weakWin](int action) {
         NSWindow* w = weakWin;
         if (!w) return;
-        if (action == 0) [w close];
+        if (action == 0 && w.sheetParent) [w.sheetParent endSheet:w];
+        else if (action == 0) [w close];
         else if (action == 1) [w miniaturize:nil];
         else if (action == 2) [w zoom:nil];
     });
@@ -368,7 +425,12 @@ static NSInteger pointerButton(NSEvent* event) {
 
     _lastTime = std::chrono::steady_clock::now();
     [self.window center];
-    [self.window makeKeyAndOrderFront:nil];
+    [activeHosts addObject:self];
+    if (parent) {
+        [parent beginSheet:self.window completionHandler:^(NSModalResponse response) {
+            if (self.displayLink) [self.window close];
+        }];
+    } else [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     [self.metalView updateFocus];
 
@@ -377,6 +439,30 @@ static NSInteger pointerButton(NSEvent* event) {
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowVisibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:self.window];
+    if (_retainedApp) {
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidBecomeActive:)
+             name:NSApplicationDidBecomeActiveNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidResignActive:)
+             name:NSApplicationDidResignActiveNotification object:nil];
+    }
+    return YES;
+}
+
+- (void)windowWillClose:(NSNotification*)note {
+    if (!self.displayLink) return;
+    [self.displayLink invalidate];
+    self.displayLink = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (self.window.attachedSheet) [self.window endSheet:self.window.attachedSheet];
+    if (self.window.sheetParent) [self.window.sheetParent endSheet:self.window];
+    [self.popup orderOut:nil];
+    self.window.delegate = nil;
+    self.metalView.renderer = nullptr;
+    self.metalView.app = nullptr;
+    lg::detail::WindowAccess::detach(*self.app);
+    self.app = nullptr;
+    // Allow the input callback that requested close to unwind.
+    dispatch_async(dispatch_get_main_queue(), ^{ [activeHosts removeObject:self]; });
 }
 
 - (void)windowDidBecomeKey:(NSNotification*)note { [self.metalView updateFocus]; }
@@ -392,15 +478,18 @@ static NSInteger pointerButton(NSEvent* event) {
 }
 
 - (void)onDisplayLink:(CADisplayLink*)link {
+    if (!self.app) return;
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - _lastTime).count();
     _lastTime = now;
     self.app->tick(dt);
+    if (!self.app) return;
     _popupList.clear();
     _drawList.popupTarget = &_popupList;
     _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
     bool wasText = _drawList.textCursor;
     self.app->buildDrawList(_drawList, _renderer);
+    if (!self.app) return;
     if (wasText != _drawList.textCursor && self.window.isKeyWindow)
         [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
     _renderer.render(_drawList);
@@ -462,7 +551,7 @@ int runPlatformApp(PlatformApp& app) {
     @autoreleasepool {
         NSApplication* nsApp = [NSApplication sharedApplication];
         [nsApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        LiquidGlassHostDelegate* delegate = [[LiquidGlassHostDelegate alloc] init];
+        __attribute__((objc_precise_lifetime)) LiquidGlassHostDelegate* delegate = [[LiquidGlassHostDelegate alloc] init];
         delegate.app = &app;
         nsApp.delegate = delegate;
         [nsApp run];

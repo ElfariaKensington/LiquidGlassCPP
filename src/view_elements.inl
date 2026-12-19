@@ -129,11 +129,11 @@ inline Rect intersectBounds(Rect a, Rect b) {
 // Scope clipping and fading to newly emitted commands. Each tier keeps its
 // own order and pre-existing clips can only become narrower.
 struct PaintRange {
-    size_t back, main, chrome, overlay, lens, ui, top, text;
+    size_t back, main, chrome, overlay, lens, ui, top, text, image;
     explicit PaintRange(const DrawList& o)
         : back(o.backdropRects.size()), main(o.glassMain.size()), chrome(o.glassChrome.size()),
           overlay(o.glassOverlay.size()), lens(o.glassTopLens.size()), ui(o.uiMainRects.size()),
-          top(o.uiOverlayRects.size()), text(o.texts.size()) {}
+          top(o.uiOverlayRects.size()), text(o.texts.size()), image(o.images.size()) {}
     void apply(DrawList& o, float alpha, std::optional<Rect> clip) const {
         if (alpha >= 1 && !clip) return;
         auto mask = [&](Vec4& original) {
@@ -163,6 +163,10 @@ struct PaintRange {
         glass(o.glassMain,main); glass(o.glassChrome,chrome);
         glass(o.glassOverlay,overlay); glass(o.glassTopLens,lens);
         rects(o.backdropRects,back); rects(o.uiMainRects,ui); rects(o.uiOverlayRects,top);
+        for (auto i=image;i<o.images.size();++i) {
+            mask(o.images[i].style.clipRect);
+            o.images[i].style.opacity *= alpha;
+        }
         for (auto i=text;i<o.texts.size();++i) {
             mask(o.texts[i].clipRect);
             o.texts[i].color.w *= alpha;
@@ -500,7 +504,11 @@ class ViewHost {
             return false;
         }
         for (auto i=nodes_.rbegin();i!=nodes_.rend();++i)
-            if (i->available && i->menuOpen && i->menuOpen()) return send(i->id,e);
+            if (i->available && i->menuOpen && i->menuOpen()) {
+                if (capture_ == i->id) capture_.clear();
+                else if (!capture_.empty()) cancel();
+                return send(i->id,e);
+            }
         if (e.type==E::PointerLeave) { hover({}); moved_=true; return !capture_.empty(); }
         if (e.type==E::KeyDown) {
             if (e.keyCode==KeyCode::Tab && !e.ctrl && !e.cmd && !e.alt) return advanceFocus(e.shift);

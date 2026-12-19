@@ -875,3 +875,35 @@ float4 present_frag(FullscreenOut inp) : SV_Target {
     }
     return float4(clamp(c.rgb, 0.0, 1.0), 1.0);
 }
+
+cbuffer ImageUniforms : register(b0) {
+    float4 imageFrame, imageUV, imageTint, imageViewport, imageLimits, imageClip;
+};
+
+float4 image_frag(FullscreenOut inp) : SV_Target {
+    float2 pt = inp.uv * imageViewport.xy;
+    float2 pos = pt - imageFrame.xy;
+    float2 sizePt = imageFrame.zw;
+    float coverage = 1.0;
+    if (imageViewport.z > 0.0) {
+        float radius = imageViewport.z;
+        float2 q = abs(pos - sizePt*0.5) - sizePt*0.5 + radius;
+        float dist = length(max(q, float2(0.0,0.0))) + min(max(q.x,q.y),0.0) - radius;
+        coverage = clamp(0.5 - dist / max(fwidth(dist),0.0001),0.0,1.0);
+    }
+    if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= sizePt.x || pos.y >= sizePt.y) discard;
+    if (imageClip.z > 0.0 && imageClip.w > 0.0 &&
+        (pt.x < imageClip.x || pt.y < imageClip.y ||
+         pt.x >= imageClip.x + imageClip.z || pt.y >= imageClip.y + imageClip.w)) discard;
+    float2 coord = clamp(imageUV.xy + pos / sizePt * imageUV.zw, imageLimits.xy, imageLimits.zw);
+    float4 color = srcTex.Sample(linearClamp,coord);
+    // Filter premultiplied texels, then supply straight alpha to the UI blend state.
+    float3 rgb = color.rgb / max(color.a,0.00001) * imageTint.rgb;
+    if (imageViewport.w != 0.0) {
+        float luma = dot(rgb,float3(0.213,0.715,0.072));
+        float tone = imageViewport.w < 0.0 ? 0.59 - 0.42*luma
+                   : 0.645 + 0.285*clamp((luma-0.56)/0.44,0.0,1.0);
+        rgb = lerp(rgb,float3(tone,tone,tone),abs(imageViewport.w));
+    }
+    return float4(rgb,color.a * imageTint.a * coverage);
+}

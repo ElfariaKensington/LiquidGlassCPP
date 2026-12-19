@@ -89,6 +89,12 @@ Call `input(event)`, `tick(seconds)` and `draw(context, drawList, &renderer)` fo
 
 For patterned content draw the background into the backdrop layer. Use `context.adaptToBackdrop(color)` for a representative sRGB sample. Menus and popovers share the same shadow profile. Their translucent fills can be adjusted with `glassStyle.fillColor`. The macOS overflow panel samples the parent scene and clamps at its edges. The Windows and Linux hosts keep popups inside the client area.
 
+## Images and interaction
+
+See [images and live frames](CUSTOMIZATION.md#images-and-live-frames) for PNG decoding, raw RGBA/BGRA uploads, cropping and glass composition. [Forms, scrolling and windows](CUSTOMIZATION.md#forms-scrolling-and-windows) covers dropdowns, multiline text, scroll views, gesture events, grid layout, modal sheets and independent windows.
+
+Use the matching shader file with the rebuilt library. Windows links `windowscodecs` and `ole32`. Linux requires libpng 1.6. CMake enables XInput gestures when Xi development headers and the XInput 2.4 API are available.
+
 ## Building
 
 ### macOS (`build.sh` or CMake)
@@ -121,7 +127,7 @@ cmake --build build-arm64 --config Release
 ### Linux (GCC/Clang + CMake)
 
 ```bash
-sudo apt-get install -y build-essential cmake pkg-config libx11-dev libgl1-mesa-dev libfreetype-dev libfontconfig1-dev
+sudo apt-get install -y build-essential cmake pkg-config libx11-dev libxi-dev libgl1-mesa-dev libfreetype-dev libfontconfig1-dev libpng-dev
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ./build/LiquidGlassDemo

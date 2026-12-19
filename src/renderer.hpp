@@ -1,5 +1,6 @@
 #pragma once
 #include "math_types.hpp"
+#include "image.hpp"
 #include "glass_params.hpp"
 #include <vector>
 #include <string>
@@ -146,6 +147,19 @@ struct DrawList {
         bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
     };
     std::vector<TextCall> texts;
+    std::vector<ImageCall> images;
+    bool drawImage(const Image& image, Rect frame, ImageStyle style = {}) {
+        if (!image || !(frame.w>0 && frame.h>0) || !std::isfinite(frame.right()) ||
+            !std::isfinite(frame.bottom())) return false;
+        const Rect& src = style.source;
+        if ((src.w != 0 || src.h != 0) && !(src.w > 0 && src.h > 0 && src.x >= 0 && src.y >= 0 &&
+            src.right() <= image.width() && src.bottom() <= image.height())) return false;
+        size_t n = style.layer == ImageLayer::Backdrop ? backdropRects.size() :
+                   style.layer == ImageLayer::Main ? uiMainRects.size() : uiOverlayRects.size();
+        images.push_back({image,frame,style,n});
+        return true;
+    }
+
     bool textCursor = false; // Request an I-beam over editable text.
 
     // Optional host-owned popup canvas. Set before building a frame, with
@@ -166,6 +180,7 @@ struct DrawList {
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();
+        images.clear();
         textCursor = false;
     }
 };
