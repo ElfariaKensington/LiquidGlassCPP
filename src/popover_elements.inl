@@ -78,4 +78,127 @@ inline void drawRoundAction(const ElementContext &ctx, DrawList &out, Vec2 cente
                     clip);
 }
 
+// Transforms every draw command emitted in scope (checkboxes, PopUpButtons,
+// GlassButtons, labels, rects, images, nested glass) with the popover's anchor
+// scale and opacity so standard controls bloom and retract cleanly like custom
+// popover content, without distorting escaped Menu/Tooltip overlays.
+struct ScopedPopoverTransform {
+    DrawList &out;
+    PopoverTransform xf;
+    Rect clipBox{};
+    size_t glassMainStart, glassChromeStart, glassOverlayStart, glassTopLensStart;
+    size_t uiMainStart, uiOverlayStart, textStart, imageStart, overlayStartsStart;
+    uint8_t basePriority;
+
+    ScopedPopoverTransform(DrawList &dl, const PopoverTransform &transform, Rect logicalClip = {})
+        : out(dl), xf(transform), clipBox(logicalClip),
+          glassMainStart(dl.glassMain.size()), glassChromeStart(dl.glassChrome.size()),
+          glassOverlayStart(dl.glassOverlay.size()), glassTopLensStart(dl.glassTopLens.size()),
+          uiMainStart(dl.uiMainRects.size()), uiOverlayStart(dl.uiOverlayRects.size()),
+          textStart(dl.texts.size()), imageStart(dl.images.size()),
+          overlayStartsStart(dl.overlayStarts.size()),
+          basePriority(dl.currentOverlayPriority()) {}
+
+    ~ScopedPopoverTransform() {
+        if (xf.scale <= 0.001f || xf.opacity <= 0.001f) {
+            out.glassMain.resize(glassMainStart);
+            out.glassChrome.resize(glassChromeStart);
+            out.glassOverlay.resize(glassOverlayStart);
+            out.glassTopLens.resize(glassTopLensStart);
+            out.uiMainRects.resize(uiMainStart);
+            out.uiOverlayRects.resize(uiOverlayStart);
+            out.texts.resize(textStart);
+            out.images.resize(imageStart);
+            out.overlayStarts.resize(overlayStartsStart);
+            out.currentOverlayPriority_ = basePriority;
+            return;
+        }
+        const bool identity = std::abs(xf.scale - 1.0f) < 0.0005f && xf.opacity >= 0.9995f;
+        const bool hasClip = clipBox.w > 0.0f && clipBox.h > 0.0f;
+        if (identity && !hasClip) return;
+
+        const uint8_t minEscape = static_cast<uint8_t>(DrawList::OverlayLayer::Menu);
+        auto escapes = [&](uint8_t prio) { return prio > basePriority && prio >= minEscape; };
+        Rect scaledClip = hasClip ? xf.rect(clipBox) : Rect{};
+        auto applyClip = [&](Vec4 &c) {
+            c = xf.clip(c);
+            if (!hasClip) return;
+            Rect r = scaledClip;
+            if (c.z > 0.0f && c.w > 0.0f) {
+                float x = std::max(r.x, c.x), y = std::max(r.y, c.y);
+                r = {x, y, std::max(0.0f, std::min(r.right(), c.x + c.z) - x),
+                     std::max(0.0f, std::min(r.bottom(), c.y + c.w) - y)};
+            }
+            c = r.w > 0.0f && r.h > 0.0f ? Vec4{r.x, r.y, r.w, r.h} : Vec4{-2.f, -2.f, 1.f, 1.f};
+        };
+        auto transformRects = [&](std::vector<UIRectCmdGPU> &rects, size_t start, bool checkEscape) {
+            for (size_t i = start; i < rects.size(); ++i) {
+                if (checkEscape && escapes(out.overlayPriorityAtRect(i))) continue;
+                auto &r = rects[i];
+                Rect box = xf.rect({r.x, r.y, r.w, r.h});
+                r.x = box.x; r.y = box.y; r.w = box.w; r.h = box.h;
+                r.radius *= xf.scale;
+                r.borderWidth *= xf.scale;
+                r.shadowBlur *= xf.scale;
+                r.shadowOffsetY *= xf.scale;
+                r.fillColor.w *= xf.opacity;
+                r.borderColor.w *= xf.opacity;
+                r.shadowColor.w *= xf.opacity;
+                applyClip(r.clipRect);
+            }
+        };
+        auto transformGlass = [&](std::vector<GlassCmdGPU> &cmds, size_t start, bool checkEscape) {
+            for (size_t i = start; i < cmds.size(); ++i) {
+                if (checkEscape && escapes(out.overlayPriorityAtGlass(i))) continue;
+                auto &g = cmds[i];
+                uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+                for (uint32_t s = 0; s < count; ++s) {
+                    Vec2 c = xf.pt(g.shapes[s].cx, g.shapes[s].cy);
+                    g.shapes[s].cx = c.x;
+                    g.shapes[s].cy = c.y;
+                    g.shapes[s].hx *= xf.scale;
+                    g.shapes[s].hy *= xf.scale;
+                    if (g.shapes[s].radius > 0.0f) g.shapes[s].radius *= xf.scale;
+                }
+                g.mergeSmoothness *= xf.scale;
+                g.shadowBlur *= xf.scale;
+                g.shadowOffsetY *= xf.scale;
+                g.refractionAmount *= xf.scale;
+                g.shadowAlpha *= xf.opacity;
+                g.fillColor.w *= xf.opacity;
+                g.transparency = 1.0f - xf.opacity * (1.0f - g.transparency);
+                applyClip(g.clipRect);
+            }
+        };
+
+        transformGlass(out.glassMain, glassMainStart, false);
+        transformGlass(out.glassChrome, glassChromeStart, false);
+        transformGlass(out.glassOverlay, glassOverlayStart, true);
+        transformGlass(out.glassTopLens, glassTopLensStart, false);
+        transformRects(out.uiMainRects, uiMainStart, false);
+        transformRects(out.uiOverlayRects, uiOverlayStart, true);
+
+        for (size_t i = textStart; i < out.texts.size(); ++i) {
+            auto &t = out.texts[i];
+            if (t.tier == 2 && escapes(out.overlayPriorityAtText(i))) continue;
+            Vec2 p = xf.pt(t.x, t.y);
+            t.x = p.x; t.y = p.y;
+            t.drawScale *= xf.scale;
+            t.color.w *= xf.opacity;
+            applyClip(t.clipRect);
+        }
+        for (size_t i = imageStart; i < out.images.size(); ++i) {
+            auto &img = out.images[i];
+            if (img.style.layer == ImageLayer::Overlay && escapes(out.overlayPriorityAtImage(i))) continue;
+            img.frame = xf.rect(img.frame);
+            img.style.radius *= xf.scale;
+            img.style.opacity *= xf.opacity;
+            applyClip(img.style.clipRect);
+        }
+    }
+
+    ScopedPopoverTransform(const ScopedPopoverTransform &) = delete;
+    ScopedPopoverTransform &operator=(const ScopedPopoverTransform &) = delete;
+};
+
 } // namespace lg
