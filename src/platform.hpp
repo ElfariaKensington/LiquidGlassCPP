@@ -537,6 +537,41 @@ struct PopupCanvasCapabilities {
     bool preservesCaptureOnZeroAlpha = false;
 };
 PopupCanvasCapabilities queryPopupCanvasCapabilities();
+
+// Native OS drag-and-drop (inbound destination and outbound source).
+namespace DragOperation {
+    inline constexpr uint32_t None    = 0;
+    inline constexpr uint32_t Copy    = 1u << 0;
+    inline constexpr uint32_t Link    = 1u << 1;
+    inline constexpr uint32_t Generic = 1u << 2;
+    inline constexpr uint32_t Private = 1u << 3;
+    inline constexpr uint32_t Move    = 1u << 4;
+    inline constexpr uint32_t Delete  = 1u << 5;
+    inline constexpr uint32_t Every   = 0xFFFFFFFFu;
+}
+
+struct DragData {
+    std::vector<std::string> filePaths; // Full local UTF-8 filesystem paths
+    std::string url;                    // Link URL (http/https/file/etc.)
+    std::string urlTitle;               // Optional title for link URL
+    std::string text;                   // Plain text fragment
+    std::string html;                   // Optional HTML fragment
+    std::string htmlBaseUrl;
+    bool isFile = false;
+    bool isLink = false;
+    bool isFragment = false;
+};
+
+struct DragEvent {
+    float x = 0.0f, y = 0.0f; // Top-left window-local points
+    uint32_t allowedOps = DragOperation::Copy;
+    bool cmd = false;
+    bool shift = false;
+    bool alt = false;
+    bool ctrl = false;
+};
+
+using DragSourceCompletion = std::function<void(uint32_t performedOp)>;
 namespace detail {
 struct WindowAccess;
 inline void secureZeroBuffer(void* data, size_t size) {
@@ -601,6 +636,19 @@ public:
         return fn(alpha, durationSeconds);
     }
     float windowAlpha() const { return windowAlpha_; }
+    bool setWindowFullscreen(bool fullscreen) {
+        if (!setFullscreen_) return false;
+        auto fn = setFullscreen_;
+        return fn(fullscreen);
+    }
+    bool isWindowFullscreen() const { return windowFullscreen_; }
+    bool startDragSession(const DragData& data, uint32_t allowedOps,
+                          const Image* dragImage = nullptr, Vec2 imageHotspot = {},
+                          DragSourceCompletion onEnded = {}) {
+        if (!startDrag_) return false;
+        auto fn = startDrag_;
+        return fn(data, allowedOps, dragImage, imageHotspot, std::move(onEnded));
+    }
     // Requests are asynchronous and window-owned. Call on the UI thread.
     // A false return means no dialog was submitted and no callback will run.
     // A submitted request completes once on the UI thread while its owner lives.
@@ -737,6 +785,11 @@ public:
     virtual void onDisplayHeadroomChanged(float) {}
     virtual void onSystemPreferencesChanged(const SystemPreferences&) {}
     virtual void onSystemSessionEvent(SystemSessionEvent) {}
+    virtual void onWindowFullscreenChanged(bool) {}
+    virtual uint32_t onDragEntered(const DragEvent&, const DragData&) { return DragOperation::None; }
+    virtual uint32_t onDragUpdated(const DragEvent&, const DragData&) { return DragOperation::None; }
+    virtual void onDragExited() {}
+    virtual bool onDragPerformed(const DragEvent&, const DragData&) { return false; }
     virtual void onWindowClosed() {}
     virtual ~PlatformApp() = default;
     virtual const WindowConfig& windowConfig() const = 0;
@@ -755,6 +808,9 @@ private:
     std::function<void(bool)> activateWindow_;
     std::function<bool(float, float)> setWindowAlpha_;
     float windowAlpha_ = 1.0f;
+    std::function<bool(bool)> setFullscreen_;
+    bool windowFullscreen_ = false;
+    std::function<bool(const DragData&, uint32_t, const Image*, Vec2, DragSourceCompletion)> startDrag_;
     struct DialogState { FileDialogCompletion completion; };
     std::shared_ptr<DialogState> dialogState_;
     std::function<bool(FileDialogOptions, FileDialogCompletion)> dialog_;
@@ -821,6 +877,20 @@ struct WindowAccess {
     static void attachWindowAlpha(PlatformApp& app, SetAlpha setAlpha) {
         app.setWindowAlpha_ = std::move(setAlpha);
         app.windowAlpha_ = 1.0f;
+    }
+    template<class SetFullscreen>
+    static void attachFullscreen(PlatformApp& app, SetFullscreen setFullscreen) {
+        app.setFullscreen_ = std::move(setFullscreen);
+        app.windowFullscreen_ = false;
+    }
+    static void updateFullscreen(PlatformApp& app, bool fullscreen) {
+        if (app.windowFullscreen_ == fullscreen) return;
+        app.windowFullscreen_ = fullscreen;
+        app.onWindowFullscreenChanged(fullscreen);
+    }
+    template<class StartDrag>
+    static void attachDragSource(PlatformApp& app, StartDrag startDrag) {
+        app.startDrag_ = std::move(startDrag);
     }
     template<class Dialog, class Cancel> static void attachDialogs(PlatformApp& app, Dialog dialog, Cancel cancel) {
         app.dialog_ = std::move(dialog);
@@ -980,6 +1050,9 @@ struct WindowAccess {
         app.activateWindow_ = {};
         app.setWindowAlpha_ = {};
         app.windowAlpha_ = 1.0f;
+        app.setFullscreen_ = {};
+        app.windowFullscreen_ = false;
+        app.startDrag_ = {};
         app.setWindowActionCallback({});
         app.onWindowClosed();
     }

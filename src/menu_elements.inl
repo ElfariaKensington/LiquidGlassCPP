@@ -636,7 +636,7 @@ class ContextMenu {
             return active_.disabledTextColor.value_or(disabled);
         }
         auto color = theme.textPrimary;
-        if (anchored) color.w = .705f;
+        if (anchored) color.w = std::min(color.w, .88f);
         return item.textColor.value_or(active_.textColor.value_or(color));
     }
 
@@ -728,20 +728,11 @@ class ContextMenu {
     void drawAnchored(const ElementContext &ctx, DrawList &out, const Panel &panel, const ThemeColors &theme,
                       Renderer *renderer, Vec2 anchorPt, const Style &st,
                       const GlassStyleOverride &panelGlass) const {
-        float t = clampf(panel.reveal.value, 0, 1.07f);
+        float t = clampf(panel.reveal.value, 0.0f, 1.1f);
         if (std::abs(t - 1.f) < .001f) t = 1;
         if (t <= .02f || panel.frame.h < 16) return;
         DrawList::ScopedOverlayGroup menuScope(out, DrawList::OverlayLayer::Menu);
-        auto xf = drawGlassPopoverFrame(ctx, out, panel.frame, anchorPt, t, 0,
-                                        panelGlass.variant.value_or(GlassVariant::Menu));
-        auto &glass = out.glassOverlay.back();
-        if (!ctx.darkMode) glass.fillColor = Vec4::hex(0xfafafa, .82f * xf.opacity);
-        glass.refractionAmount *= xf.scale;
-        applyGlassOverride(glass, panelGlass);
-        if (panelGlass.fillColor) glass.fillColor.w *= xf.opacity;
-        if (panelGlass.cornerRadius)
-            glass.shapes[0].radius =
-                clampf(*panelGlass.cornerRadius * xf.scale, 0, std::min(glass.shapes[0].hx, glass.shapes[0].hy));
+        auto xf = drawFloatingPopover(ctx, out, panel.frame, anchorPt, t, panelGlass);
         Rect body = xf.rect(panel.frame.inset(6));
         Vec4 clip{body.x, body.y, body.w, body.h};
         for (int i = 0; i < int(panel.items.size()); ++i) {

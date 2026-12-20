@@ -194,6 +194,8 @@ class GlassButton {
     bool bordered = true, borderOnlyOnHover = false, transparent = false;
     bool overlay = false; // Draw into overlay glass/rects and tier-2 text when hosted in sheets/popovers.
     bool interactiveMotion = true; // Touch-down bounce + elastic drag pull/stretch.
+    bool nativeGlassCapsule = false; // Authentic macOS 27 .glass capsule (steady hover, crisp rim/shadow, press darken).
+    bool emphasized = false; // Accent-tinted primary .glass capsule when nativeGlassCapsule is true.
     std::optional<Vec4> backgroundColor, borderColor;
     float borderWidth = 1;
     ImagePosition imagePosition = ImagePosition::Leading;
@@ -306,16 +308,19 @@ class GlassButton {
         }
     }
 
-    void draw(const ElementContext& ctx, DrawList& out) const {
+    void draw(const ElementContext& ctx, DrawList& out, Vec4 clip = {}) const {
         auto r = bounds();
         if (transparent || r.w <= 0 || r.h <= 0) return;
         auto state = state_;
         if (!ctx.windowActive) state.focused = state.pressed = false;
         state.focused &= ctx.showButtonFocusRings;
         bool active = state.enabled && ctx.windowActive;
-        Vec2 offset = interaction_.effectiveOffset(active, interactiveMotion);
-        float scale = interaction_.effectiveScale(active, interactiveMotion);
-        Vec2 stretch = interaction_.effectiveStretch(active, interactiveMotion);
+        const bool motion = interactiveMotion && !nativeGlassCapsule;
+        Vec2 offset = interaction_.effectiveOffset(active, motion);
+        float scale = nativeGlassCapsule
+            ? ((active && state.pressed) ? 0.985f : 1.0f)
+            : interaction_.effectiveScale(active, motion);
+        Vec2 stretch = interaction_.effectiveStretch(active, motion);
         Rect visualR{r.x + offset.x, r.y + offset.y, r.w, r.h};
         auto cfg = config;
         if (value() == Value::Mixed) {
@@ -326,6 +331,7 @@ class GlassButton {
             if (alternateImage) cfg.icon = *alternateImage;
         }
         if (resolveStyle) resolveStyle(cfg, state);
+        auto theme = themeFor(ctx);
         auto& rectLayer = overlay ? out.uiOverlayRects : out.uiMainRects;
         int tier = overlay ? 2 : 1;
         if (drawBackground) drawBackground(ctx, out, visualR, state);
@@ -334,15 +340,65 @@ class GlassButton {
                 GlassEffect effect;
                 effect.style = cfg.glass;
                 effect.overlay = overlay;
-                if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
+                effect.clip = clip;
                 effect.radius = cfg.cornerRadius;
+                if (nativeGlassCapsule) {
+                    const bool dark = ctx.darkMode;
+                    const bool pressed = active && state.pressed;
+                    if (!effect.style.variant)
+                        effect.style.variant = emphasized ? GlassVariant::Tinted : GlassVariant::ControlPill;
+                    effect.style.enableHoverHdrShine = false;
+                    effect.style.enablePressHdrShine = false;
+                    effect.style.hdrHoverShine = 0.0f;
+                    effect.style.hdrPressShine = 0.0f;
+                    if (emphasized) {
+                        Vec4 accent = pressed ? theme.accentBlueClicked : theme.accentBlue;
+                        accent.w = state.enabled ? (dark ? 0.88f : 0.90f) : 0.44f;
+                        if (!effect.style.tintColor) effect.style.tintColor = accent;
+                        if (!effect.style.fillColor) effect.style.fillColor = accent;
+                    } else {
+                        if (!effect.style.fillColor) {
+                            effect.style.fillColor = dark
+                                ? Vec4::rgba(0.24f, 0.24f, 0.28f, state.enabled ? (pressed ? 0.56f : 0.42f) : 0.22f)
+                                : Vec4::rgba(1.00f, 1.00f, 1.00f, state.enabled ? (pressed ? 0.36f : 0.62f) : 0.34f);
+                        }
+                        if (pressed) {
+                            if (effect.style.tintColor && effect.style.tintColor->w > 0.001f) {
+                                effect.style.tintColor->w = std::min(1.0f, effect.style.tintColor->w * 1.65f);
+                            } else {
+                                effect.style.tintColor = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f)
+                                                              : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.095f);
+                            }
+                        } else if (!state.enabled && effect.style.tintColor) {
+                            effect.style.tintColor->w *= 0.45f;
+                        }
+                    }
+                    if (!effect.style.rimHighlightAmount)
+                        effect.style.rimHighlightAmount = state.enabled ? (dark ? 0.48f : 0.56f) : (dark ? 0.22f : 0.26f);
+                    if (!effect.style.bleedAmount)
+                        effect.style.bleedAmount = state.enabled ? (dark ? 0.42f : 0.16f) : (dark ? 0.20f : 0.09f);
+                    if (!effect.style.shadowOffsetY) effect.style.shadowOffsetY = dark ? 2.0f : 1.5f;
+                    if (!effect.style.shadowBlur) effect.style.shadowBlur = dark ? 8.0f : 7.0f;
+                    if (!effect.style.shadowAlpha) {
+                        effect.style.shadowAlpha = state.enabled
+                            ? (pressed ? (dark ? 0.14f : 0.035f) : (dark ? 0.24f : 0.085f))
+                            : (dark ? 0.08f : 0.03f);
+                    }
+                } else {
+                    if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
+                }
                 auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
                 size_t before = glassLayer.size();
                 effect.draw(toolbarGlassContext(ctx), out, visualR, state);
                 if (glassLayer.size() > before) {
                     auto& cmd = glassLayer.back();
-                    cmd.hoverAmount = interaction_.effectiveHover(active);
-                    cmd.pressAmount = interaction_.effectivePress(active);
+                    if (nativeGlassCapsule) {
+                        cmd.hoverAmount = 0.0f;
+                        cmd.pressAmount = 0.0f;
+                    } else {
+                        cmd.hoverAmount = interaction_.effectiveHover(active);
+                        cmd.pressAmount = interaction_.effectivePress(active);
+                    }
                     if (cmd.shapeCount > 0) {
                         cmd.shapes[0].scale = scale;
                         cmd.shapes[0].stretchX = stretch.x;
@@ -353,15 +409,23 @@ class GlassButton {
             if (backgroundColor || borderColor) {
                 float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), visualR.h);
                 rectLayer.push_back(makeRectCmd(ctx, visualR, radius, backgroundColor.value_or(Vec4{}),
-                    borderColor.value_or(Vec4{}), borderColor ? std::max(0.f, borderWidth) : 0));
+                    borderColor.value_or(Vec4{}), borderColor ? std::max(0.f, borderWidth) : 0, {}, 0, 0, clip));
             }
         }
-        auto theme = themeFor(ctx);
         if (drawLabel) drawLabel(ctx, out, visualR, state);
         else {
-            Vec4 color = cfg.labelColor.value_or(theme.textPrimary);
+            Vec4 defaultInk = (nativeGlassCapsule && emphasized) ? Vec4::hex(0xffffff) : theme.textPrimary;
+            Vec4 color = cfg.labelColor.value_or(defaultInk);
             if (!state.enabled || !ctx.windowActive) color.w *= .42f;
-            Vec4 clip{visualR.x, visualR.y, visualR.w, visualR.h};
+            else if (nativeGlassCapsule && state.pressed) color.w *= .78f;
+            Vec4 textClip{visualR.x, visualR.y, visualR.w, visualR.h};
+            if (clip.z > 0.f && clip.w > 0.f) {
+                float cx0 = std::max(textClip.x, clip.x);
+                float cy0 = std::max(textClip.y, clip.y);
+                float cx1 = std::min(textClip.x + textClip.z, clip.x + clip.z);
+                float cy1 = std::min(textClip.y + textClip.w, clip.y + clip.w);
+                textClip = {cx0, cy0, std::max(0.f, cx1 - cx0), std::max(0.f, cy1 - cy0)};
+            }
             using P = ImagePosition;
             bool image = !cfg.icon.empty() && imagePosition != P::Hidden;
             bool title = !cfg.label.empty() && imagePosition != P::Only;
@@ -381,14 +445,209 @@ class GlassButton {
                     text.y += side * (size + imageGap) / 2;
                 }
             }
-            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, tier, clip, scale);
-            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, tier, clip, scale);
+            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, tier, textClip, scale);
+            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, tier, textClip, scale);
         }
         if (drawOverlay) drawOverlay(ctx, out, visualR, state);
         else if (state.focused) {
             float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), visualR.h);
-            rectLayer.push_back(makeRectCmd(ctx, visualR.inset(-2), radius + 2, {}, theme.accentBlue, 2));
+            rectLayer.push_back(makeRectCmd(ctx, visualR.inset(-2), radius + 2, {}, theme.accentBlue, 2, {}, 0, 0, clip));
         }
+    }
+};
+
+// Shared helper to paint the identical luminous macOS 27 .glass capsule surface
+// (used by Settings capsule PopUpButtons so buttons and popups share one optical material).
+inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out, Rect r,
+                                        ControlState state, bool overlay = true, Vec4 clip = {}) {
+    if (r.w <= 0 || r.h <= 0) return;
+    const bool dark = ctx.darkMode;
+    const bool active = state.enabled && ctx.windowActive;
+    const bool pressed = active && state.pressed;
+    GlassEffect effect;
+    effect.overlay = overlay;
+    effect.clip = clip;
+    effect.radius = -1.0f;
+    effect.style.variant = GlassVariant::ControlPill;
+    effect.style.enableHoverHdrShine = false;
+    effect.style.enablePressHdrShine = false;
+    effect.style.hdrHoverShine = 0.0f;
+    effect.style.hdrPressShine = 0.0f;
+    effect.style.fillColor = dark
+        ? Vec4::rgba(0.24f, 0.24f, 0.28f, state.enabled ? (pressed ? 0.56f : 0.42f) : 0.22f)
+        : Vec4::rgba(1.00f, 1.00f, 1.00f, state.enabled ? (pressed ? 0.36f : 0.62f) : 0.34f);
+    if (pressed) {
+        effect.style.tintColor = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f)
+                                      : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.095f);
+    }
+    effect.style.rimHighlightAmount = state.enabled ? (dark ? 0.48f : 0.56f) : (dark ? 0.22f : 0.26f);
+    effect.style.bleedAmount = state.enabled ? (dark ? 0.42f : 0.16f) : (dark ? 0.20f : 0.09f);
+    effect.style.shadowOffsetY = dark ? 2.0f : 1.5f;
+    effect.style.shadowBlur = dark ? 8.0f : 7.0f;
+    effect.style.shadowAlpha = state.enabled
+        ? (pressed ? (dark ? 0.14f : 0.035f) : (dark ? 0.24f : 0.085f))
+        : (dark ? 0.08f : 0.03f);
+    auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
+    size_t before = glassLayer.size();
+    effect.draw(toolbarGlassContext(ctx), out, r, state);
+    if (glassLayer.size() > before) {
+        glassLayer.back().hoverAmount = 0.0f;
+        glassLayer.back().pressAmount = 0.0f;
+    }
+}
+
+// Native macOS 27 push button: capsule pill, crisp border/bevel, steady on hover,
+// smooth darken & label dim while pressed inside bounds, with pointer-capture drag disarm.
+class PushButton {
+    ControlState state_;
+    bool captured_ = false;
+  public:
+    Rect frame{};
+    std::string label;
+    PushButtonConfig config;
+    bool overlay = false;
+    bool emphasized = false; // Accent blue primary action button when true
+    std::function<void()> onClick;
+
+    Rect bounds() const {
+        Rect r = frame;
+        if (r.h <= 0) r.h = config.height;
+        return r;
+    }
+    ControlState state() const { return state_; }
+    void setEnabled(bool enabled) {
+        state_.enabled = enabled;
+        if (!enabled) { captured_ = state_.hovered = state_.pressed = state_.focused = false; }
+    }
+    void blur() { captured_ = state_.hovered = state_.pressed = state_.focused = false; }
+
+    bool input(const InputEvent& e) {
+        if (!state_.enabled) return false;
+        auto inside = [&] { auto r = bounds(); return r.w > 0 && r.h > 0 && r.contains({e.x, e.y}); };
+        switch (e.type) {
+        case InputEvent::FocusLost:
+        case InputEvent::Cancel:
+            blur();
+            return false;
+        case InputEvent::PointerLeave:
+            state_.hovered = state_.pressed = false;
+            return captured_;
+        case InputEvent::MouseMove: {
+            bool in = inside();
+            state_.hovered = in;
+            state_.pressed = captured_ && in;
+            return captured_;
+        }
+        case InputEvent::MouseDown:
+            if (!inside()) { state_.focused = false; return false; }
+            captured_ = state_.hovered = state_.pressed = state_.focused = true;
+            return true;
+        case InputEvent::MouseUp: {
+            if (!captured_) return false;
+            bool in = inside();
+            captured_ = state_.pressed = false;
+            state_.hovered = in;
+            if (in && onClick) onClick();
+            return true;
+        }
+        case InputEvent::KeyDown:
+            if (e.keyCode == KeyCode::Escape && captured_) { captured_ = state_.pressed = false; return true; }
+            if (state_.focused && !captured_ && !e.cmd && !e.ctrl && !e.alt &&
+                (e.ch == ' ' || e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter)) {
+                if (onClick) onClick();
+                return true;
+            }
+            return false;
+        default: return false;
+        }
+    }
+
+    void draw(const ElementContext& ctx, DrawList& out, Vec4 clip = {}) const {
+        Rect r = bounds();
+        if (r.w <= 0 || r.h <= 0) return;
+        auto s = state_;
+        if (!ctx.windowActive) s.focused = s.pressed = false;
+        auto tc = themeFor(ctx);
+        Vec4 idle = emphasized ? tc.accentBlue : (ctx.darkMode ? Vec4::rgba(1, 1, 1, .14f) : Vec4::rgba(0, 0, 0, .065f));
+        Vec4 fg = emphasized ? Vec4::hex(0xffffff) : tc.textPrimary;
+        auto cfg = config;
+        if (emphasized) {
+            if (!cfg.pressedColor) cfg.pressedColor = tc.accentBlueClicked;
+            if (!cfg.borderColor) cfg.borderColor = Vec4{};
+            cfg.borderWidth = 0.f;
+        }
+        drawPushButton(ctx, out, r, label, idle, fg, clip, overlay, cfg.cornerRadius, &cfg, s);
+    }
+};
+
+// Stateful macOS checkbox with optional tick/untick transition animation (`config.animate`).
+class Checkbox {
+    ControlState state_;
+    bool captured_ = false;
+    bool checked_ = false;
+    float anim_ = 0.f;
+  public:
+    Rect frame{};
+    std::string label;
+    CheckboxRadioConfig config;
+    bool overlay = false;
+    bool mixed = false;
+    std::function<void(bool)> onChange;
+
+    bool checked() const { return checked_; }
+    float animationProgress() const { return anim_; }
+    void setChecked(bool v, bool snap = false) {
+        checked_ = v;
+        if (snap || !config.animate) anim_ = (checked_ || mixed) ? 1.f : 0.f;
+    }
+    void tick(float dt) {
+        stepCheckboxAnim(anim_, checked_ || mixed, dt, config.animationDuration, config.animate);
+    }
+    ControlState state() const { return state_; }
+    void setEnabled(bool enabled) {
+        state_.enabled = enabled;
+        if (!enabled) captured_ = state_.hovered = state_.pressed = state_.focused = false;
+    }
+    bool input(const InputEvent& e) {
+        if (!state_.enabled) return false;
+        auto inside = [&] { return frame.w > 0 && frame.h > 0 && frame.contains({e.x, e.y}); };
+        switch (e.type) {
+        case InputEvent::FocusLost:
+        case InputEvent::Cancel:
+            captured_ = state_.hovered = state_.pressed = state_.focused = false;
+            return false;
+        case InputEvent::MouseMove: {
+            bool in = inside();
+            state_.hovered = in;
+            state_.pressed = captured_ && in;
+            return captured_;
+        }
+        case InputEvent::MouseDown:
+            if (!inside()) { state_.focused = false; return false; }
+            captured_ = state_.hovered = state_.pressed = state_.focused = true;
+            return true;
+        case InputEvent::MouseUp: {
+            if (!captured_) return false;
+            bool in = inside();
+            captured_ = state_.pressed = false;
+            state_.hovered = in;
+            if (in) {
+                mixed = false;
+                checked_ = !checked_;
+                if (!config.animate) anim_ = checked_ ? 1.f : 0.f;
+                if (onChange) onChange(checked_);
+            }
+            return true;
+        }
+        default: return false;
+        }
+    }
+    void draw(const ElementContext& ctx, DrawList& out, Vec4 clip = {}) const {
+        if (frame.w <= 0 || frame.h <= 0) return;
+        float t = config.animate ? (anim_ * anim_ * (3.f - 2.f * anim_)) : ((checked_ || mixed) ? 1.f : 0.f);
+        auto tc = themeFor(ctx);
+        drawCheckbox(ctx, out, tc, frame.x, frame.y + (frame.h - config.size) * .5f, checked_, label, clip,
+                     &config, state_, mixed, overlay, t);
     }
 };
 } // namespace lg

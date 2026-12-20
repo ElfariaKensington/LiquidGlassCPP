@@ -140,6 +140,71 @@ struct TextUniformsGPU {
     float viewportH;
 };
 
+struct SharedTextAtlas {
+    static constexpr int kAtlasSize = 4096;
+    id<MTLTexture> texture = nil;
+    int penX = 2;
+    int penY = 2;
+    int rowH = 0;
+    std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> cache;
+
+    void allocateTexture(id<MTLDevice> device) {
+        MTLTextureDescriptor* ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                                      width:kAtlasSize
+                                                                                     height:kAtlasSize
+                                                                                  mipmapped:NO];
+        ad.usage = MTLTextureUsageShaderRead;
+        ad.storageMode = MTLStorageModeShared;
+        texture = [device newTextureWithDescriptor:ad];
+        penX = 2;
+        penY = 2;
+        rowH = 0;
+        cache.clear();
+    }
+};
+
+struct ImageTexture { id<MTLTexture> value = nil; };
+
+struct SharedMetalState {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLRenderPipelineState> pipeBackdrop = nil;
+    id<MTLRenderPipelineState> pipeKawaseDown = nil;
+    id<MTLRenderPipelineState> pipeKawaseUp = nil;
+    id<MTLRenderPipelineState> pipePopupSource = nil;
+    id<MTLRenderPipelineState> pipeGlass = nil;
+    id<MTLRenderPipelineState> pipeImage = nil;
+    id<MTLRenderPipelineState> pipeUIRect = nil;
+    id<MTLRenderPipelineState> pipeBlit = nil;
+    id<MTLRenderPipelineState> pipeColorText = nil;
+    id<MTLRenderPipelineState> pipeText = nil;
+    std::unordered_map<int, std::unique_ptr<SharedTextAtlas>> textAtlases;
+    std::unordered_map<uint64_t, NSFont*> fontCache;
+    detail::ImageCache<ImageTexture> imageCache;
+    bool initialized = false;
+
+    SharedTextAtlas& atlasForScale(float scale) {
+        int key = std::max(50, (int)std::round(scale * 100.0f));
+        auto& ptr = textAtlases[key];
+        if (!ptr) {
+            ptr = std::make_unique<SharedTextAtlas>();
+            ptr->allocateTexture(device);
+        }
+        return *ptr;
+    }
+
+    NSFont* fontFor(int size10, uint8_t weight, NSFontWeight nsWeight) {
+        uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
+        auto it = fontCache.find(key);
+        if (it != fontCache.end()) return it->second;
+        NSFont* f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
+        if (f) fontCache.emplace(key, f);
+        return f;
+    }
+};
+
+static SharedMetalState& sharedMetalState();
+
 struct MetalRenderer::Impl {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
@@ -165,13 +230,8 @@ struct MetalRenderer::Impl {
     BlurTargets sceneBlur{}, popupBlur{};
     id<MTLTexture> popupSource = nil;
 
-    // Dynamic 2x Retina CoreText atlas
-    static constexpr int kAtlasSize = 2048;
-    id<MTLTexture> textAtlas = nil;
-    int atlasPenX = 2;
-    int atlasPenY = 2;
-    int atlasRowH = 0;
-    std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
+    // Shared CoreText atlas pointer (keyed by backing scale in SharedMetalState)
+    SharedTextAtlas* atlas = nullptr;
 
     int pixelW = 0;
     int pixelH = 0;
@@ -209,9 +269,13 @@ struct MetalRenderer::Impl {
     }
 
     const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight, uint8_t toolbarCoverage = 0) {
-        TextRunKey key{text, (int)std::round(sizePt * 10.0f), (uint8_t)weight, toolbarCoverage};
-        auto it = textCache.find(key);
-        if (it != textCache.end()) return it->second;
+        auto& shared = sharedMetalState();
+        if (!atlas) atlas = &shared.atlasForScale(scale);
+        constexpr int kAtlasSize = SharedTextAtlas::kAtlasSize;
+        int size10 = (int)std::round(sizePt * 10.0f);
+        TextRunKey key{text, size10, (uint8_t)weight, toolbarCoverage};
+        auto it = atlas->cache.find(key);
+        if (it != atlas->cache.end()) return it->second;
 
         NSFontWeight nsWeight = NSFontWeightRegular;
         switch (weight) {
@@ -254,26 +318,26 @@ struct MetalRenderer::Impl {
                     sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, wPx, hPx);
                 }
             }
-            if (atlasPenX + wPx + 2 >= kAtlasSize) { atlasPenX = 2; atlasPenY += atlasRowH + 2; atlasRowH = 0; }
-            if (atlasPenY + hPx + 2 >= kAtlasSize) { textCache.clear(); atlasPenX = 2; atlasPenY = 2; atlasRowH = 0; }
+            if (atlas->penX + wPx + 2 >= kAtlasSize) { atlas->penX = 2; atlas->penY += atlas->rowH + 2; atlas->rowH = 0; }
+            if (atlas->penY + hPx + 2 >= kAtlasSize) { atlas->allocateTexture(device); }
 
-            [textAtlas replaceRegion:MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx) mipmapLevel:0 withBytes:alpha.data() bytesPerRow:wPx];
+            [atlas->texture replaceRegion:MTLRegionMake2D(atlas->penX, atlas->penY, wPx, hPx) mipmapLevel:0 withBytes:alpha.data() bytesPerRow:wPx];
 
             CachedTextRun run{};
-            run.u0 = (float)atlasPenX / kAtlasSize;
-            run.v0 = (float)atlasPenY / kAtlasSize;
-            run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
-            run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
+            run.u0 = (float)atlas->penX / kAtlasSize;
+            run.v0 = (float)atlas->penY / kAtlasSize;
+            run.u1 = (float)(atlas->penX + wPx) / kAtlasSize;
+            run.v1 = (float)(atlas->penY + hPx) / kAtlasSize;
             run.wPt = wPx / scale;
             run.hPt = hPx / scale;
             run.baselineOffsetPt = run.hPt * 0.5f;
-            atlasPenX += wPx + 2;
-            atlasRowH = std::max(atlasRowH, hPx);
-            auto [insIt, _] = textCache.emplace(std::move(key), run);
+            atlas->penX += wPx + 2;
+            atlas->rowH = std::max(atlas->rowH, hPx);
+            auto [insIt, _] = atlas->cache.emplace(std::move(key), run);
             return insIt->second;
         }
 
-        NSFont* font = [NSFont systemFontOfSize:sizePt weight:nsWeight];
+        NSFont* font = shared.fontFor(size10, (uint8_t)weight, nsWeight);
         NSString* str = [NSString stringWithUTF8String:text.c_str()];
         if (!str) str = @"";
         NSDictionary* attrs = @{
@@ -296,17 +360,14 @@ struct MetalRenderer::Impl {
         wPx = std::min(wPx, kAtlasSize - 4);
         hPx = std::min(hPx, kAtlasSize - 4);
 
-        if (atlasPenX + wPx + 2 >= kAtlasSize) {
-            atlasPenX = 2;
-            atlasPenY += atlasRowH + 2;
-            atlasRowH = 0;
+        if (atlas->penX + wPx + 2 >= kAtlasSize) {
+            atlas->penX = 2;
+            atlas->penY += atlas->rowH + 2;
+            atlas->rowH = 0;
         }
-        if (atlasPenY + hPx + 2 >= kAtlasSize) {
-            // Reset atlas if full
-            textCache.clear();
-            atlasPenX = 2;
-            atlasPenY = 2;
-            atlasRowH = 0;
+        if (atlas->penY + hPx + 2 >= kAtlasSize) {
+            // Allocate a fresh atlas texture so in-flight GPU work never reads overwritten glyphs.
+            atlas->allocateTexture(device);
         }
 
         CFArrayRef runs = CTLineGetGlyphRuns(line);
@@ -344,9 +405,9 @@ struct MetalRenderer::Impl {
             run.wPt = wPx / scale;
             run.hPt = hPx / scale;
             // Charge these lines against the same pixel budget as mask runs.
-            atlasPenX += wPx + 2;
-            atlasRowH = std::max(atlasRowH, hPx);
-            return textCache.emplace(std::move(key), run).first->second;
+            atlas->penX += wPx + 2;
+            atlas->rowH = std::max(atlas->rowH, hPx);
+            return atlas->cache.emplace(std::move(key), run).first->second;
         }
         std::vector<uint8_t> pixels((size_t)wPx * hPx, 0);
         CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
@@ -364,22 +425,22 @@ struct MetalRenderer::Impl {
         CGColorSpaceRelease(gray);
         CFRelease(line);
 
-        MTLRegion region = MTLRegionMake2D(atlasPenX, atlasPenY, wPx, hPx);
-        [textAtlas replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:wPx];
+        MTLRegion region = MTLRegionMake2D(atlas->penX, atlas->penY, wPx, hPx);
+        [atlas->texture replaceRegion:region mipmapLevel:0 withBytes:pixels.data() bytesPerRow:wPx];
 
         CachedTextRun run{};
-        run.u0 = (float)atlasPenX / kAtlasSize;
-        run.v0 = (float)atlasPenY / kAtlasSize;
-        run.u1 = (float)(atlasPenX + wPx) / kAtlasSize;
-        run.v1 = (float)(atlasPenY + hPx) / kAtlasSize;
+        run.u0 = (float)atlas->penX / kAtlasSize;
+        run.v0 = (float)atlas->penY / kAtlasSize;
+        run.u1 = (float)(atlas->penX + wPx) / kAtlasSize;
+        run.v1 = (float)(atlas->penY + hPx) / kAtlasSize;
         run.wPt = wPx / scale;
         run.hPt = hPx / scale;
         run.baselineOffsetPt = (float)(ascent + padPt);
 
-        atlasPenX += wPx + 2;
-        atlasRowH = std::max(atlasRowH, hPx);
+        atlas->penX += wPx + 2;
+        atlas->rowH = std::max(atlas->rowH, hPx);
 
-        auto [insIt, _] = textCache.emplace(std::move(key), run);
+        auto [insIt, _] = atlas->cache.emplace(std::move(key), run);
         return insIt->second;
     }
 
@@ -451,7 +512,7 @@ struct MetalRenderer::Impl {
                 [enc setScissorRect:full];
             }
 
-            id<MTLTexture> source = run.colorLine ?: textAtlas;
+            id<MTLTexture> source = run.colorLine ?: atlas->texture;
             if (bound != source) {
                 [enc setRenderPipelineState:run.colorLine ? pipeColorText : pipeText];
                 [enc setVertexBytes:&tu length:sizeof(tu) atIndex:1];
@@ -491,13 +552,11 @@ struct MetalRenderer::Impl {
     }
 
     id<MTLRenderPipelineState> pipeImage = nil;
-    struct ImageTexture { id<MTLTexture> value = nil; };
-    detail::ImageCache<ImageTexture> imageCache;
 
     void drawImage(id<MTLRenderCommandEncoder> enc, const Image& image, const detail::ImageUniforms& u) {
         auto r = u.frame;
         if (!setScissorBounds(enc,r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
-        auto texture = imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
+        auto texture = sharedMetalState().imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
             // A previous command buffer may still be sampling the old revision.
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                            width:data.width height:data.height mipmapped:NO];
@@ -646,29 +705,13 @@ struct MetalRenderer::Impl {
 MetalRenderer::MetalRenderer() : impl_(new Impl()) {}
 MetalRenderer::~MetalRenderer() { delete impl_; }
 
-bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
-    impl_->device = MTLCreateSystemDefaultDevice();
-    if (!impl_->device) return false;
-    impl_->queue = [impl_->device newCommandQueue];
-    impl_->layer = (__bridge CAMetalLayer*)caMetalLayer;
-    impl_->layer.device = impl_->device;
-    impl_->layer.pixelFormat = MTLPixelFormatRGBA16Float;
-    impl_->layer.wantsExtendedDynamicRangeContent = YES;
-    if (CGColorSpaceRef extCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)) {
-        impl_->layer.colorspace = extCS;
-        CGColorSpaceRelease(extCS);
-    }
-    impl_->layer.maximumDrawableCount = 3;
-    impl_->layer.displaySyncEnabled = YES;
-    impl_->layer.framebufferOnly = NO; // allows clean readback for metrology captures
-    if (scaleFactor != impl_->scale) {
-        impl_->textCache.clear();
-        impl_->atlasPenX = impl_->atlasPenY = 2;
-        impl_->atlasRowH = 0;
-    }
-    impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
+static SharedMetalState& sharedMetalState() {
+    static SharedMetalState s;
+    if (s.initialized) return s;
+    s.device = MTLCreateSystemDefaultDevice();
+    if (!s.device) return s;
+    s.queue = [s.device newCommandQueue];
 
-    // Load shaders.metal from app bundle Resources, alongside executable, or repo src/
     NSString* execDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
     NSString* bundleRes = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metal"];
     NSMutableArray<NSString*>* candidates = [NSMutableArray array];
@@ -689,14 +732,14 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     }
     if (!src) {
         fprintf(stderr, "Failed to find shaders.metal\n");
-        return false;
+        return s;
     }
 
     NSError* err = nil;
-    id<MTLLibrary> lib = [impl_->device newLibraryWithSource:src options:nil error:&err];
+    id<MTLLibrary> lib = [s.device newLibraryWithSource:src options:nil error:&err];
     if (!lib) {
         fprintf(stderr, "Metal shader compile error: %s\n", [[err localizedDescription] UTF8String]);
-        return false;
+        return s;
     }
 
     auto makePipe = [&](NSString* vfn, NSString* ffn, bool alphaBlend, MTLVertexDescriptor* vdesc = nil) -> id<MTLRenderPipelineState> {
@@ -715,32 +758,31 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
             d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         }
         NSError* pe = nil;
-        id<MTLRenderPipelineState> p = [impl_->device newRenderPipelineStateWithDescriptor:d error:&pe];
+        id<MTLRenderPipelineState> p = [s.device newRenderPipelineStateWithDescriptor:d error:&pe];
         if (!p) fprintf(stderr, "Pipeline error (%s): %s\n", [ffn UTF8String], [[pe localizedDescription] UTF8String]);
         return p;
     };
 
-    impl_->pipeBackdrop   = makePipe(@"fullscreen_vert", @"backdrop_frag", false);
-    impl_->pipeKawaseDown = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
-    impl_->pipeKawaseUp   = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
-    impl_->pipePopupSource = makePipe(@"fullscreen_vert", @"popup_source_frag", false);
-    impl_->pipeGlass      = makePipe(@"fullscreen_vert", @"glass_frag", true);
-    impl_->pipeImage      = makePipe(@"fullscreen_vert", @"image_frag", true);
-    impl_->pipeUIRect     = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
+    s.pipeBackdrop    = makePipe(@"fullscreen_vert", @"backdrop_frag", false);
+    s.pipeKawaseDown  = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
+    s.pipeKawaseUp    = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
+    s.pipePopupSource = makePipe(@"fullscreen_vert", @"popup_source_frag", false);
+    s.pipeGlass       = makePipe(@"fullscreen_vert", @"glass_frag", true);
+    s.pipeImage       = makePipe(@"fullscreen_vert", @"image_frag", true);
+    s.pipeUIRect      = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
 
-    // Simple passthrough blit using kawase_down with offset 0? Better: tiny inline blit shader
     NSString* blitSrc =
         @"#include <metal_stdlib>\nusing namespace metal;\n"
          "struct Out { float4 pos [[position]]; float2 uv; };\n"
          "vertex Out bvert(uint id [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; Out o; o.pos=float4(p[id],0,1); o.uv=float2(p[id].x*0.5+0.5,0.5-p[id].y*0.5); return o; }\n"
          "fragment float4 bfrag(Out in [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return t.sample(s, in.uv); }\n";
-    id<MTLLibrary> blitLib = [impl_->device newLibraryWithSource:blitSrc options:nil error:nil];
+    id<MTLLibrary> blitLib = [s.device newLibraryWithSource:blitSrc options:nil error:nil];
     {
         MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
         d.vertexFunction = [blitLib newFunctionWithName:@"bvert"];
         d.fragmentFunction = [blitLib newFunctionWithName:@"bfrag"];
         d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-        impl_->pipeBlit = [impl_->device newRenderPipelineStateWithDescriptor:d error:nil];
+        s.pipeBlit = [s.device newRenderPipelineStateWithDescriptor:d error:nil];
     }
 
     MTLVertexDescriptor* tvd = [[MTLVertexDescriptor alloc] init];
@@ -754,27 +796,53 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     tvd.attributes[2].offset = 16;
     tvd.attributes[2].bufferIndex = 0;
     tvd.layouts[0].stride = sizeof(TextVertexGPU);
-    impl_->pipeColorText = makePipe(@"text_vert", @"color_text_frag", true, tvd);
-    impl_->pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
+    s.pipeColorText = makePipe(@"text_vert", @"color_text_frag", true, tvd);
+    s.pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
 
-    MTLTextureDescriptor* ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-                                                                                  width:Impl::kAtlasSize
-                                                                                 height:Impl::kAtlasSize
-                                                                              mipmapped:NO];
-    ad.usage = MTLTextureUsageShaderRead;
-    ad.storageMode = MTLStorageModeShared;
-    impl_->textAtlas = [impl_->device newTextureWithDescriptor:ad];
+    s.initialized = s.pipeBackdrop && s.pipePopupSource && s.pipeGlass && s.pipeImage &&
+                    s.pipeUIRect && s.pipeText && s.pipeColorText;
+    return s;
+}
+
+bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
+    auto& shared = sharedMetalState();
+    if (!shared.initialized || !shared.device) return false;
+    impl_->device = shared.device;
+    impl_->queue = shared.queue;
+    impl_->layer = (__bridge CAMetalLayer*)caMetalLayer;
+    impl_->layer.device = impl_->device;
+    impl_->layer.pixelFormat = MTLPixelFormatRGBA16Float;
+    impl_->layer.wantsExtendedDynamicRangeContent = YES;
+    if (CGColorSpaceRef extCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)) {
+        impl_->layer.colorspace = extCS;
+        CGColorSpaceRelease(extCS);
+    }
+    impl_->layer.maximumDrawableCount = 3;
+    impl_->layer.displaySyncEnabled = YES;
+    impl_->layer.framebufferOnly = NO; // allows clean readback for metrology captures
+    impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
+    impl_->atlas = &shared.atlasForScale(impl_->scale);
+
+    impl_->pipeBackdrop    = shared.pipeBackdrop;
+    impl_->pipeKawaseDown  = shared.pipeKawaseDown;
+    impl_->pipeKawaseUp    = shared.pipeKawaseUp;
+    impl_->pipePopupSource = shared.pipePopupSource;
+    impl_->pipeGlass       = shared.pipeGlass;
+    impl_->pipeImage       = shared.pipeImage;
+    impl_->pipeUIRect      = shared.pipeUIRect;
+    impl_->pipeBlit        = shared.pipeBlit;
+    impl_->pipeColorText   = shared.pipeColorText;
+    impl_->pipeText        = shared.pipeText;
 
     return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
-    if (scaleFactor != impl_->scale) {
-        impl_->textCache.clear();
-        impl_->atlasPenX = impl_->atlasPenY = 2;
-        impl_->atlasRowH = 0;
+    float nextScale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
+    if (nextScale != impl_->scale || !impl_->atlas) {
+        impl_->scale = nextScale;
+        impl_->atlas = &sharedMetalState().atlasForScale(impl_->scale);
     }
-    impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
     impl_->layer.drawableSize = CGSizeMake(pixelW, pixelH);
     impl_->rebuildTargets(pixelW, pixelH);
 }
@@ -918,7 +986,7 @@ void MetalRenderer::render(const DrawList& list) {
 bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
-    impl_->imageCache.prune();
+    sharedMetalState().imageCache.prune();
     @autoreleasepool {
         if (!impl_->sceneTex) return false;
         id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];

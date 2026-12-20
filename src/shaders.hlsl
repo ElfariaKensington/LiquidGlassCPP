@@ -215,12 +215,17 @@ float evalGlassGroupSDF(float2 pt) {
         if (s.radius < -0.5) {
             float hw = s.hx * sx;
             float hh = s.hy * sy;
-            float2 q = float2(abs(p.x), p.y);
-            float h = clamp((q.y + hh) / max(1.0, 2.0 * hh), 0.0, 1.0);
-            float sideDist = (q.x - hw * h) / sqrt(1.0 + (hw / max(1.0, 2.0 * hh)) * (hw / max(1.0, 2.0 * hh)));
-            float topDist  = -q.y - hh;
-            float botDist  = q.y - hh;
-            di = max(max(sideDist, topDist), botDist) - 1.5;
+            float2 q = float2(abs(p.x), s.radius < -1.5 ? -p.y : p.y);
+            float2 a = float2(0.0, -hh * 0.5);
+            float2 b = float2(hw, hh * 0.5);
+            float2 e = b - a;
+            float2 pa = q - a;
+            float t = clamp(dot(pa, e) / max(1e-4, dot(e, e)), 0.0, 1.0);
+            float dEdge = length(pa - e * t);
+            float side = pa.x * e.y - pa.y * e.x;
+            float dBase = q.y - hh * 0.5;
+            float raw = (side < 0.0 && dBase < 0.0) ? -min(dEdge, -dBase) : (dBase > 0.0 && q.x < hw ? dBase : dEdge);
+            di = raw - min(4.0, hh * 0.42);
         } else {
             float2 b = float2(s.hx * sx, s.hy * sy);
             float r  = min(s.radius * min(sx, sy), min(b.x, b.y));
@@ -267,14 +272,22 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     }
 
     if (refractionHeight < 0.5 && shapeCount == 1u) {
+        float xMin = shapes[0].cx - shapes[0].hx;
+        float xMax = shapes[0].cx + shapes[0].hx;
+        float yTop = shapes[0].cy - shapes[0].hy;
         float yBot = shapes[0].cy + shapes[0].hy;
-        float topFade = smoothstep(yBot, yBot - 6.0, pt.y);
+        if (pt.x < xMin || pt.x > xMax || pt.y < yTop || pt.y > yBot) discard;
+        float edgeH = max(6.0, shapes[0].radius);
+        float solidEnd = max(yTop, yBot - edgeH);
+        float u = saturate((pt.y - solidEnd) / max(1.0, yBot - solidEnd));
+        float topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
         if (topFade < 0.002) discard;
-        float3 bCol = sampleDualBlur(inp.uv, blurMix);
-        bCol = adjustSaturation(bCol, saturation);
-        bCol = bCol * (faceWhite - faceBlack) + faceBlack;
-        bCol = lerp(bCol, fillColor.rgb, fillColor.a);
-        return float4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - transparency));
+        float effBlur = blurMix * topFade;
+        float3 bCol = sampleDualBlur(inp.uv, effBlur);
+        bCol = adjustSaturation(bCol, lerp(1.0, saturation, topFade));
+        bCol = lerp(bCol, bCol * (faceWhite - faceBlack) + faceBlack, topFade);
+        bCol = lerp(bCol, fillColor.rgb, fillColor.a * topFade);
+        return float4(saturate(bCol), topFade * (1.0 - transparency));
     }
 
     float d = evalGlassGroupSDF(pt);
@@ -333,8 +346,8 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             contactWidth = 0.50;
         }
         if ((menu || popover) && contactAlpha > 0.001) {
-            contactAlpha = 0.09 + 0.19 * capWeight;
-            contactWidth = 0.50;
+            contactAlpha = 0.12 + 0.16 * capWeight;
+            contactWidth = 0.55;
         }
         if (contactAlpha > 0.001) {
             float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
@@ -565,7 +578,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     );
 
     if (controlPill) spec *= 1.0 - n.x * n.x;
-    if ((popover || menu) && !dark) spec *= abs(n.y);
+    if ((popover || menu) && !dark) spec *= (0.48 + 0.52 * abs(n.y));
     float pressShineGain = clamp(hdrPressShine / 0.25, 0.0, 1.35);
     float hoverShineGain = clamp(hdrHoverShine / 0.20, 0.0, 1.35);
     float pressMask = (shapeCount > 1u)

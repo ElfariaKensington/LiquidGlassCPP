@@ -607,4 +607,57 @@ int main() {
         popupList.clear();
         assert(popupList.popupFrame.w == 0.0f && !popupList.popupIgnoresMouse);
     }
+
+    // Native fullscreen & drag-and-drop contract
+    {
+        struct DragFsHost : Host {
+            int fsChanges = 0;
+            bool lastFs = false;
+            int dragEnters = 0, dragUpdates = 0, dragExits = 0, dragDrops = 0;
+            DragData lastDrop{};
+            void onWindowFullscreenChanged(bool fs) override { ++fsChanges; lastFs = fs; }
+            uint32_t onDragEntered(const DragEvent&, const DragData&) override { ++dragEnters; return DragOperation::Copy; }
+            uint32_t onDragUpdated(const DragEvent&, const DragData&) override { ++dragUpdates; return DragOperation::Copy; }
+            void onDragExited() override { ++dragExits; }
+            bool onDragPerformed(const DragEvent&, const DragData& d) override { ++dragDrops; lastDrop = d; return true; }
+        } dfHost;
+
+        assert(!dfHost.isWindowFullscreen());
+        assert(!dfHost.setWindowFullscreen(true)); // detached
+        bool backendFs = false;
+        detail::WindowAccess::attachFullscreen(dfHost, [&](bool fs) {
+            backendFs = fs;
+            detail::WindowAccess::updateFullscreen(dfHost, fs);
+            return true;
+        });
+        assert(dfHost.setWindowFullscreen(true) && backendFs && dfHost.isWindowFullscreen() && dfHost.fsChanges == 1 && dfHost.lastFs);
+        detail::WindowAccess::updateFullscreen(dfHost, true); // duplicate ignored
+        assert(dfHost.fsChanges == 1);
+        assert(dfHost.setWindowFullscreen(false) && !backendFs && !dfHost.isWindowFullscreen() && dfHost.fsChanges == 2 && !dfHost.lastFs);
+
+        DragData payload;
+        payload.filePaths.push_back("/tmp/example.png");
+        payload.isFile = true;
+        DragEvent de{};
+        de.x = 120; de.y = 240; de.allowedOps = DragOperation::Copy;
+        assert(dfHost.onDragEntered(de, payload) == DragOperation::Copy && dfHost.dragEnters == 1);
+        assert(dfHost.onDragUpdated(de, payload) == DragOperation::Copy && dfHost.dragUpdates == 1);
+        assert(dfHost.onDragPerformed(de, payload) && dfHost.dragDrops == 1 && dfHost.lastDrop.filePaths.size() == 1);
+        dfHost.onDragExited();
+        assert(dfHost.dragExits == 1);
+
+        assert(!dfHost.startDragSession(payload, DragOperation::Copy)); // detached
+        uint32_t endedOp = DragOperation::None;
+        detail::WindowAccess::attachDragSource(dfHost, [&](const DragData& d, uint32_t ops, const Image*, Vec2, DragSourceCompletion done) {
+            assert(d.isFile && ops == DragOperation::Copy);
+            if (done) done(DragOperation::Copy);
+            return true;
+        });
+        assert(dfHost.startDragSession(payload, DragOperation::Copy, nullptr, {}, [&](uint32_t op) { endedOp = op; }));
+        assert(endedOp == DragOperation::Copy);
+
+        detail::WindowAccess::detach(dfHost);
+        assert(!dfHost.setWindowFullscreen(true) && !dfHost.isWindowFullscreen());
+        assert(!dfHost.startDragSession(payload, DragOperation::Copy));
+    }
 }
