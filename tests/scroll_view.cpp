@@ -115,6 +115,26 @@ static void pull() {
     v.tick(1);
     assert(v.offset().y==y);
 }
+static void bounceFittedContent() {
+    auto v=view();
+    using P=ScrollPhase;
+    v.contentSize={v.frame.w,v.frame.h};
+    v.elastic=true;
+    v.alwaysBounceVertical=true;
+    assert(v.maxOffset().y==0);
+    assert(v.input(wheel(100,P::Began)));
+    assert(v.offset().y==0 && v.visualOffset().y<0);
+    assert(v.input(wheel(0,P::Ended)));
+    v.tick(1);
+    assert(v.visualOffset().y==0);
+    assert(v.input(wheel(-100,P::Began)));
+    assert(v.offset().y==0 && v.visualOffset().y>0);
+    assert(v.input(wheel(0,P::Cancelled)));
+    v.tick(1);
+    assert(v.visualOffset().y==0);
+    v.alwaysBounceVertical=false;
+    assert(!v.input(wheel(100,P::Began)));
+}
 static void mixed() {
     auto v=view();
     DrawList out;
@@ -150,5 +170,6 @@ int main() {
     phases();
     bars();
     pull();
+    bounceFittedContent();
     mixed();
 }

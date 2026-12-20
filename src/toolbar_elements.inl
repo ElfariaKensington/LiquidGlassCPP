@@ -1,6 +1,49 @@
 // Included by elements.hpp
 #pragma once
 namespace lg {
+// The page begins at the lower edge of the floating controls. Keep the
+// same origin for drawing, hit testing and browser viewport sizing.
+inline constexpr float toolbarGlassUnderlap = 8.f;
+
+// The display reports linear headroom. The intermediate glass buffer stores
+// extended sRGB, with the host's HDR limit already in that encoding.
+inline float toolbarGlassCeiling(const GlassCmdGPU& cmd, float exposure) {
+    if (cmd.hdrDisplayHeadroom <= 1.02f || cmd.hdrMaxHeadroom <= 1.f) return 1.f;
+    const float linear = std::min(cmd.hdrDisplayHeadroom, exposure);
+    return std::min(cmd.hdrMaxHeadroom, 1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
+}
+
+// Pass the actual chrome bounds. Only the refractive material extends into
+// the page. Frost controls the blur independently of the optical footprint.
+inline void drawToolbarBackdrop(const ElementContext& ctx, DrawList& out, Rect chrome,
+                                bool refractive, float frost, Vec4 tint, float opacity = 1.f) {
+    if (chrome.w <= 0.f || chrome.h <= 0.f || opacity <= .002f) return;
+    const float edge = refractive ? 26.f : 0.f;
+    // The adjustable frost belongs to Liquid Glass. Default has its own
+    // fixed Gaussian radius, independent of the saved Liquid Glass setting.
+    const float radius = clampf(frost, 0.f, 24.f);
+    const float blur = !refractive ? 1.f : radius <= 8.f ? radius / 16.f
+                                                        : .5f + (radius - 8.f) / 32.f;
+    chrome.h += edge;
+    drawScrollEdgeEffect(ctx, out, chrome, edge, tint, blur, opacity);
+    auto& surface = out.glassMain.back();
+    if (refractive) {
+        surface.refractionAmount = 2.25f;
+        surface.dispersion = 0.f;
+        surface.saturation = 1.98f;
+        // Reference toolbar white is 244 nits over a 203-nit page.
+        surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.20f);
+    } else {
+        surface.toolbarSurface = 1;
+        surface.saturation = 1.f;
+        surface.hdrMaxHeadroom = 1.f;
+        surface.hdrDisplayHeadroom = 1.f;
+        surface.hdrRestingExposure = 1.f;
+        surface.hdrHoverShine = 0.f;
+        surface.hdrPressShine = 0.f;
+    }
+}
+
 // The host can paint a favicon or extension icon in uiMainRects / text tier 1.
 // The final argument is the current opacity, including inactive-window fading.
 using ToolbarArtwork = std::function<void(const ElementContext &, DrawList &, Rect, float)>;
@@ -111,7 +154,14 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     auto glass = makeGlassCmd(toolbarGlassContext(c), frame.inset(.5f, 0), frame.h / 2,
                               glassStyle.variant.value_or(GlassVariant::ControlPill), {}, {}, hover, lift, 0, 1,
                               scale, 1 + 2 * lift / frame.h);
-    if (c.darkMode && c.blackBackdrop) {
+    if (c.frostedToolbar && c.darkMode) {
+        glass.toolbarSurface = 1;
+        glass.fillColor = Vec4::hex(0xffffff, .075f);
+        glass.bleedAmount = 0.f;
+        glass.rimHighlightAmount = .10f * c.optRim;
+        glass.shadowAlpha = .09f * c.optShadow;
+        if (c.custom) applyGlassOverride(glass, c.custom->globalGlass);
+    } else if (c.darkMode && c.blackBackdrop) {
         glass.toolbarSurface = 1;
         glass.faceBlack = .085f;
         glass.fillColor = Vec4::hex(0x484848, .22f);
@@ -139,10 +189,11 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     else {
         // Inactive toolbar groups flatten into neutral material. Keep a thin
         // perimeter and allow the window backdrop to show through.
-        const bool black = c.darkMode && c.blackBackdrop;
+        const bool black = c.darkMode && c.blackBackdrop && !c.frostedToolbar;
         Vec4 face = black        ? Vec4::hex(0x141414)
                     : c.darkMode ? Vec4::hex(0x454549, .65f)
                                  : Vec4::hex(0xdfdfdf, .47f);
+        if (c.frostedToolbar && c.darkMode) face = Vec4::hex(0xffffff, .085f);
         out.uiMainRects.push_back(makeRectCmd(c, frame.inset(.25f), frame.h / 2 - .25f, face,
                                               toolbarInk(c, black        ? 0.f
                                                             : c.darkMode ? .07f

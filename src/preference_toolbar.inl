@@ -202,7 +202,7 @@ public:
             Vec4 clip{r.x,r.y,r.w,r.h};
             float lift = (state.pressed || released_ == slot.id) && interactive ? clampf(press_.value,0,1) : 0;
             if (state.selected || state.pressed) {
-                auto variant = ctx.windowActive ? style.selectionGlass.variant.value_or(GlassVariant::ControlPill) : GlassVariant::Inactive;
+                auto variant = style.selectionGlass.variant.value_or(GlassVariant::ControlPill);
                 auto glass = makeGlassCmd(ctx, r, radius, variant, {}, {}, state.hovered ? .4f : 0, lift);
                 // A preferences selection is a shallow inset material. Its
                 // fine rim remains visible over both light and dark sheets.

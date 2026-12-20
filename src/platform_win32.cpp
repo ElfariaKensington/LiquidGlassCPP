@@ -1831,6 +1831,9 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     wcex.style = CS_HREDRAW | CS_VREDRAW;
     wcex.lpfnWndProc = glassWndProc;
     wcex.hInstance = hInst;
+    wcex.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    wcex.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                                 GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     wcex.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wcex.lpszClassName = L"LiquidGlassCPPWindowClass";
     RegisterClassExW(&wcex);

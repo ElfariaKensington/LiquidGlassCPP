@@ -26,8 +26,9 @@ class PopUpButton {
 
     Rect frame{};
     PushButtonConfig config;
+    std::optional<GlassStyleOverride> glassStyle;
     std::string placeholder = "Choose", indicator = "sf:chevron.up.chevron.down";
-    float menuWidth = 0, menuGap = 3; // Zero width auto-fits items (and >= button width when pullsDown).
+    float menuWidth = 0, menuGap = 3; // Zero width auto-fits items and is at least the button width.
     bool pullsDown = false; // false = macOS NSPopUpButton (opens over button aligned to checked item); true = pull-down below/above button.
     bool prefersAbove = false, overlay = false;
     ControlPainter drawBackground, drawLabel, drawIndicator;
@@ -124,8 +125,15 @@ class PopUpButton {
         if (isOpen() && !pullsDown) s.focused = false;
         auto theme = themeFor(ctx);
         if (drawBackground) drawBackground(ctx, out, r, s);
-        else drawPushButton(ctx, out, r, {}, s.pressed ? theme.borderedClicked : theme.borderedIdle,
-                            theme.textPrimary, {}, overlay, config.cornerRadius, &config, s);
+        else if (glassStyle) {
+            GlassEffect effect;
+            effect.style = *glassStyle;
+            if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
+            effect.overlay = overlay;
+            effect.radius = config.cornerRadius;
+            if (!s.enabled) effect.style.opacity = effect.style.opacity.value_or(1.f) * .55f;
+            effect.draw(toolbarGlassContext(ctx), out, r, s);
+        } else drawPopUpButtonBackground(ctx, out, r, &config, s, {}, overlay);
         float pad = clampf(config.padX, 0, r.w * .5f);
         float width = drawIndicator || !indicator.empty() ? std::min(16.f, r.w - pad) : 0;
         Rect arrow{r.right() - pad - width, r.y, width, r.h};
@@ -213,17 +221,17 @@ class PopUpButton {
             float iconLead = baseLead + contextMenu.indent(item);
             bool hasImage = item.imageVisible.value_or(contextMenu.active_.showsImages);
             if (hasImage && (item.artwork || item.reserveIcon || !item.symbol.empty())) {
-                iconLead += 21.0f;
+                iconLead += 17.0f;
             }
             float labelW = renderer
                 ? renderer->measureTextWidth(item.label, fontSize, item.isSectionHeader ? FontWeight::Semibold : FontWeight::Regular)
-                : float(item.label.size()) * fontSize * 0.58f;
-            float extraRight = 18.0f;
+                : float(item.label.size()) * fontSize * 0.50f;
+            float extraRight = 14.0f;
             if (item.shortcut.key || !item.shortcut.label.empty()) {
                 std::string scText = item.shortcut.display();
                 float scW = renderer
                     ? renderer->measureTextWidth(scText, fontSize - 1.0f, FontWeight::Regular)
-                    : float(scText.size()) * (fontSize - 1.0f) * 0.58f;
+                    : float(scText.size()) * (fontSize - 1.0f) * 0.50f;
                 extraRight += 18.0f + scW;
             }
             maxW = std::max(maxW, iconLead + labelW + extraRight);
@@ -257,7 +265,7 @@ class PopUpButton {
                 panel.scroll = 0.0f;
             }
             float y = clampf(r.center().y - (rowCenter - panel.scroll), 0.0f, std::max(0.0f, ctx.vpH - height));
-            float width = clampf(menuWidth > 0 ? menuWidth : naturalW, 1.0f, ctx.vpW);
+            float width = clampf(menuWidth > 0 ? menuWidth : std::max(r.w, naturalW), 1.0f, ctx.vpW);
             float btnLabelX = r.x + clampf(config.padX, 0.0f, r.w * 0.5f);
             float x = clampf(btnLabelX - textLead, 0.0f, std::max(0.0f, ctx.vpW - width));
             panel.frame = {x, y, width, height};

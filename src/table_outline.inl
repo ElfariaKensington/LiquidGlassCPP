@@ -708,10 +708,11 @@ public:
                     customRowBackground(vr.id, rowRect, sel, hov, ctx, dl);
                 } else if (sel) {
                     rects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, selCol));
-                } else if (hov) {
-                    rects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, hovCol));
-                } else if (config.alternatingRowBackgrounds && (idx % 2 == 1)) {
-                    rects.push_back(makeRectCmd(ctx, rowRect, 0.0f, altCol));
+                } else {
+                    if (config.alternatingRowBackgrounds && (idx % 2 == 1))
+                        rects.push_back(makeRectCmd(ctx, rowRect, 0.0f, altCol));
+                    if (hov && hovCol.w > 0.001f)
+                        rects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, hovCol));
                 }
 
                 float cx = body.x;

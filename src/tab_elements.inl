@@ -248,10 +248,36 @@ inline TabLabelLayout layoutTabLabel(Renderer &renderer, Rect r, const std::stri
     return {std::move(label), icon, left, right, titleX, closeX, shared};
 }
 inline void drawTabTrack(const ElementContext &c, DrawList &out, Rect track) {
-    bool dark = c.darkMode;
-    // The active tab samples the track before labels and controls are composited.
-    out.backdropRects.push_back(
-        makeRectCmd(c, track, 18, toolbarInk(c, dark ? (c.blackBackdrop ? .10f : .14f) : .09f)));
+    if (track.w <= 0 || track.h <= 0) return;
+    const auto fill = toolbarInk(c, c.darkMode ? (c.frostedToolbar ? .11f : c.blackBackdrop ? .10f : .14f) : .09f);
+    if (out.glassMain.empty()) {
+        out.backdropRects.push_back(makeRectCmd(c, track, 18, fill));
+        return;
+    }
+    // An existing glass layer (such as the toolbar's scroll-edge blur) must
+    // be composed first. The selected tab then samples the recessed track.
+    auto surface = makeGlassCmd(c, track, 18, GlassVariant::Inactive);
+    surface.refractionHeight = -1.f; // Ordered tab track, below the active capsule.
+    const auto lens = std::find_if(out.glassMain.rbegin(), out.glassMain.rend(), [track](const auto& cmd) {
+        if (cmd.refractionHeight != 0.f || cmd.refractionAmount <= 0.f || cmd.shapeCount != 1) return false;
+        const auto& box = cmd.shapes[0];
+        return box.radius > 0.f && std::abs(box.cx - track.center().x) < box.hx &&
+               std::abs(box.cy - track.center().y) < box.hy;
+    });
+    surface.refractionAmount = 0.f;
+    surface.fillColor = fill;
+    if (lens != out.glassMain.rend()) {
+        surface.refractionAmount = 4.5f * c.optRefract;
+        // The track refracts the already frosted toolbar layer.
+        surface.blurMix = 0.f;
+        surface.fillColor = Vec4::hex(c.darkMode ? 0x363638 : 0xe8e8ea, .60f);
+        surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.50f);
+    }
+    surface.transparency = 0.f;
+    surface.shadowAlpha = 0.f;
+    surface.shadowBlur = 0.f;
+    surface.shadowOffsetY = 0.f;
+    out.glassMain.push_back(surface);
 }
 inline void drawTabDivider(const ElementContext &c, DrawList &out, Vec2 center, float opacity = .15f) {
     out.uiMainRects.push_back(makeRectCmd(c, {center.x - .5f, center.y - 8, 1, 16}, .5f, toolbarInk(c, opacity)));
@@ -272,6 +298,13 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     tab.fillColor = Vec4::hex(black ? 0x1f1f1f : dark ? 0x3a3a3d : 0xffffff, dark ? .80f : .54f);
     // A neutral veil over a saturated backdrop otherwise turns the field gray.
     if (dark && !black) tab.fillColor.w -= .40f * clampf(c.backdropChroma * 3, 0, 1);
+    if (c.frostedToolbar && dark && !lifted) {
+        // Lift the selection over the muted track without black side caps.
+        tab.fillColor = Vec4::hex(0xffffff, .18f);
+        tab.tabContact *= .035f;
+        tab.rimHighlightAmount = .105f * c.optRim;
+        tab.bleedAmount = 0.f;
+    }
     tab.shadowAlpha = (dark ? .08f : .011f) * c.optShadow;
     tab.shadowOffsetY = 3;
     tab.shadowBlur = 6;
@@ -294,10 +327,12 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
 
 inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bool hovered = false,
                            bool editing = false, bool compactHover = false, bool blank = false,
-                           const GlassStyleOverride &style = {}) {
+                           const GlassStyleOverride &style = {}, bool pressed = false,
+                           bool overlay = false, Vec4 clip = {}) {
     bool dark = c.darkMode;
     const bool black = dark && c.blackBackdrop;
     auto fill = dark ? Vec4::hex(black ? 0x141414 : 0x424245) : Vec4::hex(blank ? 0xEBEBEB : 0xEFEFEF);
+    if (c.frostedToolbar && dark) fill = Vec4::hex(0xffffff, .13f);
 
     if (c.windowActive) {
         auto glass = makeTabGlassCmd(c, pill, compactHover ? .14f : 1.f);
@@ -306,19 +341,26 @@ inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bo
             glass.hdrRestingRimStrength = 0.f;
             glass.hdrRestingSheenOpacity = 0.f;
         }
+        const bool interactive = !editing &&
+            (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
+        if (interactive) {
+            glass.hoverAmount = hovered ? 1.f : 0.f;
+            glass.pressAmount = pressed ? 1.f : 0.f;
+        }
+        glass.clipRect = clip;
         applyGlassOverride(glass, style);
-        out.glassMain.push_back(glass);
+        (overlay ? out.glassOverlay : out.glassMain).push_back(glass);
     } else
-        out.uiMainRects.push_back(
-            makeRectCmd(c, pill, 15, fill, black ? Vec4::hex(0, .7f) : toolbarInk(c, .15f), .5f, {}, 0, 0, {}, 9));
+        (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
+            makeRectCmd(c, pill, 15, fill, black && !c.frostedToolbar ? Vec4::hex(0, .7f) : toolbarInk(c, .15f), .5f, {}, 0, 0, clip, 9));
     // The selected surface darkens by six levels at the center on hover.
     // Leave the outer rim exposed as the tab actions appear.
     float hover = hovered ? 1.f : 0.f;
     if (hover > 0 && c.windowActive && !compactHover) {
         for (int j = 1; j <= 4; ++j) {
             float inset = .9f * j;
-            out.uiMainRects.push_back(
-                makeRectCmd(c, pill.inset(inset), 15 - inset, toolbarInk(c, hover * (editing ? .01f : .006f))));
+            (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
+                makeRectCmd(c, pill.inset(inset), 15 - inset, toolbarInk(c, hover * (editing ? .01f : .006f)), {}, 0, {}, 0, 0, clip));
         }
     }
 }

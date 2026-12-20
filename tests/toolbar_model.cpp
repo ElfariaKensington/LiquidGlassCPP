@@ -7,6 +7,83 @@
 
 using namespace lg;
 
+static void toolbarBackdrop() {
+    ElementContext context{};
+    DrawList frame;
+    const Rect chrome{40, 0, 960, 52};
+    drawToolbarBackdrop(context, frame, chrome, false, 24, {});
+    drawToolbarBackdrop(context, frame, chrome, true, 0, {});
+    drawToolbarBackdrop(context, frame, chrome, true, 24, {}, .5f);
+    drawToolbarBackdrop(context, frame, chrome, true, 12, {}, 0.f);
+    assert(frame.glassMain.size() == 3);
+    const auto& standard = frame.glassMain[0];
+    assert(standard.shapes[0].hy == 26 && standard.shapes[0].radius == 0);
+    assert(standard.refractionAmount == 0 && standard.blurMix == 1.f);
+    for (int i : {1, 2}) {
+        const auto& glass = frame.glassMain[i];
+        assert(glass.shapes[0].hy == 39 && glass.shapes[0].radius == 26);
+        assert(glass.refractionAmount == 2.25f && glass.dispersion == 0.f);
+        assert(glass.saturation == 1.98f && glass.hdrMaxHeadroom == 1.f);
+    }
+    assert(frame.glassMain[1].blurMix == 0.f && frame.glassMain[2].blurMix == 1.f);
+    assert(frame.glassMain[2].transparency == .5f);
+    float previous = -1.f;
+    for (int frost = 0; frost <= 24; ++frost) {
+        DrawList list;
+        drawToolbarBackdrop(context, list, chrome, true, float(frost), {});
+        drawTabTrack(context, list, {100, 8, 620, 36});
+        const auto& body = list.glassMain.front();
+        assert(body.blurMix > previous && body.blurMix <= 1.f);
+        assert(body.refractionAmount == 2.25f && body.saturation == 1.98f);
+        assert(list.glassMain.back().blurMix == 0.f);
+        previous = body.blurMix;
+    }
+    for (bool liquid : {false, true}) {
+        DrawList list;
+        drawToolbarBackdrop(context, list, chrome, liquid, 0, {});
+        drawTabTrack(context, list, {100, 8, 620, 36});
+        const auto& track = list.glassMain.back();
+        assert((track.refractionAmount > 0.f) == liquid);
+        assert(track.fillColor.w == (liquid ? .60f : .09f));
+        drawTabTrack(context, list, {100, 100, 620, 36});
+        assert(list.glassMain.back().refractionAmount == 0.f);
+    }
+    {
+        ElementContext dark{};
+        dark.darkMode = true;
+        dark.frostedToolbar = true;
+        const Rect pill{100, 11, 220, 30};
+        const auto selected = makeTabGlassCmd(dark, pill, 1.f);
+        const auto lifted = makeTabGlassCmd(dark, pill, 1.f, true);
+        dark.frostedToolbar = false;
+        const auto liquid = makeTabGlassCmd(dark, pill, 1.f);
+        assert(selected.tabContact < .05f && selected.fillColor.x > liquid.fillColor.x);
+        assert(liquid.tabContact == 1.f && lifted.tabContact == 1.f);
+    }
+    context.displayHeadroom = 2.f;
+    for (int mode = 0; mode < 3; ++mode) {
+        context.windowActive = mode != 1;
+        context.hdrMaxHeadroom = mode == 2 ? 1.f : 1.26f;
+        DrawList list;
+        drawToolbarBackdrop(context, list, chrome, true, 10, {});
+        drawTabTrack(context, list, {100, 8, 620, 36});
+        const auto& body = list.glassMain.front();
+        const auto& track = list.glassMain.back();
+        assert(body.saturation == 1.98f && !body.toolbarSurface);
+        if (mode == 0) {
+            assert(body.hdrMaxHeadroom > 1.08f && body.hdrMaxHeadroom < 1.09f);
+            assert(track.hdrMaxHeadroom > 1.19f && track.hdrMaxHeadroom < 1.20f);
+        } else {
+            assert(body.hdrMaxHeadroom == 1.f && track.hdrMaxHeadroom == 1.f);
+        }
+        DrawList frosted;
+        drawToolbarBackdrop(context, frosted, chrome, false, 0, {});
+        const auto& background = frosted.glassMain.front();
+        assert(background.toolbarSurface && background.hdrMaxHeadroom == 1.f);
+        assert(background.saturation == 1.f && background.blurMix == 1.f);
+    }
+}
+
 static void toolbarModel() {
     ToolbarModel bar;
     Rect wide{10, 0, 240, 50};
@@ -152,4 +229,4 @@ static void preferenceSymbols() {
     }
 }
 
-int main() { toolbarModel(); preferenceToolbar(); preferenceSymbols(); }
+int main() { toolbarBackdrop(); toolbarModel(); preferenceToolbar(); preferenceSymbols(); }

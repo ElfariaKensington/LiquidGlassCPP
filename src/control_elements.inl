@@ -496,7 +496,7 @@ inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out
     }
 }
 
-// Native macOS 27 push button: capsule pill, crisp border/bevel, steady on hover,
+// Content-area push button: compact rounded rectangle, steady on hover,
 // smooth darken & label dim while pressed inside bounds, with pointer-capture drag disarm.
 class PushButton {
     ControlState state_;

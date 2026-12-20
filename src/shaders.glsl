@@ -271,6 +271,32 @@ vec3 sampleDualBlur(vec2 uv, float bMix) {
     return mix(c1, c2, (bMix - 0.5) * 2.0);
 }
 
+// Separable Gaussian, truncated at three sigma. Pair adjacent taps using
+// bilinear filtering. The Default toolbar radius is in points.
+vec3 gaussianFrost(sampler2D tex, vec2 uv, vec2 axis, vec2 viewport, float radiusPt) {
+    vec2 sizePx = vec2(textureSize(tex, 0));
+    float radius = 3.0 * radiusPt * dot(axis, sizePx / viewport);
+    vec3 sum = clamp(textureLod(tex, uv, 0.0).rgb, 0.0, 1.0);
+    if (radius < 0.5) return sum;
+    float exponent = -4.5 / (radius * radius);
+    float total = 1.0;
+    vec2 strideUV = axis / sizePx;
+    int last = int(ceil(radius));
+    for (int i = 1; i <= last; i += 2) {
+        float a = float(i);
+        float b = a + 1.0;
+        float wa = exp(exponent * a * a);
+        float wb = i < last ? exp(exponent * b * b) : 0.0;
+        float weight = wa + wb;
+        vec2 delta = strideUV * (a + wb / weight);
+        vec3 lo = clamp(textureLod(tex, uv - delta, 0.0).rgb, 0.0, 1.0);
+        vec3 hi = clamp(textureLod(tex, uv + delta, 0.0).rgb, 0.0, 1.0);
+        sum += (lo + hi) * weight;
+        total += 2.0 * weight;
+    }
+    return sum / total;
+}
+
 void main() {
     vec2 viewport = vec2(cmd.viewportW, cmd.viewportH);
     vec2 pt = vPtUV * viewport;
@@ -282,23 +308,88 @@ void main() {
         }
     }
 
+    // Default toolbar only. Apply its tint once, after both SDR passes.
+    if (cmd.refractionHeight < -2.5) {
+        vec3 frost = gaussianFrost(blurMedTex, vTexUV, vec2(0.0, 1.0), viewport, 18.0 * cmd.blurMix);
+        frost = mix(frost, cmd.fillColor.rgb, cmd.fillColor.a);
+        fragColor = vec4(clamp(frost, 0.0, 1.0), 1.0 - cmd.transparency);
+        return;
+    }
+    if (cmd.refractionHeight < -1.5) {
+        vec3 horizontal = gaussianFrost(sharpTex, vTexUV, vec2(1.0, 0.0), viewport, 18.0 * cmd.blurMix);
+        fragColor = vec4(horizontal, 1.0);
+        return;
+    }
+
+    // The recessed track samples the composed toolbar underneath it.
+    if (cmd.refractionHeight < -0.5) {
+        float d = evalGlassGroupSDF(pt);
+        float coverage = 1.0 - smoothstep(-0.5, 0.5, d);
+        vec4 track = cmd.fillColor;
+        if (cmd.refractionAmount > 0.0 && coverage > 0.0) {
+            vec2 normal = evalGlassNormal(pt);
+            float rim = 1.0 - smoothstep(0.0, 12.0, -d);
+            vec2 offset = normal * vec2(1.0, -1.0) * (rim * cmd.refractionAmount) / viewport;
+            vec3 through = sampleDualBlur(vTexUV - offset, cmd.blurMix);
+            track.rgb = mix(through, track.rgb, track.a);
+            track.rgb += normal.y * rim * 0.012;
+            // Keep the brighter specular line on the lip, away from the labels.
+            float lip = 1.0 - smoothstep(0.0, 1.25, -d);
+            track.rgb += (cmd.hdrMaxHeadroom - 1.0) * lip * 0.67 * (1.0 - normal.y);
+            track.rgb = clamp(track.rgb, 0.0, cmd.hdrMaxHeadroom);
+            track.a = 1.0;
+        }
+        fragColor = vec4(track.rgb, track.a * coverage * (1.0 - cmd.transparency));
+        return;
+    }
+
     if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
         float xMin = cmd.shapes[0].posHalf.x - cmd.shapes[0].posHalf.z;
         float xMax = cmd.shapes[0].posHalf.x + cmd.shapes[0].posHalf.z;
         float yTop = cmd.shapes[0].posHalf.y - cmd.shapes[0].posHalf.w;
         float yBot = cmd.shapes[0].posHalf.y + cmd.shapes[0].posHalf.w;
         if (pt.x < xMin || pt.x > xMax || pt.y < yTop || pt.y > yBot) discard;
-        float edgeH = max(6.0, cmd.shapes[0].radScaleStretch.x);
-        float solidEnd = max(yTop, yBot - edgeH);
-        float u = clamp((pt.y - solidEnd) / max(1.0, yBot - solidEnd), 0.0, 1.0);
-        float topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+        float edgeH = cmd.shapes[0].radScaleStretch.x;
+        float topFade = 1.0;
+        if (edgeH > 0.5) {
+            float solidEnd = max(yTop, yBot - edgeH);
+            float u = clamp((pt.y - solidEnd) / max(1.0, yBot - solidEnd), 0.0, 1.0);
+            topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+        }
         if (topFade < 0.002) discard;
         float effBlur = cmd.blurMix * topFade;
-        vec3 bCol = sampleDualBlur(vTexUV, effBlur);
+        vec2 uv = vTexUV;
+        vec3 bCol;
+        bool lens = edgeH > 0.5 && cmd.refractionAmount > 0.0;
+        float seam = yBot - edgeH;
+        float frostFade = 1.0 - smoothstep(seam - 2.0, yBot, pt.y);
+        if (lens) {
+            effBlur = cmd.blurMix * frostFade;
+            float lower = 1.0 - smoothstep(0.0, 13.0, abs(pt.y - seam));
+            uv.y -= 0.65 * lower * cmd.refractionAmount / viewport.y;
+        }
+        bCol = sampleDualBlur(uv, effBlur);
+        // The curved upper lip reflects the page behind the tab track.
+        // Its source runs from 41pt back to 18pt over the first 8pt.
+        float lipY = pt.y - yTop;
+        if (lens && lipY < 9.0) {
+            float t = clamp(1.0 - lipY / 8.0, 0.0, 1.0);
+            float reflectedY = 18.0 + t * (6.0 + 17.0 * t);
+            vec2 reflectionUV = vTexUV;
+            reflectionUV.y -= (reflectedY - lipY) / viewport.y;
+            float reflection = 1.0 - smoothstep(7.5, 9.0, lipY);
+            // Preserve the narrow reflection at low frost and diffuse it fully at maximum.
+            float lipBlur = effBlur * mix(0.65, 1.0, smoothstep(0.5, 1.0, effBlur));
+            bCol = mix(bCol, sampleDualBlur(reflectionUV, lipBlur), reflection);
+        }
         bCol = adjustSaturation(bCol, mix(1.0, cmd.saturation, topFade));
+        if (lens) bCol = max(bCol, 0.0);
         bCol = mix(bCol, bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack, topFade);
+        float veil = lens ? 0.12 * frostFade * smoothstep(0.0, 0.06, cmd.fillColor.a) : 0.0;
         bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a * topFade);
-        fragColor = vec4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - cmd.transparency));
+        bCol = mix(bCol, cmd.darkMode != 0u ? vec3(0.10) : vec3(1.0), veil);
+        float white = lens ? mix(1.0, cmd.hdrMaxHeadroom, topFade) : 1.0;
+        fragColor = vec4(clamp(bCol * white, 0.0, white), (lens ? 1.0 : topFade) * (1.0 - cmd.transparency));
         return;
     }
 
@@ -319,15 +410,10 @@ void main() {
     if (d > -aa) {
         if (cmd.shadowAlpha > 0.001 && cmd.shadowBlur > 0.1) {
             float dShadow = evalGlassGroupSDF(pt - vec2(0.0, cmd.shadowOffsetY));
-            float shadowFactor = smoothstep(cmd.shadowBlur * 1.6, 0.0, max(0.0, dShadow));
-            if (menu || popover) {
-                // Integrated Gaussian across the shifted edge. Keep negative
-                // distances so the shadow falls off even under the lower lip.
-                float z = 2.0 * dShadow / cmd.shadowBlur;
-                shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
-            } else {
-                shadowFactor *= shadowFactor;
-            }
+            // Integrated Gaussian across the offset silhouette, with a continuous
+            // falloff around the entire shape.
+            float z = 2.0 * dShadow / cmd.shadowBlur;
+            float shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
             float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = vec4(0.0, 0.0, 0.0, shA);
         }
@@ -335,9 +421,9 @@ void main() {
         vec2 nOut = evalGlassNormal(pt);
         // On light material the side wall is denser than the horizontal lip.
         float capWeight = pow(abs(nOut.x), 2.4);
-        if (controlPill) outsideCol.a *= max(0.0, nOut.y);
+        
         float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 :
-            (controlPill ? 0.078 + 0.173 * capWeight + 0.002 * max(0.0, nOut.y) : 0.135);
+            (controlPill ? 0.045 + 0.085 * capWeight : 0.135);
         float contactWidth = 0.55;
         float contactCenter = 0.25;
         if (cmd.blurMix < 0.01) {
@@ -353,7 +439,6 @@ void main() {
             }
         }
         if (selectedTab) {
-            outsideCol.a *= max(0.0, nOut.y);
             contactAlpha = (dark ? 0.94 * capWeight : (0.014 * max(0.0, nOut.y) + 0.045 * capWeight)) * cmd.tabContact;
             contactWidth = 0.50;
         }

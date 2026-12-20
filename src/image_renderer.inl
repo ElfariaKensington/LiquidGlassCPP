@@ -4,6 +4,30 @@
 #include <map>
 
 namespace lg::detail {
+// Main-layer commands do not overlap. Split off the frosted toolbar so
+// its vertical pass can read the horizontal result in the medium texture slot.
+struct ToolbarFrost {
+    std::vector<GlassCmdGPU> horizontal, vertical;
+
+    explicit ToolbarFrost(std::vector<GlassCmdGPU>& layer) {
+        std::erase_if(layer, [&](const GlassCmdGPU& g) {
+            if (!g.toolbarSurface || g.refractionHeight != 0.f || g.refractionAmount != 0.f ||
+                g.shapeCount != 1 || g.shapes[0].radius != 0.f || g.blurMix <= 0.f)
+                return false;
+            vertical.emplace_back(g).refractionHeight = -3.f;
+            auto& pass = horizontal.emplace_back(g);
+            pass.refractionHeight = -2.f;
+            // Include the support of the vertical kernel and a bilinear guard.
+            auto& s = pass.shapes[0];
+            s.hy += 3.f * 18.f * g.blurMix + 1.f;
+            pass.clipRect = {s.cx - s.hx, s.cy - s.hy, 2.f * s.hx, 2.f * s.hy};
+            vertical.back().clipRect = {g.shapes[0].cx - g.shapes[0].hx, g.shapes[0].cy - g.shapes[0].hy,
+                                        2.f * g.shapes[0].hx, 2.f * g.shapes[0].hy};
+            return true;
+        });
+    }
+};
+
 template<class T> class ImageCache {
     using Key = std::weak_ptr<ImageData>;
     struct Entry { T texture{}; uint64_t revision = 0; };

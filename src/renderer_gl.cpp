@@ -1031,12 +1031,19 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         FBO2D* srcRT = &impl_->sceneRT;
         for (size_t li = 0; li < mainLayers.size(); ++li) {
             bool isLast = (li + 1 == mainLayers.size());
-            impl_->runBlurPyramid(*srcRT);
+            detail::ToolbarFrost frost(mainLayers[li]);
+            if (!mainLayers[li].empty()) impl_->runBlurPyramid(*srcRT);
+            if (!frost.horizontal.empty()) {
+                gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->finalRT.fbo);
+                impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+                impl_->drawGlassCulled(frost.horizontal, *srcRT, *srcRT, *srcRT);
+            }
             FBO2D* dstRT = (srcRT == &impl_->midSceneRT) ? &impl_->chromeSceneRT : &impl_->midSceneRT;
             impl_->blitRT(*srcRT, dstRT->fbo, impl_->pixelW, impl_->pixelH);
             gl.BindFramebuffer(GL_FRAMEBUFFER, dstRT->fbo);
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
+            impl_->drawGlassCulled(frost.vertical, *srcRT, impl_->finalRT, *srcRT);
             if (isLast) {
                 impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 1, vpW, vpH);
