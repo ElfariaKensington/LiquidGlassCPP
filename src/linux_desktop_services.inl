@@ -422,108 +422,24 @@ public:
     }
 };
 
-class LinuxDeviceAuthRequest : public std::enable_shared_from_this<LinuxDeviceAuthRequest> {
-    GDBusConnection* bus_ = nullptr;
-    std::string cancelId_;
-    DeviceAuthCompletion completion_;
-    bool finished_ = false;
-
-    void finish(DeviceAuthResult res) {
-        if (finished_) return;
-        finished_ = true;
-        auto cb = std::exchange(completion_, {});
-        if (cb) cb(std::move(res));
-    }
-
-public:
-    LinuxDeviceAuthRequest(GDBusConnection* bus, DeviceAuthCompletion completion)
-        : bus_(bus), completion_(std::move(completion)) {
-        if (bus_) g_object_ref(bus_);
-    }
-    ~LinuxDeviceAuthRequest() {
-        if (bus_) g_object_unref(bus_);
-    }
-    bool finished() const { return finished_; }
-
-    void cancel() {
-        if (finished_) return;
-        if (bus_ && !cancelId_.empty()) {
-            g_dbus_connection_call(
-                bus_, "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
-                "org.freedesktop.PolicyKit1.Authority", "CancelCheckAuthorization",
-                g_variant_new("(s)", cancelId_.c_str()), nullptr, G_DBUS_CALL_FLAGS_NONE, 2000,
-                nullptr, nullptr, nullptr);
-        }
-        finish({DeviceAuthStatus::Cancelled, {}});
-    }
-
-    void start(const DeviceAuthRequest& req) {
-        using Hold = std::shared_ptr<LinuxDeviceAuthRequest>;
-        if (!bus_) {
-            g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
-                auto self = *static_cast<Hold*>(data);
-                self->finish({DeviceAuthStatus::Unavailable, "System D-Bus / PolicyKit is unavailable"});
-                return G_SOURCE_REMOVE;
-            }, new Hold(shared_from_this()), [](gpointer data) { delete static_cast<Hold*>(data); });
-            return;
-        }
-        static uint64_t counter = 0;
-        cancelId_ = "lg-auth-" + std::to_string(++counter);
-        GVariantBuilder subjectDetails;
-        g_variant_builder_init(&subjectDetails, G_VARIANT_TYPE_VARDICT);
-        g_variant_builder_add(&subjectDetails, "{sv}", "pid", g_variant_new_uint32((uint32_t)getpid()));
-        g_variant_builder_add(&subjectDetails, "{sv}", "start-time", g_variant_new_uint64(0));
-        GVariantBuilder details;
-        g_variant_builder_init(&details, G_VARIANT_TYPE("a{ss}"));
-        if (!req.reason.empty()) {
-            g_variant_builder_add(&details, "{ss}", "polkit.message", req.reason.c_str());
-        }
-        g_dbus_connection_call(
-            bus_, "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority",
-            "org.freedesktop.PolicyKit1.Authority", "CheckAuthorization",
-            g_variant_new("((s@a{sv})s@a{ss}us)",
-                          "unix-process", g_variant_builder_end(&subjectDetails),
-                          "org.freedesktop.policykit.exec",
-                          g_variant_builder_end(&details),
-                          1u, // AllowUserInteraction
-                          cancelId_.c_str()),
-            G_VARIANT_TYPE("((bba{ss}))"), G_DBUS_CALL_FLAGS_NONE, 60000, nullptr,
-            [](GObject* obj, GAsyncResult* res, gpointer data) {
-                std::unique_ptr<Hold> hold(static_cast<Hold*>(data));
-                auto self = *hold;
-                GError* err = nullptr;
-                GVariant* reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(obj), res, &err);
-                if (!reply) {
-                    bool unavail = err && (g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN) ||
-                        g_error_matches(err, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER));
-                    self->finish({unavail ? DeviceAuthStatus::Unavailable : DeviceAuthStatus::Failed,
-                                  err ? err->message : "PolicyKit authorization failed"});
-                    if (err) g_error_free(err);
-                    return;
-                }
-                gboolean isAuthorized = FALSE, isChallenge = FALSE;
-                GVariant* outDetails = nullptr;
-                g_variant_get(reply, "((bb@a{ss}))", &isAuthorized, &isChallenge, &outDetails);
-                bool dismissed = false;
-                if (outDetails) {
-                    const gchar* val = nullptr;
-                    if (g_variant_lookup(outDetails, "polkit.dismissed", "&s", &val) && val && std::strcmp(val, "true") == 0) {
-                        dismissed = true;
-                    }
-                    g_variant_unref(outDetails);
-                }
-                g_variant_unref(reply);
-                if (isAuthorized) self->finish({DeviceAuthStatus::Matched, {}});
-                else if (dismissed) self->finish({DeviceAuthStatus::Cancelled, {}});
-                else self->finish({DeviceAuthStatus::Failed, "Authentication was not authorized"});
-            }, new Hold(shared_from_this()));
-    }
-};
+// Linux device-owner auth & current-user inline password verification (PAM).
+// PolicyKit CheckAuthorization is intentionally NOT used for DeviceAuthStatus::Matched
+// because implicit/retained polkit approvals do not guarantee fresh current-user reauthentication.
 
 static GDBusConnection* linuxSystemBus() {
     static GDBusConnection* bus = []() -> GDBusConnection* {
         GError* err = nullptr;
         auto* conn = g_bus_get_sync(G_BUS_TYPE_SYSTEM, nullptr, &err);
+        if (err) g_error_free(err);
+        return conn;
+    }();
+    return bus;
+}
+
+static GDBusConnection* linuxSessionBus() {
+    static GDBusConnection* bus = []() -> GDBusConnection* {
+        GError* err = nullptr;
+        auto* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
         if (err) g_error_free(err);
         return conn;
     }();
@@ -543,6 +459,427 @@ static bool linuxBusHasOwner(GDBusConnection* bus, const char* busName) {
     g_variant_get(reply, "(b)", &owned);
     g_variant_unref(reply);
     return owned == TRUE;
+}
+
+static bool linuxResolveCurrentUser(std::string& outUser, std::string& outDisplayName) {
+    outUser.clear();
+    outDisplayName.clear();
+    long bufLen = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (bufLen < 1024) bufLen = 4096;
+    std::vector<char> buf(static_cast<size_t>(bufLen));
+    struct passwd pwd{};
+    struct passwd* res = nullptr;
+    if (getpwuid_r(getuid(), &pwd, buf.data(), buf.size(), &res) != 0 || !res || !res->pw_name || !*res->pw_name) {
+        return false;
+    }
+    outUser = res->pw_name;
+    if (res->pw_gecos && *res->pw_gecos) {
+        std::string gecos(res->pw_gecos);
+        auto comma = gecos.find(',');
+        if (comma != std::string::npos) gecos.resize(comma);
+        while (!gecos.empty() && std::isspace(static_cast<unsigned char>(gecos.front()))) gecos.erase(gecos.begin());
+        while (!gecos.empty() && std::isspace(static_cast<unsigned char>(gecos.back()))) gecos.pop_back();
+        if (!gecos.empty()) outDisplayName = std::move(gecos);
+    }
+    if (outDisplayName.empty()) outDisplayName = outUser;
+    return true;
+}
+
+static std::string linuxCurrentUserDisplayName() {
+    std::string user, display;
+    return linuxResolveCurrentUser(user, display) ? display : std::string{};
+}
+
+// Standard Linux-PAM C ABI loaded dynamically via dlopen("libpam.so.0").
+struct LgPamHandle;
+struct LgPamMessage {
+    int msg_style;
+    const char* msg;
+};
+struct LgPamResponse {
+    char* resp;
+    int resp_retcode;
+};
+struct LgPamConv {
+    int (*conv)(int num_msg, const LgPamMessage** msg, LgPamResponse** resp, void* appdata_ptr);
+    void* appdata_ptr;
+};
+
+struct LinuxPamApi {
+    using StartFn = int (*)(const char*, const char*, const LgPamConv*, LgPamHandle**);
+    using AuthFn = int (*)(LgPamHandle*, int);
+    using AcctFn = int (*)(LgPamHandle*, int);
+    using EndFn = int (*)(LgPamHandle*, int);
+    StartFn start = nullptr;
+    AuthFn authenticate = nullptr;
+    AcctFn acctMgmt = nullptr;
+    EndFn end = nullptr;
+    bool loaded() const { return start && authenticate && acctMgmt && end; }
+};
+
+static const LinuxPamApi& loadLinuxPamApi() {
+    static LinuxPamApi api = [] {
+        LinuxPamApi out;
+        void* h = dlopen("libpam.so.0", RTLD_LAZY);
+        if (!h) h = dlopen("libpam.so", RTLD_LAZY);
+        if (!h) return out;
+        out.start = reinterpret_cast<LinuxPamApi::StartFn>(dlsym(h, "pam_start"));
+        out.authenticate = reinterpret_cast<LinuxPamApi::AuthFn>(dlsym(h, "pam_authenticate"));
+        out.acctMgmt = reinterpret_cast<LinuxPamApi::AcctFn>(dlsym(h, "pam_acct_mgmt"));
+        out.end = reinterpret_cast<LinuxPamApi::EndFn>(dlsym(h, "pam_end"));
+        return out;
+    }();
+    return api;
+}
+
+static const char* linuxPickPamService() {
+    // Only use system authentication services that enforce real password checks (never "su" with pam_rootok).
+    static constexpr const char* kCandidates[] = {
+        "/etc/pam.d/login",
+        "/etc/pam.d/common-auth",
+        "/etc/pam.d/system-auth",
+    };
+    static constexpr const char* kNames[] = {
+        "login",
+        "common-auth",
+        "system-auth",
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        if (access(kCandidates[i], R_OK) == 0) return kNames[i];
+    }
+    return nullptr;
+}
+
+static bool linuxHasPrivilegedChkpwdHelper() {
+    if (geteuid() == 0) return true;
+    static constexpr const char* kHelpers[] = {
+        "/sbin/unix_chkpwd",
+        "/usr/sbin/unix_chkpwd",
+        "/usr/libexec/unix_chkpwd",
+    };
+    for (const char* path : kHelpers) {
+        struct stat st{};
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0 &&
+            ((st.st_mode & S_ISUID) != 0 || (st.st_mode & S_ISGID) != 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool linuxCanVerifyCurrentUserPassword() {
+    if (!loadLinuxPamApi().loaded()) return false;
+    std::string user, display;
+    if (!linuxResolveCurrentUser(user, display)) return false;
+    if (!linuxPickPamService()) return false;
+    return linuxHasPrivilegedChkpwdHelper();
+}
+
+struct LinuxPamConvState {
+    std::string* password = nullptr;
+    bool supplied = false;
+};
+
+static int linuxPamConversation(int numMsg, const LgPamMessage** msg, LgPamResponse** resp, void* appdata) {
+    constexpr int kPamSuccess = 0;
+    constexpr int kPamPromptEchoOff = 1;
+    constexpr int kPamErrorMsg = 3;
+    constexpr int kPamTextInfo = 4;
+    constexpr int kPamConvErr = 19;
+    auto* st = static_cast<LinuxPamConvState*>(appdata);
+    if (!st || !st->password || numMsg <= 0 || !msg || !resp) return kPamConvErr;
+    auto* out = static_cast<LgPamResponse*>(std::calloc(static_cast<size_t>(numMsg), sizeof(LgPamResponse)));
+    if (!out) return kPamConvErr;
+    for (int i = 0; i < numMsg; ++i) {
+        if (!msg[i]) {
+            for (int j = 0; j < i; ++j) std::free(out[j].resp);
+            std::free(out);
+            return kPamConvErr;
+        }
+        if (msg[i]->msg_style == kPamPromptEchoOff) {
+            if (st->supplied || st->password->empty()) {
+                for (int j = 0; j < i; ++j) std::free(out[j].resp);
+                std::free(out);
+                return kPamConvErr;
+            }
+            size_t len = st->password->size();
+            char* copy = static_cast<char*>(std::calloc(len + 1, 1));
+            if (!copy) {
+                for (int j = 0; j < i; ++j) std::free(out[j].resp);
+                std::free(out);
+                return kPamConvErr;
+            }
+            std::memcpy(copy, st->password->data(), len);
+            out[i].resp = copy;
+            out[i].resp_retcode = 0;
+            st->supplied = true;
+        } else if (msg[i]->msg_style == kPamErrorMsg || msg[i]->msg_style == kPamTextInfo) {
+            out[i].resp = nullptr;
+            out[i].resp_retcode = 0;
+        } else {
+            for (int j = 0; j < i; ++j) std::free(out[j].resp);
+            std::free(out);
+            return kPamConvErr;
+        }
+    }
+    *resp = out;
+    return kPamSuccess;
+}
+
+static DeviceAuthResult linuxVerifyCurrentUserPasswordSync(std::string& password) {
+    struct Scrubber {
+        std::string& s;
+        ~Scrubber() { detail::secureZeroString(s); }
+    } scrub{password};
+
+    if (password.empty()) {
+        return {DeviceAuthStatus::Failed, "Password is empty"};
+    }
+    const auto& pam = loadLinuxPamApi();
+    const char* service = linuxPickPamService();
+    std::string user, display;
+    if (!pam.loaded() || !service || !linuxResolveCurrentUser(user, display) || !linuxHasPrivilegedChkpwdHelper()) {
+        return {DeviceAuthStatus::Unavailable, "Linux PAM current-user password verification is unavailable"};
+    }
+    constexpr int kPamSuccess = 0;
+    constexpr int kPamServiceErr = 3;
+    constexpr int kPamCredInsufficient = 8;
+    constexpr int kPamAuthInfoUnavail = 9;
+    constexpr int kPamModuleUnknown = 28;
+    constexpr int kPamSilent = 0x8000;
+    constexpr int kPamDisallowNullAuthtok = 0x0001;
+
+    LinuxPamConvState convState{&password, false};
+    LgPamConv conv{&linuxPamConversation, &convState};
+    LgPamHandle* handle = nullptr;
+    int rc = pam.start(service, user.c_str(), &conv, &handle);
+    if (rc != kPamSuccess || !handle) {
+        return {DeviceAuthStatus::Unavailable, "Failed to initialize Linux PAM session"};
+    }
+    rc = pam.authenticate(handle, kPamSilent | kPamDisallowNullAuthtok);
+    detail::secureZeroString(password);
+    if (rc == kPamSuccess) {
+        rc = pam.acctMgmt(handle, kPamSilent);
+    }
+    pam.end(handle, rc);
+
+    if (rc == kPamSuccess) {
+        return {DeviceAuthStatus::Matched, {}};
+    }
+    if (rc == kPamAuthInfoUnavail || rc == kPamServiceErr || rc == kPamModuleUnknown || rc == kPamCredInsufficient) {
+        return {DeviceAuthStatus::Unavailable, "Linux PAM backend could not verify current user credentials (code " + std::to_string(rc) + ")"};
+    }
+    return {DeviceAuthStatus::Failed, "Incorrect password (PAM code " + std::to_string(rc) + ")"};
+}
+
+class LinuxDeviceAuthRequest : public std::enable_shared_from_this<LinuxDeviceAuthRequest> {
+    DeviceAuthCompletion completion_;
+    bool finished_ = false;
+    void finish(DeviceAuthResult res) {
+        if (finished_) return;
+        finished_ = true;
+        auto cb = std::exchange(completion_, {});
+        if (cb) cb(std::move(res));
+    }
+public:
+    explicit LinuxDeviceAuthRequest(DeviceAuthCompletion completion)
+        : completion_(std::move(completion)) {}
+    bool finished() const { return finished_; }
+    void cancel() { finish({DeviceAuthStatus::Cancelled, {}}); }
+    void start(const DeviceAuthRequest&) {
+        using Hold = std::shared_ptr<LinuxDeviceAuthRequest>;
+        g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
+            auto self = *static_cast<Hold*>(data);
+            self->finish({DeviceAuthStatus::Unavailable,
+                          "Fresh OS-backed device-owner authentication prompt is unavailable on Linux"});
+            return G_SOURCE_REMOVE;
+        }, new Hold(shared_from_this()), [](gpointer data) { delete static_cast<Hold*>(data); });
+    }
+};
+
+class LinuxPasswordVerifyRequest : public std::enable_shared_from_this<LinuxPasswordVerifyRequest> {
+    std::atomic<bool> cancelled_{false};
+    DeviceAuthCompletion completion_;
+    bool finished_ = false;
+    void finishOnUi(DeviceAuthResult res) {
+        if (finished_) return;
+        finished_ = true;
+        auto cb = std::exchange(completion_, {});
+        if (cb) cb(std::move(res));
+    }
+public:
+    explicit LinuxPasswordVerifyRequest(DeviceAuthCompletion completion)
+        : completion_(std::move(completion)) {}
+    bool finished() const { return finished_; }
+    void cancel() {
+        cancelled_.store(true);
+        finishOnUi({DeviceAuthStatus::Cancelled, "Password verification cancelled"});
+    }
+    void start(std::string password) {
+        auto self = shared_from_this();
+        auto pwBuf = std::make_shared<std::string>(std::move(password));
+        std::thread([self, pwBuf]() mutable {
+            if (self->cancelled_.load()) {
+                detail::secureZeroString(*pwBuf);
+                return;
+            }
+            DeviceAuthResult res = linuxVerifyCurrentUserPasswordSync(*pwBuf);
+            detail::secureZeroString(*pwBuf);
+            if (self->cancelled_.load()) return;
+            struct IdlePayload {
+                std::shared_ptr<LinuxPasswordVerifyRequest> req;
+                DeviceAuthResult res;
+            };
+            auto* payload = new IdlePayload{self, std::move(res)};
+            g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
+                auto* p = static_cast<IdlePayload*>(data);
+                if (!p->req->cancelled_.load()) {
+                    p->req->finishOnUi(std::move(p->res));
+                }
+                return G_SOURCE_REMOVE;
+            }, payload, [](gpointer data) { delete static_cast<IdlePayload*>(data); });
+        }).detach();
+    }
+};
+
+class LinuxSessionMonitor {
+    bool started_ = false;
+    std::optional<bool> lastLocked_;
+    std::optional<bool> lastActive_;
+    std::vector<std::pair<GDBusConnection*, guint>> subs_;
+
+    void emitLocked(bool locked) {
+        if (lastLocked_.has_value() && *lastLocked_ == locked) return;
+        lastLocked_ = locked;
+        detail::WindowAccess::dispatchSystemSessionEvent(
+            locked ? SystemSessionEvent::ScreenLocked : SystemSessionEvent::ScreenUnlocked);
+    }
+    void emitSessionActive(bool active) {
+        if (lastActive_.has_value() && *lastActive_ == active) return;
+        lastActive_ = active;
+        detail::WindowAccess::dispatchSystemSessionEvent(
+            active ? SystemSessionEvent::SessionActivated : SystemSessionEvent::SessionResigned);
+    }
+
+    static std::string resolveLogin1SessionPath(GDBusConnection* sysBus) {
+        if (!sysBus) return {};
+        GError* err = nullptr;
+        GVariant* reply = g_dbus_connection_call_sync(
+            sysBus, "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", "GetSessionByPID",
+            g_variant_new("(u)", static_cast<uint32_t>(getpid())),
+            G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 150, nullptr, &err);
+        if (err) { g_error_free(err); err = nullptr; }
+        if (!reply) {
+            if (const char* sid = std::getenv("XDG_SESSION_ID"); sid && *sid) {
+                reply = g_dbus_connection_call_sync(
+                    sysBus, "org.freedesktop.login1", "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager", "GetSession",
+                    g_variant_new("(s)", sid),
+                    G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 150, nullptr, &err);
+                if (err) { g_error_free(err); err = nullptr; }
+            }
+        }
+        if (!reply) return {};
+        const gchar* path = nullptr;
+        g_variant_get(reply, "(&o)", &path);
+        std::string out = path ? path : "";
+        g_variant_unref(reply);
+        return out;
+    }
+
+public:
+    void ensureStarted() {
+        if (started_) return;
+        started_ = true;
+        if (GDBusConnection* sysBus = linuxSystemBus()) {
+            guint sleepSub = g_dbus_connection_signal_subscribe(
+                sysBus, "org.freedesktop.login1", "org.freedesktop.login1.Manager",
+                "PrepareForSleep", "/org/freedesktop/login1", nullptr,
+                G_DBUS_SIGNAL_FLAGS_NONE,
+                [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+                   GVariant* params, gpointer) {
+                    if (!params || !g_variant_is_of_type(params, G_VARIANT_TYPE("(b)"))) return;
+                    gboolean sleeping = FALSE;
+                    g_variant_get(params, "(b)", &sleeping);
+                    detail::WindowAccess::dispatchSystemSessionEvent(
+                        sleeping ? SystemSessionEvent::WillSleep : SystemSessionEvent::DidWake);
+                },
+                this, nullptr);
+            if (sleepSub) subs_.push_back({sysBus, sleepSub});
+
+            std::string sessPath = resolveLogin1SessionPath(sysBus);
+            if (!sessPath.empty()) {
+                guint lockSub = g_dbus_connection_signal_subscribe(
+                    sysBus, "org.freedesktop.login1", "org.freedesktop.login1.Session",
+                    "Lock", sessPath.c_str(), nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+                    [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+                       GVariant*, gpointer ud) {
+                        static_cast<LinuxSessionMonitor*>(ud)->emitLocked(true);
+                    }, this, nullptr);
+                if (lockSub) subs_.push_back({sysBus, lockSub});
+
+                guint unlockSub = g_dbus_connection_signal_subscribe(
+                    sysBus, "org.freedesktop.login1", "org.freedesktop.login1.Session",
+                    "Unlock", sessPath.c_str(), nullptr, G_DBUS_SIGNAL_FLAGS_NONE,
+                    [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+                       GVariant*, gpointer ud) {
+                        static_cast<LinuxSessionMonitor*>(ud)->emitLocked(false);
+                    }, this, nullptr);
+                if (unlockSub) subs_.push_back({sysBus, unlockSub});
+
+                guint propSub = g_dbus_connection_signal_subscribe(
+                    sysBus, "org.freedesktop.login1", "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged", sessPath.c_str(), "org.freedesktop.login1.Session",
+                    G_DBUS_SIGNAL_FLAGS_NONE,
+                    [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+                       GVariant* params, gpointer ud) {
+                        if (!params || !g_variant_is_of_type(params, G_VARIANT_TYPE("(sa{sv}as)"))) return;
+                        auto* self = static_cast<LinuxSessionMonitor*>(ud);
+                        GVariant* changed = nullptr;
+                        g_variant_get(params, "(&s@a{sv}@as)", nullptr, &changed, nullptr);
+                        if (changed) {
+                            gboolean val = FALSE;
+                            if (g_variant_lookup(changed, "LockedHint", "b", &val)) {
+                                self->emitLocked(val == TRUE);
+                            }
+                            if (g_variant_lookup(changed, "Active", "b", &val)) {
+                                self->emitSessionActive(val == TRUE);
+                            }
+                            g_variant_unref(changed);
+                        }
+                    }, this, nullptr);
+                if (propSub) subs_.push_back({sysBus, propSub});
+            }
+        }
+
+        if (GDBusConnection* sessBus = linuxSessionBus()) {
+            static constexpr const char* kScreenSavers[] = {
+                "org.freedesktop.ScreenSaver",
+                "org.gnome.ScreenSaver",
+                "org.mate.ScreenSaver",
+                "org.cinnamon.ScreenSaver",
+            };
+            for (const char* iface : kScreenSavers) {
+                guint sub = g_dbus_connection_signal_subscribe(
+                    sessBus, iface, iface, "ActiveChanged", nullptr, nullptr,
+                    G_DBUS_SIGNAL_FLAGS_NONE,
+                    [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*,
+                       GVariant* params, gpointer ud) {
+                        if (!params || !g_variant_is_of_type(params, G_VARIANT_TYPE("(b)"))) return;
+                        gboolean active = FALSE;
+                        g_variant_get(params, "(b)", &active);
+                        static_cast<LinuxSessionMonitor*>(ud)->emitLocked(active == TRUE);
+                    }, this, nullptr);
+                if (sub) subs_.push_back({sessBus, sub});
+            }
+        }
+    }
+};
+
+static LinuxSessionMonitor& linuxSessionMonitor() {
+    static LinuxSessionMonitor monitor;
+    return monitor;
 }
 
 // Linux Global Menu (Option 3): exports AppMenuBar over com.canonical.dbusmenu

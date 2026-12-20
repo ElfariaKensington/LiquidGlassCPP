@@ -8,6 +8,9 @@
 #include <utility>
 #include <cstdint>
 #include <string>
+#include <atomic>
+#include <mutex>
+#include <algorithm>
 
 namespace lg {
 
@@ -376,6 +379,8 @@ struct DeviceAuthCapabilities {
     bool deviceOwnerAuth = false;
     bool embeddedViewSupported = false;
     std::string biometryLabel;
+    bool inlinePasswordVerification = false;
+    std::string currentUserDisplayName;
 };
 
 struct DeviceAuthRequest {
@@ -392,6 +397,32 @@ struct DeviceAuthResult {
 using DeviceAuthCompletion = std::function<void(DeviceAuthResult)>;
 
 DeviceAuthCapabilities queryDeviceAuthCapabilities();
+
+// Platform session lock, sleep, and resume notifications.
+enum class SystemSessionEvent {
+    ScreenLocked,
+    ScreenUnlocked,
+    ScreenSaverStarted,
+    ScreenSaverStopped,
+    SessionResigned,
+    SessionActivated,
+    WillSleep,
+    DidWake,
+    DisplaysDidSleep,
+    DisplaysDidWake,
+};
+
+struct SystemSessionCapabilities {
+    bool screenLockEvents = false;
+    bool sleepWakeEvents = false;
+    bool sessionSwitchEvents = false;
+};
+
+using SystemSessionHandler = std::function<void(SystemSessionEvent)>;
+
+SystemSessionCapabilities querySystemSessionCapabilities();
+uint64_t addSystemSessionListener(SystemSessionHandler handler);
+void removeSystemSessionListener(uint64_t listenerId);
 
 // Native sharing presenter.
 enum class ShareItemKind { URL, Text, FilePath };
@@ -460,7 +491,19 @@ struct WindowResizeOptions {
     bool preserveTopEdge = true;
     float durationSeconds = 0.0f; // <= 0 uses platform default
 };
-namespace detail { struct WindowAccess; }
+namespace detail {
+struct WindowAccess;
+inline void secureZeroBuffer(void* data, size_t size) {
+    if (!data || size == 0) return;
+    volatile unsigned char* p = static_cast<volatile unsigned char*>(data);
+    while (size--) *p++ = 0;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+}
+inline void secureZeroString(std::string& s) {
+    if (!s.empty()) secureZeroBuffer(s.data(), s.size());
+    s.clear();
+}
+}
 
 // Abstract host interface implemented by any app built on LiquidGlassCPP.
 class PlatformApp {
@@ -555,6 +598,31 @@ public:
         auto fn = setEmbeddedAuth_;
         return fn(boundsPt);
     }
+    bool verifyCurrentUserPassword(std::string password, DeviceAuthCompletion completion) {
+        if (!passwordVerify_ || !completion || passwordVerificationPending()) {
+            detail::secureZeroString(password);
+            return false;
+        }
+        auto state = std::make_shared<AuthState>();
+        state->completion = std::move(completion);
+        passwordState_ = state;
+        auto backend = passwordVerify_;
+        bool started = backend(std::move(password), [weak = std::weak_ptr(state)](DeviceAuthResult result) {
+            auto current = weak.lock();
+            if (!current || !current->completion) return;
+            auto finish = std::exchange(current->completion, {});
+            finish(std::move(result));
+        });
+        if (!started) state->completion = {};
+        return started;
+    }
+    bool passwordVerificationPending() const { return passwordState_ && bool(passwordState_->completion); }
+    bool cancelPasswordVerification() {
+        if (!passwordVerificationPending() || !cancelPasswordVerify_) return false;
+        auto cancel = cancelPasswordVerify_;
+        cancel();
+        return true;
+    }
     bool showSharePicker(ShareRequest request, ShareCompletion completion = {}) {
         if (!share_ || request.items.empty()) return false;
         auto fn = share_;
@@ -584,6 +652,7 @@ public:
     float displayHeadroom() const { return displayHeadroom_; }
     virtual void onDisplayHeadroomChanged(float) {}
     virtual void onSystemPreferencesChanged(const SystemPreferences&) {}
+    virtual void onSystemSessionEvent(SystemSessionEvent) {}
     virtual void onWindowClosed() {}
     virtual ~PlatformApp() = default;
     virtual const WindowConfig& windowConfig() const = 0;
@@ -609,6 +678,9 @@ private:
     std::function<bool(DeviceAuthRequest, DeviceAuthCompletion)> auth_;
     std::function<void()> cancelAuth_;
     std::function<bool(std::optional<Rect>)> setEmbeddedAuth_;
+    std::shared_ptr<AuthState> passwordState_;
+    std::function<bool(std::string, DeviceAuthCompletion)> passwordVerify_;
+    std::function<void()> cancelPasswordVerify_;
     std::function<bool(ShareRequest, ShareCompletion)> share_;
     std::vector<AccessibilityNode> accessibilityNodes_;
     std::function<bool(const std::vector<AccessibilityNode>&)> setA11yNodes_;
@@ -639,6 +711,11 @@ struct WindowAccess {
         app.cancelAuth_ = std::move(cancel);
         app.setEmbeddedAuth_ = std::move(embedded);
     }
+    template<class Verify, class Cancel>
+    static void attachPasswordVerification(PlatformApp& app, Verify verify, Cancel cancel) {
+        app.passwordVerify_ = std::move(verify);
+        app.cancelPasswordVerify_ = std::move(cancel);
+    }
     template<class Share>
     static void attachSharing(PlatformApp& app, Share share) {
         app.share_ = std::move(share);
@@ -667,6 +744,14 @@ struct WindowAccess {
         auto cancel = std::exchange(app.cancelDialog_, {});
         if (pending && cancel) cancel();
     }
+    static void detachPasswordVerification(PlatformApp& app) {
+        auto pending = app.passwordVerificationPending();
+        if (app.passwordState_) app.passwordState_->completion = {};
+        app.passwordState_.reset();
+        app.passwordVerify_ = {};
+        auto cancel = std::exchange(app.cancelPasswordVerify_, {});
+        if (pending && cancel) cancel();
+    }
     static void detachDeviceAuth(PlatformApp& app) {
         auto pending = app.deviceAuthPending();
         if (app.authState_) app.authState_->completion = {};
@@ -676,8 +761,60 @@ struct WindowAccess {
         if (pending && cancel) cancel();
         auto embedded = std::exchange(app.setEmbeddedAuth_, {});
         if (embedded) embedded(std::nullopt);
+        detachPasswordVerification(app);
+    }
+    static void notifySystemSessionEvent(PlatformApp& app, SystemSessionEvent event) {
+        app.onSystemSessionEvent(event);
+    }
+    static uint64_t addSystemSessionListenerInternal(SystemSessionHandler handler) {
+        if (!handler) return 0;
+        auto& reg = systemSessionRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        uint64_t id = ++reg.nextId;
+        reg.listeners.push_back({id, std::move(handler)});
+        return id;
+    }
+    static void removeSystemSessionListenerInternal(uint64_t id) {
+        if (id == 0) return;
+        auto& reg = systemSessionRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.listeners.erase(
+            std::remove_if(reg.listeners.begin(), reg.listeners.end(),
+                           [id](const auto& item) { return item.first == id; }),
+            reg.listeners.end());
+    }
+    static void registerSessionApp(PlatformApp* app) {
+        if (!app) return;
+        auto& reg = systemSessionRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (std::find(reg.apps.begin(), reg.apps.end(), app) == reg.apps.end())
+            reg.apps.push_back(app);
+    }
+    static void unregisterSessionApp(PlatformApp* app) {
+        if (!app) return;
+        auto& reg = systemSessionRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.apps.erase(std::remove(reg.apps.begin(), reg.apps.end(), app), reg.apps.end());
+    }
+    static void dispatchSystemSessionEvent(SystemSessionEvent event) {
+        std::vector<SystemSessionHandler> listeners;
+        std::vector<PlatformApp*> apps;
+        {
+            auto& reg = systemSessionRegistry();
+            std::lock_guard<std::mutex> lk(reg.mu);
+            listeners.reserve(reg.listeners.size());
+            for (const auto& item : reg.listeners) listeners.push_back(item.second);
+            apps = reg.apps;
+        }
+        for (auto& fn : listeners) {
+            if (fn) fn(event);
+        }
+        for (auto* app : apps) {
+            if (app) app->onSystemSessionEvent(event);
+        }
     }
     static void detach(PlatformApp& app) {
+        unregisterSessionApp(&app);
         detachDialogs(app);
         detachDeviceAuth(app);
         app.share_ = {};
@@ -692,7 +829,23 @@ struct WindowAccess {
         app.setWindowActionCallback({});
         app.onWindowClosed();
     }
+private:
+    struct SystemSessionRegistry {
+        std::mutex mu;
+        uint64_t nextId = 0;
+        std::vector<std::pair<uint64_t, SystemSessionHandler>> listeners;
+        std::vector<PlatformApp*> apps;
+    };
+    static SystemSessionRegistry& systemSessionRegistry() {
+        static SystemSessionRegistry reg;
+        return reg;
+    }
 };
+// Direct synchronous OS-backed verification helper used by backends and automated tests.
+DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password);
+#if defined(_WIN32)
+bool verifyWindowsSidMatchesCurrentUser(const void* sid);
+#endif
 }
 
 struct AppLifecycleConfig {

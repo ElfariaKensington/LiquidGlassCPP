@@ -2,6 +2,9 @@
 #include "elements.hpp"
 #include <gio/gio.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <pwd.h>
+#include <sys/stat.h>
 #include <cctype>
 
 #include <X11/Xlib.h>
@@ -822,8 +825,38 @@ void removeDesktopNotification(const std::string& id) {
 }
 
 DeviceAuthCapabilities queryDeviceAuthCapabilities() {
-    bool hasPolkit = linuxBusHasOwner(linuxSystemBus(), "org.freedesktop.PolicyKit1");
-    return {false, hasPolkit, false, ""};
+    DeviceAuthCapabilities caps;
+    caps.biometricsOrCompanion = false;
+    caps.deviceOwnerAuth = false;
+    caps.embeddedViewSupported = false;
+    caps.inlinePasswordVerification = linuxCanVerifyCurrentUserPassword();
+    caps.currentUserDisplayName = linuxCurrentUserDisplayName();
+    return caps;
+}
+
+SystemSessionCapabilities querySystemSessionCapabilities() {
+    bool hasLogin1 = linuxBusHasOwner(linuxSystemBus(), "org.freedesktop.login1");
+    GDBusConnection* sess = linuxSessionBus();
+    bool hasScreenSaver = linuxBusHasOwner(sess, "org.freedesktop.ScreenSaver") ||
+                          linuxBusHasOwner(sess, "org.gnome.ScreenSaver") ||
+                          linuxBusHasOwner(sess, "org.mate.ScreenSaver") ||
+                          linuxBusHasOwner(sess, "org.cinnamon.ScreenSaver");
+    return {hasLogin1 || hasScreenSaver, hasLogin1, hasLogin1};
+}
+
+uint64_t addSystemSessionListener(SystemSessionHandler handler) {
+    linuxSessionMonitor().ensureStarted();
+    return detail::WindowAccess::addSystemSessionListenerInternal(std::move(handler));
+}
+
+void removeSystemSessionListener(uint64_t listenerId) {
+    detail::WindowAccess::removeSystemSessionListenerInternal(listenerId);
+}
+
+namespace detail {
+DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
+    return linuxVerifyCurrentUserPasswordSync(password);
+}
 }
 
 ShareCapabilities queryShareCapabilities() {
@@ -921,6 +954,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     LinuxDesktopSettings desktop;
     std::map<Window,std::shared_ptr<PortalFileDialog>> dialogs;
     std::map<Window,std::shared_ptr<LinuxDeviceAuthRequest>> authRequests;
+    std::map<Window,std::shared_ptr<LinuxPasswordVerifyRequest>> passwordRequests;
     std::map<Window,std::unique_ptr<LinuxWindow>> windows;
     std::function<bool(PlatformApp&,std::shared_ptr<PlatformApp>,Window)> create;
     create = [&](PlatformApp& target,std::shared_ptr<PlatformApp> child,Window owner) {
@@ -980,7 +1014,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             [&,w](DeviceAuthRequest req, DeviceAuthCompletion completion) -> bool {
                 auto& request = authRequests[w->win];
                 if (!w->running || (request && !request->finished())) return false;
-                request = std::make_shared<LinuxDeviceAuthRequest>(linuxSystemBus(), std::move(completion));
+                request = std::make_shared<LinuxDeviceAuthRequest>(std::move(completion));
                 request->start(req);
                 return true;
             },
@@ -989,6 +1023,23 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 if (it != authRequests.end()) { auto request = it->second; request->cancel(); }
             },
             [](std::optional<Rect>) -> bool { return false; });
+        detail::WindowAccess::attachPasswordVerification(target,
+            [&,w](std::string password, DeviceAuthCompletion completion) -> bool {
+                auto& request = passwordRequests[w->win];
+                if (!w->running || (request && !request->finished())) {
+                    detail::secureZeroString(password);
+                    return false;
+                }
+                request = std::make_shared<LinuxPasswordVerifyRequest>(std::move(completion));
+                request->start(std::move(password));
+                return true;
+            },
+            [&,w] {
+                auto it = passwordRequests.find(w->win);
+                if (it != passwordRequests.end()) { auto request = it->second; request->cancel(); }
+            });
+        linuxSessionMonitor().ensureStarted();
+        detail::WindowAccess::registerSessionApp(&target);
         detail::WindowAccess::attachSharing(target,
             [](ShareRequest, ShareCompletion completion) -> bool {
                 if (completion) completion({ShareStatus::Unavailable, {}, "Native share picker is unavailable on X11"});
@@ -1089,6 +1140,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             detail::WindowAccess::detach(w.app);
             dialogs.erase(w.win);
             authRequests.erase(w.win);
+            passwordRequests.erase(w.win);
             it = windows.erase(it);
         }
         if (appHost.lifecycle.onBackgroundTick && !appHost.quitRequested) {

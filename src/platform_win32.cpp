@@ -40,6 +40,32 @@
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1
+#endif
+#ifndef WTS_CONSOLE_CONNECT
+#define WTS_CONSOLE_CONNECT 0x1
+#define WTS_CONSOLE_DISCONNECT 0x2
+#define WTS_REMOTE_CONNECT 0x3
+#define WTS_REMOTE_DISCONNECT 0x4
+#define WTS_SESSION_LOCK 0x7
+#define WTS_SESSION_UNLOCK 0x8
+#endif
+#ifndef NOTIFY_FOR_THIS_SESSION
+#define NOTIFY_FOR_THIS_SESSION 0
+#endif
+#ifndef PBT_APMSUSPEND
+#define PBT_APMSUSPEND 0x0004
+#endif
+#ifndef PBT_APMRESUMESUSPEND
+#define PBT_APMRESUMESUSPEND 0x0007
+#endif
+#ifndef PBT_APMRESUMEAUTOMATIC
+#define PBT_APMRESUMEAUTOMATIC 0x0012
+#endif
+#ifndef CREDUIWIN_ENUMERATE_CURRENT_USER
+#define CREDUIWIN_ENUMERATE_CURRENT_USER 0x00000200
+#endif
 
 namespace lg {
 
@@ -115,7 +141,15 @@ struct Win32Host {
     bool momentum = false;
     std::optional<QueuedFileDialog> queuedDialog;
     IFileDialog* activeDialog = nullptr;
-    std::shared_ptr<std::atomic<bool>> activeAuthCancel;
+    struct Win32AuthJob {
+        std::atomic<bool> cancelled{false};
+        std::mutex mu;
+        IUnknown* asyncInfo = nullptr; // IAsyncInfo* when a WinRT UserConsentVerifier call is active
+        DeviceAuthCompletion completion;
+    };
+    std::shared_ptr<Win32AuthJob> activeAuthJob;
+    std::shared_ptr<Win32AuthJob> activePasswordJob;
+    bool wtsRegistered = false;
     AppMenuBarView menuBarView;
     uint64_t menuBarRevision = 0;
     uint64_t menuRevealRevision = 0;
@@ -333,6 +367,53 @@ static void syncWin32MenuBar(Win32Host& host, uint64_t& lastRevealRev) {
     }
 }
 
+static std::vector<HWND>& win32SessionWindows() {
+    static std::vector<HWND> hwnds;
+    return hwnds;
+}
+using WtsRegisterFn = BOOL (WINAPI*)(HWND, DWORD);
+using WtsUnregisterFn = BOOL (WINAPI*)(HWND);
+static WtsRegisterFn loadWtsRegister() {
+    static HMODULE mod = LoadLibraryW(L"wtsapi32.dll");
+    return mod ? reinterpret_cast<WtsRegisterFn>(GetProcAddress(mod, "WTSRegisterSessionNotification")) : nullptr;
+}
+static WtsUnregisterFn loadWtsUnregister() {
+    static HMODULE mod = LoadLibraryW(L"wtsapi32.dll");
+    return mod ? reinterpret_cast<WtsUnregisterFn>(GetProcAddress(mod, "WTSUnRegisterSessionNotification")) : nullptr;
+}
+static void registerWin32SessionWindow(Win32Host& host) {
+    if (!host.hwnd) return;
+    auto& hwnds = win32SessionWindows();
+    if (std::find(hwnds.begin(), hwnds.end(), host.hwnd) == hwnds.end()) hwnds.push_back(host.hwnd);
+    if (!host.wtsRegistered) {
+        if (auto fn = loadWtsRegister()) host.wtsRegistered = fn(host.hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+    }
+    if (host.app) detail::WindowAccess::registerSessionApp(host.app);
+}
+static void unregisterWin32SessionWindow(Win32Host& host, HWND hwnd) {
+    if (host.wtsRegistered) {
+        if (auto fn = loadWtsUnregister()) fn(hwnd);
+        host.wtsRegistered = false;
+    }
+    auto& hwnds = win32SessionWindows();
+    hwnds.erase(std::remove(hwnds.begin(), hwnds.end(), hwnd), hwnds.end());
+    if (host.app) detail::WindowAccess::unregisterSessionApp(host.app);
+}
+static void dispatchWin32SessionEventFromWindow(HWND hwnd, SystemSessionEvent ev) {
+    auto& hwnds = win32SessionWindows();
+    if (!hwnds.empty() && hwnds.front() != hwnd) return;
+    static std::chrono::steady_clock::time_point lastWake{};
+    if (ev == SystemSessionEvent::DidWake) {
+        auto now = std::chrono::steady_clock::now();
+        if (lastWake.time_since_epoch().count() != 0 &&
+            std::chrono::duration<double>(now - lastWake).count() < 1.0) {
+            return;
+        }
+        lastWake = now;
+    }
+    detail::WindowAccess::dispatchSystemSessionEvent(ev);
+}
+
 LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* host = reinterpret_cast<Win32Host*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -362,6 +443,32 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SETTINGCHANGE:
             if (host->hwnd) detail::WindowAccess::updatePreferences(*host->app, querySystemPreferences());
             return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_WTSSESSION_CHANGE:
+            switch (wp) {
+                case WTS_SESSION_LOCK:
+                    dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::ScreenLocked);
+                    break;
+                case WTS_SESSION_UNLOCK:
+                    dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::ScreenUnlocked);
+                    break;
+                case WTS_CONSOLE_DISCONNECT:
+                case WTS_REMOTE_DISCONNECT:
+                    dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::SessionResigned);
+                    break;
+                case WTS_CONSOLE_CONNECT:
+                case WTS_REMOTE_CONNECT:
+                    dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::SessionActivated);
+                    break;
+                default: break;
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMSUSPEND) {
+                dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::WillSleep);
+            } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                dispatchWin32SessionEventFromWindow(hwnd, SystemSessionEvent::DidWake);
+            }
+            return TRUE;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && host->textCursor) {
                 SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32513)));
@@ -711,7 +818,9 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            unregisterWin32SessionWindow(*host, hwnd);
             detail::WindowAccess::detachDialogs(*host->app);
+            detail::WindowAccess::detachDeviceAuth(*host->app);
             host->hwnd = nullptr;
             if (auto owner = GetWindow(hwnd,GW_OWNER)) {
                 EnableWindow(owner,TRUE);
@@ -946,16 +1055,453 @@ void removeDesktopNotification(const std::string& id) {
 }
 
 namespace {
+
+struct WideSecretScrubber {
+    std::wstring& s;
+    ~WideSecretScrubber() {
+        if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
+        s.clear();
+    }
+};
+
 using CredUIPromptFn = DWORD (WINAPI*)(PCREDUI_INFOW, DWORD, ULONG*, LPCVOID, ULONG, LPVOID*, ULONG*, BOOL*, DWORD);
+using CredUnPackFn = BOOL (WINAPI*)(DWORD, PVOID, DWORD, LPWSTR, DWORD*, LPWSTR, DWORD*, LPWSTR, DWORD*);
+using GetUserNameExWFn = BOOLEAN (WINAPI*)(int, LPWSTR, PULONG);
+
 static CredUIPromptFn loadWinCredPrompt() {
     static HMODULE mod = LoadLibraryW(L"credui.dll");
     return mod ? reinterpret_cast<CredUIPromptFn>(GetProcAddress(mod, "CredUIPromptForWindowsCredentialsW")) : nullptr;
 }
+static CredUnPackFn loadWinCredUnpack() {
+    static HMODULE mod = LoadLibraryW(L"credui.dll");
+    return mod ? reinterpret_cast<CredUnPackFn>(GetProcAddress(mod, "CredUnPackAuthenticationBufferW")) : nullptr;
+}
+
+static bool queryTokenUserSid(HANDLE token, std::vector<BYTE>& outBuf, PSID& outSid) {
+    outBuf.clear();
+    outSid = nullptr;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    outBuf.resize(needed);
+    if (!GetTokenInformation(token, TokenUser, outBuf.data(), needed, &needed)) {
+        outBuf.clear();
+        return false;
+    }
+    auto* tu = reinterpret_cast<TOKEN_USER*>(outBuf.data());
+    if (!tu || !tu->User.Sid || !IsValidSid(tu->User.Sid)) {
+        outBuf.clear();
+        return false;
+    }
+    outSid = tu->User.Sid;
+    return true;
+}
+
+static bool queryCurrentProcessUserSid(std::vector<BYTE>& outBuf, PSID& outSid) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    bool ok = queryTokenUserSid(tok, outBuf, outSid);
+    CloseHandle(tok);
+    return ok;
+}
+
+static bool resolveCurrentWindowsUser(std::wstring& outUser, std::wstring& outDomain) {
+    outUser.clear();
+    outDomain.clear();
+    std::vector<BYTE> sidBuf;
+    PSID sid = nullptr;
+    if (!queryCurrentProcessUserSid(sidBuf, sid)) return false;
+    DWORD userLen = 0, domLen = 0;
+    SID_NAME_USE use = SidTypeUnknown;
+    LookupAccountSidW(nullptr, sid, nullptr, &userLen, nullptr, &domLen, &use);
+    if (userLen == 0) return false;
+    std::wstring user(userLen, L'\0');
+    std::wstring dom(std::max<DWORD>(domLen, 1), L'\0');
+    if (!LookupAccountSidW(nullptr, sid, user.data(), &userLen, dom.data(), &domLen, &use)) return false;
+    user.resize(wcslen(user.c_str()));
+    dom.resize(wcslen(dom.c_str()));
+    outUser = std::move(user);
+    outDomain = std::move(dom);
+    return !outUser.empty();
+}
+
+static std::string win32CurrentUserDisplayName() {
+    static HMODULE sec = LoadLibraryW(L"secur32.dll");
+    static auto getUserNameEx = sec ? reinterpret_cast<GetUserNameExWFn>(GetProcAddress(sec, "GetUserNameExW")) : nullptr;
+    if (getUserNameEx) {
+        ULONG len = 0;
+        constexpr int kNameDisplay = 3;
+        getUserNameEx(kNameDisplay, nullptr, &len);
+        if (len > 1) {
+            std::wstring buf(len, L'\0');
+            if (getUserNameEx(kNameDisplay, buf.data(), &len)) {
+                buf.resize(wcslen(buf.c_str()));
+                std::string utf8 = wideToUtf8(buf.c_str());
+                if (!utf8.empty()) return utf8;
+            }
+        }
+    }
+    std::wstring user, dom;
+    if (resolveCurrentWindowsUser(user, dom)) return wideToUtf8(user.c_str());
+    return {};
+}
+
+static bool verifySidMatchesCurrentUserSid(PSID candidateSid) {
+    if (!candidateSid || !IsValidSid(candidateSid)) return false;
+    std::vector<BYTE> currentBuf;
+    PSID currentSid = nullptr;
+    if (!queryCurrentProcessUserSid(currentBuf, currentSid)) return false;
+    return EqualSid(candidateSid, currentSid) != FALSE;
+}
+
+static bool verifyTokenMatchesCurrentUserSid(HANDLE logonToken) {
+    if (!logonToken) return false;
+    std::vector<BYTE> logonBuf;
+    PSID logonSid = nullptr;
+    if (!queryTokenUserSid(logonToken, logonBuf, logonSid)) return false;
+    return verifySidMatchesCurrentUserSid(logonSid);
+}
+
+static DeviceAuthResult verifyWindowsPasswordForAccount(const std::wstring& user,
+                                                        const std::wstring& domain,
+                                                        std::wstring& password) {
+    WideSecretScrubber scrub{password};
+    if (user.empty() || password.empty()) {
+        return {DeviceAuthStatus::Failed, "Password is empty"};
+    }
+    HANDLE logonToken = nullptr;
+    const wchar_t* domPtr = domain.empty() ? nullptr : domain.c_str();
+    BOOL ok = LogonUserW(user.c_str(), domPtr, password.c_str(),
+                         LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &logonToken);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok && err == ERROR_LOGON_TYPE_NOT_GRANTED) {
+        ok = LogonUserW(user.c_str(), domPtr, password.c_str(),
+                        LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, &logonToken);
+        err = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    if (!password.empty()) {
+        SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+        password.clear();
+    }
+    if (!ok || !logonToken) {
+        if (err == ERROR_PRIVILEGE_NOT_HELD) {
+            return {DeviceAuthStatus::Unavailable, "Windows logon verification privilege unavailable"};
+        }
+        return {DeviceAuthStatus::Failed, "Windows credential verification failed (code " + std::to_string(err) + ")"};
+    }
+    bool sameUser = verifyTokenMatchesCurrentUserSid(logonToken);
+    CloseHandle(logonToken);
+    if (!sameUser) {
+        return {DeviceAuthStatus::Failed, "Authenticated account does not match the current user"};
+    }
+    return {DeviceAuthStatus::Matched, {}};
+}
+
+// Raw WinRT COM ABI for Windows.Security.Credentials.UI.UserConsentVerifier (works on MSVC & MinGW).
+using LgHSTRING = void*;
+enum class WinRtAsyncStatus : UINT32 { Started = 0, Completed = 1, Canceled = 2, Error = 3 };
+enum class WinRtConsentAvailability : INT32 {
+    Available = 0, DeviceNotPresent = 1, NotConfiguredForUser = 2, DisabledByPolicy = 3, DeviceBusy = 4
+};
+enum class WinRtConsentResult : INT32 {
+    Verified = 0, DeviceNotPresent = 1, NotConfiguredForUser = 2, DisabledByPolicy = 3,
+    DeviceBusy = 4, RetriesExhausted = 5, Canceled = 6
+};
+
+struct LgIInspectable : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG*, IID**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(LgHSTRING*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(INT32*) = 0;
+};
+
+struct LgIAsyncInfo : public LgIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Id(UINT32*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Status(WinRtAsyncStatus*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Cancel() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+template<typename TResult> struct LgIAsyncOperation;
+template<typename TResult>
+struct LgIAsyncOperationCompletedHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(LgIAsyncOperation<TResult>* asyncInfo, WinRtAsyncStatus status) = 0;
+};
+template<typename TResult>
+struct LgIAsyncOperation : public LgIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE put_Completed(LgIAsyncOperationCompletedHandler<TResult>* handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Completed(LgIAsyncOperationCompletedHandler<TResult>** handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResults(TResult* results) = 0;
+};
+
+struct LgIUserConsentVerifierStatics : public LgIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE CheckAvailabilityAsync(LgIAsyncOperation<WinRtConsentAvailability>** op) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RequestVerificationAsync(LgHSTRING message, LgIAsyncOperation<WinRtConsentResult>** op) = 0;
+};
+
+struct LgIUserConsentVerifierInterop : public LgIInspectable {
+    virtual HRESULT STDMETHODCALLTYPE RequestVerificationForWindowAsync(HWND appWindow, LgHSTRING message, REFIID riid, void** asyncOp) = 0;
+};
+
+static const IID kIidIAgileObject = {0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
+static const IID kIidIAsyncInfo = {0x00000036, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+static const IID kIidUserConsentVerifierStatics = {0xaf4f3f91, 0x564c, 0x4ddc, {0xb8, 0xb5, 0x97, 0x34, 0x47, 0x62, 0x7c, 0x65}};
+static const IID kIidUserConsentVerifierInterop = {0x39e050c3, 0x4e74, 0x441a, {0x8d, 0xc0, 0xb8, 0x11, 0x04, 0xdf, 0x94, 0x9c}};
+static const IID kIidAsyncHandlerAvail = {0x28988174, 0xace2, 0x5c15, {0xa0, 0xdf, 0x58, 0x0a, 0x26, 0xd9, 0x42, 0x94}};
+static const IID kIidAsyncOpResult = {0xfd596ffd, 0x2318, 0x558f, {0x9d, 0xbe, 0xd2, 0x1d, 0xf4, 0x37, 0x64, 0xa5}};
+static const IID kIidAsyncHandlerResult = {0x0cffc6c9, 0x4c2b, 0x5cd4, {0xb3, 0x8c, 0x7b, 0x8d, 0xf3, 0xff, 0x5a, 0xfb}};
+
+struct WinRtCombase {
+    using RoInitFn = HRESULT (WINAPI*)(int);
+    using RoUninitFn = void (WINAPI*)();
+    using RoGetFactoryFn = HRESULT (WINAPI*)(LgHSTRING, REFIID, void**);
+    using WinCreateStrFn = HRESULT (WINAPI*)(LPCWSTR, UINT32, LgHSTRING*);
+    using WinDeleteStrFn = HRESULT (WINAPI*)(LgHSTRING);
+    RoInitFn roInit = nullptr;
+    RoUninitFn roUninit = nullptr;
+    RoGetFactoryFn roGetFactory = nullptr;
+    WinCreateStrFn createString = nullptr;
+    WinDeleteStrFn deleteString = nullptr;
+    bool loaded() const { return roInit && roUninit && roGetFactory && createString && deleteString; }
+};
+
+static const WinRtCombase& loadWinRtCombase() {
+    static WinRtCombase api = [] {
+        WinRtCombase out;
+        HMODULE mod = LoadLibraryW(L"combase.dll");
+        if (!mod) return out;
+        out.roInit = reinterpret_cast<WinRtCombase::RoInitFn>(GetProcAddress(mod, "RoInitialize"));
+        out.roUninit = reinterpret_cast<WinRtCombase::RoUninitFn>(GetProcAddress(mod, "RoUninitialize"));
+        out.roGetFactory = reinterpret_cast<WinRtCombase::RoGetFactoryFn>(GetProcAddress(mod, "RoGetActivationFactory"));
+        out.createString = reinterpret_cast<WinRtCombase::WinCreateStrFn>(GetProcAddress(mod, "WindowsCreateString"));
+        out.deleteString = reinterpret_cast<WinRtCombase::WinDeleteStrFn>(GetProcAddress(mod, "WindowsDeleteString"));
+        return out;
+    }();
+    return api;
+}
+
+template<typename TResult>
+class WinRtAsyncWaiter final : public LgIAsyncOperationCompletedHandler<TResult> {
+public:
+    explicit WinRtAsyncWaiter(const IID& handlerIid) : handlerIid_(handlerIid) {
+        event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~WinRtAsyncWaiter() {
+        if (event_) CloseHandle(event_);
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, handlerIid_) || IsEqualIID(riid, kIidIAgileObject)) {
+            *ppv = static_cast<LgIAsyncOperationCompletedHandler<TResult>*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(refs_.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = static_cast<ULONG>(refs_.fetch_sub(1) - 1);
+        if (r == 0) delete this;
+        return r;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(LgIAsyncOperation<TResult>*, WinRtAsyncStatus status) override {
+        status_.store(status);
+        if (event_) SetEvent(event_);
+        return S_OK;
+    }
+    bool wait(DWORD timeoutMs, WinRtAsyncStatus& outStatus) {
+        if (!event_) return false;
+        if (WaitForSingleObject(event_, timeoutMs) != WAIT_OBJECT_0) return false;
+        outStatus = status_.load();
+        return true;
+    }
+private:
+    IID handlerIid_;
+    HANDLE event_ = nullptr;
+    std::atomic<ULONG> refs_{1};
+    std::atomic<WinRtAsyncStatus> status_{WinRtAsyncStatus::Started};
+};
+
+struct ScopedHString {
+    const WinRtCombase& api;
+    LgHSTRING h = nullptr;
+    ScopedHString(const WinRtCombase& a, const std::wstring& s) : api(a) {
+        api.createString(s.c_str(), static_cast<UINT32>(s.size()), &h);
+    }
+    ~ScopedHString() { if (h) api.deleteString(h); }
+};
+
+static WinRtConsentAvailability queryWindowsHelloAvailabilityMta() {
+    const auto& api = loadWinRtCombase();
+    if (!api.loaded()) return WinRtConsentAvailability::DeviceNotPresent;
+    WinRtConsentAvailability availability = WinRtConsentAvailability::DeviceNotPresent;
+    std::thread([&] {
+        HRESULT hrInit = api.roInit(1 /* RO_INIT_MULTITHREADED */);
+        bool didInit = (hrInit == S_OK || hrInit == S_FALSE);
+        if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) return;
+        ScopedHString cls(api, L"Windows.Security.Credentials.UI.UserConsentVerifier");
+        LgIUserConsentVerifierStatics* rawStatics = nullptr;
+        if (cls.h && SUCCEEDED(api.roGetFactory(cls.h, kIidUserConsentVerifierStatics, reinterpret_cast<void**>(&rawStatics))) && rawStatics) {
+            COMPtr<LgIUserConsentVerifierStatics> statics(rawStatics);
+            LgIAsyncOperation<WinRtConsentAvailability>* rawOp = nullptr;
+            if (SUCCEEDED(statics->CheckAvailabilityAsync(&rawOp)) && rawOp) {
+                COMPtr<LgIAsyncOperation<WinRtConsentAvailability>> op(rawOp);
+                auto* waiter = new WinRtAsyncWaiter<WinRtConsentAvailability>(kIidAsyncHandlerAvail);
+                if (SUCCEEDED(op->put_Completed(waiter))) {
+                    WinRtAsyncStatus status = WinRtAsyncStatus::Error;
+                    if (waiter->wait(2000, status) && status == WinRtAsyncStatus::Completed) {
+                        WinRtConsentAvailability res = WinRtConsentAvailability::DeviceNotPresent;
+                        if (SUCCEEDED(op->GetResults(&res))) availability = res;
+                    }
+                }
+                waiter->Release();
+            }
+        }
+        if (didInit) api.roUninit();
+    }).join();
+    return availability;
+}
+
+static bool runWindowsHelloVerification(HWND owner, const std::wstring& message,
+                                        const std::shared_ptr<Win32Host::Win32AuthJob>& job,
+                                        DeviceAuthResult& outResult) {
+    const auto& api = loadWinRtCombase();
+    if (!api.loaded()) return false;
+    HRESULT hrInit = api.roInit(1 /* RO_INIT_MULTITHREADED */);
+    bool didInit = (hrInit == S_OK || hrInit == S_FALSE);
+    if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) return false;
+    struct Uninit { const WinRtCombase& a; bool active; ~Uninit() { if (active) a.roUninit(); } } guard{api, didInit};
+
+    ScopedHString cls(api, L"Windows.Security.Credentials.UI.UserConsentVerifier");
+    ScopedHString msg(api, message);
+    if (!cls.h || !msg.h) return false;
+
+    LgIAsyncOperation<WinRtConsentResult>* rawOp = nullptr;
+    LgIUserConsentVerifierInterop* rawInterop = nullptr;
+    if (owner && SUCCEEDED(api.roGetFactory(cls.h, kIidUserConsentVerifierInterop, reinterpret_cast<void**>(&rawInterop))) && rawInterop) {
+        COMPtr<LgIUserConsentVerifierInterop> interop(rawInterop);
+        HRESULT hr = interop->RequestVerificationForWindowAsync(owner, msg.h, kIidAsyncOpResult, reinterpret_cast<void**>(&rawOp));
+        if (FAILED(hr)) rawOp = nullptr;
+    }
+    if (!rawOp) {
+        LgIUserConsentVerifierStatics* rawStatics = nullptr;
+        if (SUCCEEDED(api.roGetFactory(cls.h, kIidUserConsentVerifierStatics, reinterpret_cast<void**>(&rawStatics))) && rawStatics) {
+            COMPtr<LgIUserConsentVerifierStatics> statics(rawStatics);
+            if (FAILED(statics->RequestVerificationAsync(msg.h, &rawOp))) rawOp = nullptr;
+        }
+    }
+    if (!rawOp) return false;
+    COMPtr<LgIAsyncOperation<WinRtConsentResult>> op(rawOp);
+
+    LgIAsyncInfo* rawInfo = nullptr;
+    if (SUCCEEDED(op->QueryInterface(kIidIAsyncInfo, reinterpret_cast<void**>(&rawInfo))) && rawInfo) {
+        std::lock_guard<std::mutex> lk(job->mu);
+        if (job->cancelled.load()) {
+            rawInfo->Cancel();
+            rawInfo->Release();
+            outResult = {DeviceAuthStatus::Cancelled, "Authentication cancelled"};
+            return true;
+        }
+        job->asyncInfo = rawInfo; // ownership held until cleared below
+    }
+
+    auto clearAsyncInfo = [&] {
+        std::lock_guard<std::mutex> lk(job->mu);
+        if (job->asyncInfo) {
+            job->asyncInfo->Release();
+            job->asyncInfo = nullptr;
+        }
+    };
+
+    auto* waiter = new WinRtAsyncWaiter<WinRtConsentResult>(kIidAsyncHandlerResult);
+    HRESULT hrPut = op->put_Completed(waiter);
+    if (FAILED(hrPut)) {
+        waiter->Release();
+        clearAsyncInfo();
+        return false;
+    }
+    WinRtAsyncStatus status = WinRtAsyncStatus::Error;
+    bool signaled = waiter->wait(INFINITE, status);
+    waiter->Release();
+    clearAsyncInfo();
+
+    if (job->cancelled.load() || !signaled || status == WinRtAsyncStatus::Canceled) {
+        outResult = {DeviceAuthStatus::Cancelled, "Authentication cancelled"};
+        return true;
+    }
+    if (status != WinRtAsyncStatus::Completed) {
+        outResult = {DeviceAuthStatus::Failed, "Windows Hello verification failed"};
+        return true;
+    }
+    WinRtConsentResult consent = WinRtConsentResult::DeviceNotPresent;
+    if (FAILED(op->GetResults(&consent))) {
+        outResult = {DeviceAuthStatus::Failed, "Failed to read Windows Hello result"};
+        return true;
+    }
+    switch (consent) {
+        case WinRtConsentResult::Verified:
+            outResult = {DeviceAuthStatus::Matched, {}};
+            return true;
+        case WinRtConsentResult::Canceled:
+            outResult = {DeviceAuthStatus::Cancelled, {}};
+            return true;
+        case WinRtConsentResult::DeviceNotPresent:
+        case WinRtConsentResult::NotConfiguredForUser:
+        case WinRtConsentResult::DisabledByPolicy:
+            outResult = {DeviceAuthStatus::Unavailable, "Windows Hello is not configured or available"};
+            return true;
+        default:
+            outResult = {DeviceAuthStatus::Failed, "Windows Hello verification was rejected"};
+            return true;
+    }
+}
+
 } // namespace
 
 DeviceAuthCapabilities queryDeviceAuthCapabilities() {
-    bool hasCredUI = loadWinCredPrompt() != nullptr;
-    return {false, hasCredUI, false, hasCredUI ? "Windows Hello" : ""};
+    DeviceAuthCapabilities caps;
+    bool helloAvailable = (queryWindowsHelloAvailabilityMta() == WinRtConsentAvailability::Available);
+    std::wstring user, domain;
+    bool hasCurrentUser = resolveCurrentWindowsUser(user, domain);
+    bool hasVerifiedCredUI = hasCurrentUser && loadWinCredPrompt() != nullptr && loadWinCredUnpack() != nullptr;
+    caps.biometricsOrCompanion = helloAvailable;
+    caps.deviceOwnerAuth = helloAvailable || hasVerifiedCredUI;
+    caps.embeddedViewSupported = false;
+    caps.biometryLabel = helloAvailable ? "Windows Hello" : "";
+    caps.inlinePasswordVerification = hasCurrentUser;
+    caps.currentUserDisplayName = win32CurrentUserDisplayName();
+    return caps;
+}
+
+SystemSessionCapabilities querySystemSessionCapabilities() {
+    bool hasWts = loadWtsRegister() != nullptr;
+    return {hasWts, true, hasWts};
+}
+
+uint64_t addSystemSessionListener(SystemSessionHandler handler) {
+    return detail::WindowAccess::addSystemSessionListenerInternal(std::move(handler));
+}
+
+void removeSystemSessionListener(uint64_t listenerId) {
+    detail::WindowAccess::removeSystemSessionListenerInternal(listenerId);
+}
+
+namespace detail {
+bool verifyWindowsSidMatchesCurrentUser(const void* sid) {
+    return verifySidMatchesCurrentUserSid(const_cast<void*>(sid));
+}
+DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
+    struct Scrub { std::string& s; ~Scrub() { secureZeroString(s); } } scrub{password};
+    if (password.empty()) return {DeviceAuthStatus::Failed, "Password is empty"};
+    std::wstring user, dom;
+    if (!resolveCurrentWindowsUser(user, dom)) {
+        return {DeviceAuthStatus::Unavailable, "Current Windows user identity unavailable"};
+    }
+    std::wstring widePw = utf8ToWideClip(password);
+    secureZeroString(password);
+    return verifyWindowsPasswordForAccount(user, dom, widePw);
+}
 }
 
 ShareCapabilities queryShareCapabilities() {
@@ -1130,41 +1676,69 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         detail::WindowAccess::attachDeviceAuth(app,
             [&host](DeviceAuthRequest req, DeviceAuthCompletion completion) -> bool {
                 if (!host.hwnd) return false;
-                auto promptFn = loadWinCredPrompt();
-                if (!promptFn) {
-                    auto* del = new Win32AuthDelivery{std::move(completion),
-                        {DeviceAuthStatus::Unavailable, "Windows credential prompt is unavailable"}};
-                    return PostMessageW(host.hwnd, kAuthCompleteMessage, 0, reinterpret_cast<LPARAM>(del)) != FALSE;
-                }
-                auto cancelled = std::make_shared<std::atomic<bool>>(false);
-                host.activeAuthCancel = cancelled;
+                auto job = std::make_shared<Win32Host::Win32AuthJob>();
+                job->completion = completion;
+                host.activeAuthJob = job;
                 HWND owner = host.hwnd;
-                std::wstring caption = L"Authentication Required";
                 std::wstring msg = utf8ToWideClip(req.reason.empty() ? "Verify your identity to continue." : req.reason);
-                std::thread([promptFn, owner, caption, msg, cancelled, completion = std::move(completion)]() mutable {
-                    CREDUI_INFOW info{};
-                    info.cbSize = sizeof(info);
-                    info.hwndParent = owner;
-                    info.pszCaptionText = caption.c_str();
-                    info.pszMessageText = msg.c_str();
-                    ULONG authPkg = 0;
-                    LPVOID outBuf = nullptr;
-                    ULONG outSize = 0;
-                    DWORD err = promptFn(&info, 0, &authPkg, nullptr, 0, &outBuf, &outSize, nullptr,
-                                         CREDUIWIN_GENERIC);
-                    if (outBuf) {
-                        SecureZeroMemory(outBuf, outSize);
-                        CoTaskMemFree(outBuf);
-                    }
-                    DeviceAuthResult res;
-                    if (cancelled->load() || err == ERROR_CANCELLED) {
-                        res.status = DeviceAuthStatus::Cancelled;
-                    } else if (err == ERROR_SUCCESS) {
-                        res.status = DeviceAuthStatus::Matched;
+                bool allowPasswordFallback = req.allowPasswordFallback;
+                std::thread([owner, msg, allowPasswordFallback, job, completion = std::move(completion)]() mutable {
+                    DeviceAuthResult res{DeviceAuthStatus::Unavailable, "Device-owner authentication is unavailable"};
+                    bool helloReady = (queryWindowsHelloAvailabilityMta() == WinRtConsentAvailability::Available);
+                    if (helloReady) {
+                        if (!runWindowsHelloVerification(owner, msg, job, res)) {
+                            res = {DeviceAuthStatus::Unavailable, "Windows Hello verification could not start"};
+                        }
+                    } else if (allowPasswordFallback) {
+                        auto promptFn = loadWinCredPrompt();
+                        auto unpackFn = loadWinCredUnpack();
+                        if (!promptFn || !unpackFn) {
+                            res = {DeviceAuthStatus::Unavailable, "Windows credential prompt is unavailable"};
+                        } else {
+                            CREDUI_INFOW info{};
+                            info.cbSize = sizeof(info);
+                            info.hwndParent = owner;
+                            std::wstring caption = L"Authentication Required";
+                            info.pszCaptionText = caption.c_str();
+                            info.pszMessageText = msg.c_str();
+                            ULONG authPkg = 0;
+                            LPVOID outBuf = nullptr;
+                            ULONG outSize = 0;
+                            DWORD err = promptFn(&info, 0, &authPkg, nullptr, 0, &outBuf, &outSize, nullptr,
+                                                 CREDUIWIN_GENERIC | CREDUIWIN_ENUMERATE_CURRENT_USER);
+                            if (job->cancelled.load() || err == ERROR_CANCELLED) {
+                                if (outBuf) { SecureZeroMemory(outBuf, outSize); CoTaskMemFree(outBuf); }
+                                res = {DeviceAuthStatus::Cancelled, {}};
+                            } else if (err == ERROR_SUCCESS && outBuf && outSize > 0) {
+                                DWORD userLen = 0, domLen = 0, passLen = 0;
+                                unpackFn(0, outBuf, outSize, nullptr, &userLen, nullptr, &domLen, nullptr, &passLen);
+                                std::wstring user(std::max<DWORD>(userLen, 1), L'\0');
+                                std::wstring dom(std::max<DWORD>(domLen, 1), L'\0');
+                                std::wstring pass(std::max<DWORD>(passLen, 1), L'\0');
+                                WideSecretScrubber passScrub{pass};
+                                BOOL unpacked = unpackFn(0, outBuf, outSize,
+                                                         user.data(), &userLen,
+                                                         dom.data(), &domLen,
+                                                         pass.data(), &passLen);
+                                SecureZeroMemory(outBuf, outSize);
+                                CoTaskMemFree(outBuf);
+                                if (!unpacked) {
+                                    res = {DeviceAuthStatus::Failed, "Failed to unpack Windows credentials for verification"};
+                                } else {
+                                    user.resize(wcslen(user.c_str()));
+                                    dom.resize(wcslen(dom.c_str()));
+                                    pass.resize(wcslen(pass.c_str()));
+                                    res = verifyWindowsPasswordForAccount(user, dom, pass);
+                                }
+                            } else {
+                                if (outBuf) { SecureZeroMemory(outBuf, outSize); CoTaskMemFree(outBuf); }
+                                res = {DeviceAuthStatus::Failed, "Windows credential prompt failed (code " + std::to_string(err) + ")"};
+                            }
+                        }
                     } else {
-                        res.status = DeviceAuthStatus::Failed;
-                        res.message = "Windows authentication failed (code " + std::to_string(err) + ")";
+                        res = {DeviceAuthStatus::Unavailable, "Windows Hello is unavailable"};
                     }
+                    if (job->cancelled.load()) return;
                     auto* del = new Win32AuthDelivery{std::move(completion), std::move(res)};
                     if (!PostMessageW(owner, kAuthCompleteMessage, 0, reinterpret_cast<LPARAM>(del))) {
                         delete del;
@@ -1173,9 +1747,66 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 return true;
             },
             [&host] {
-                if (host.activeAuthCancel) host.activeAuthCancel->store(true);
+                if (!host.activeAuthJob) return;
+                auto job = std::exchange(host.activeAuthJob, {});
+                job->cancelled.store(true);
+                {
+                    std::lock_guard<std::mutex> lk(job->mu);
+                    if (job->asyncInfo) {
+                        static_cast<LgIAsyncInfo*>(job->asyncInfo)->Cancel();
+                    }
+                }
+                auto done = std::exchange(job->completion, {});
+                if (done) done({DeviceAuthStatus::Cancelled, "Authentication cancelled"});
             },
             [](std::optional<Rect>) -> bool { return false; });
+        detail::WindowAccess::attachPasswordVerification(app,
+            [&host](std::string password, DeviceAuthCompletion completion) -> bool {
+                if (!host.hwnd) {
+                    detail::secureZeroString(password);
+                    return false;
+                }
+                auto job = std::make_shared<Win32Host::Win32AuthJob>();
+                job->completion = completion;
+                host.activePasswordJob = job;
+                HWND owner = host.hwnd;
+                auto pwBuf = std::make_shared<std::string>(std::move(password));
+                std::thread([owner, job, pwBuf, completion = std::move(completion)]() mutable {
+                    DeviceAuthResult res;
+                    if (job->cancelled.load()) {
+                        detail::secureZeroString(*pwBuf);
+                        return;
+                    }
+                    if (pwBuf->empty()) {
+                        res = {DeviceAuthStatus::Failed, "Password is empty"};
+                    } else {
+                        std::wstring user, dom;
+                        if (!resolveCurrentWindowsUser(user, dom)) {
+                            detail::secureZeroString(*pwBuf);
+                            res = {DeviceAuthStatus::Unavailable, "Current Windows user identity unavailable"};
+                        } else {
+                            std::wstring widePw = utf8ToWideClip(*pwBuf);
+                            detail::secureZeroString(*pwBuf);
+                            res = verifyWindowsPasswordForAccount(user, dom, widePw);
+                        }
+                    }
+                    detail::secureZeroString(*pwBuf);
+                    if (job->cancelled.load()) return;
+                    auto* del = new Win32AuthDelivery{std::move(completion), std::move(res)};
+                    if (!PostMessageW(owner, kAuthCompleteMessage, 0, reinterpret_cast<LPARAM>(del))) {
+                        delete del;
+                    }
+                }).detach();
+                return true;
+            },
+            [&host] {
+                if (!host.activePasswordJob) return;
+                auto job = std::exchange(host.activePasswordJob, {});
+                job->cancelled.store(true);
+                auto done = std::exchange(job->completion, {});
+                if (done) done({DeviceAuthStatus::Cancelled, "Password verification cancelled"});
+            });
+        registerWin32SessionWindow(host);
         detail::WindowAccess::attachSharing(app,
             [](ShareRequest, ShareCompletion completion) -> bool {
                 if (completion) completion({ShareStatus::Unavailable, {}, "Native share picker is unavailable on Win32"});
