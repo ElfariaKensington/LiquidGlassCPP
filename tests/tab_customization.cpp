@@ -121,10 +121,71 @@ void motion() {
     tab.tick(.5f);
     check(tab.frame.x == 200 && !tab.transition.running());
 }
+
+void dragResistanceAndPreview() {
+    const Rect track{100, 8, 600, 36};
+    const Rect home{400, 8, 200, 36};
+    const Vec2 origin{500, 26};
+    TabDrag drag;
+
+    // 1. Inside track within ±4pt vertical deadzone: attached with zero vertical drift.
+    drag.update(track, {450, 29});
+    check(!drag.outside && !drag.preview);
+    Rect f = drag.frame(home, track, origin, {450, 29});
+    check(std::abs(f.center().y - track.center().y) < 0.01f);
+    check(std::abs(f.w - (home.w - 5)) < 0.01f);
+
+    // 2. Pulling down past track edge but within detachPadY (18pt): resists leaving row.
+    Vec2 pullingDown{500, track.bottom() + 14.f};
+    drag.update(track, pullingDown);
+    check(!drag.outside && !drag.preview);
+    Rect resisted = drag.frame(home, track, origin, pullingDown);
+    check(resisted.center().y > track.center().y + 1.5f && resisted.center().y < track.center().y + drag.maxRowPullY);
+    check(std::abs(resisted.w - (home.w - 5)) < 0.01f);
+
+    // trackPoint stays inside track vertically for stable horizontal reordering during resistance.
+    Vec2 tp = drag.trackPoint(track, pullingDown);
+    check(track.contains(tp) && std::abs(tp.x - pullingDown.x) < 0.01f);
+
+    // 3. Crossing detachPadY: detaches AND enters preview IMMEDIATELY (no floating pill dead zone).
+    Vec2 detachedPt{500, track.bottom() + drag.detachPadY + 2.f};
+    drag.update(track, detachedPt);
+    check(drag.outside && drag.preview);
+    drag.tick(0.20f);
+    check(drag.progress() == 1.f);
+    Rect card = drag.frame(home, track, origin, detachedPt);
+    check(std::abs(card.w - drag.previewWidth) < 0.01f && std::abs(card.h - drag.previewHeight) < 0.01f);
+    check(std::abs(card.center().x - detachedPt.x) < 0.01f && std::abs(card.center().y - detachedPt.y) < 0.01f);
+
+    // 4. Re-entry hysteresis: still detached at track.bottom() + 10pt (> reenterPadY), reattaches at +4pt.
+    drag.update(track, {500, track.bottom() + drag.reenterPadY + 4.f});
+    check(drag.outside && drag.preview);
+    drag.update(track, {500, track.bottom() + drag.reenterPadY - 2.f});
+    check(!drag.outside && !drag.preview);
+    drag.tick(0.25f);
+    check(drag.progress() == 0.f);
+
+    // 5. Upward and horizontal tear-off also resist then switch immediately to preview.
+    drag.update(track, {500, track.y - drag.detachPadY + 3.f});
+    check(!drag.outside && !drag.preview);
+    drag.update(track, {500, track.y - drag.detachPadY - 2.f});
+    check(drag.outside && drag.preview);
+    drag.update(track, {500, track.center().y});
+    check(!drag.outside && !drag.preview);
+
+    drag.update(track, {track.right() + drag.detachPadX - 4.f, track.center().y});
+    check(!drag.outside && !drag.preview);
+    Rect horizResisted = drag.frame(home, track, origin, {track.right() + drag.detachPadX - 4.f, track.center().y});
+    check(horizResisted.center().x > track.right() - home.w * 0.5f &&
+          horizResisted.center().x < track.right() - home.w * 0.5f + drag.maxRowPullX);
+    drag.update(track, {track.right() + drag.detachPadX + 2.f, track.center().y});
+    check(drag.outside && drag.preview);
+}
 } // namespace
 
 int main() {
     drawingAndActivation();
     capture();
     motion();
+    dragResistanceAndPreview();
 }
