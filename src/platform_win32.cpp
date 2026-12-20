@@ -14,6 +14,15 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <wincred.h>
+#ifdef small
+#undef small
+#endif
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #include <thread>
 #include <atomic>
 
