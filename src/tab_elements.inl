@@ -61,11 +61,13 @@ inline int nextTabIndex(int selected, int count, bool backwards = false) {
 struct TabDrag {
     bool outside = false, preview = false;
     float elapsed = 0;
-    // Tear-off resistance band around the tab strip track, tighter re-entry
-    // hysteresis, and gentle rubber-band pull while resisting detachment.
-    float detachPadY = 18.f, detachPadX = 26.f;
-    float reenterPadY = 6.f, reenterPadX = 8.f;
-    float maxRowPullY = 8.f, maxRowPullX = 6.f;
+    // Firm row-locked drag feel: zero vertical wobble inside the track, heavy
+    // breakaway/end resistance, wide tear-off threshold, and tighter re-entry hysteresis.
+    float detachPadY = 44.f, detachPadX = 48.f;
+    float reenterPadY = 10.f, reenterPadX = 12.f;
+    float maxRowPullY = 4.f, maxRowPullX = 2.5f;
+    float rowBreakaway = 18.f;   // pt of initial slot-hold resistance before full 1:1 tracking
+    float rowResistance = 0.30f; // initial gain inside the breakaway zone (0..1)
     float previewWidth = 112.f, previewHeight = 86.f;
 
     void update(Rect track, Vec2 mouse) {
@@ -81,28 +83,60 @@ struct TabDrag {
     }
     void tick(float dt) { elapsed = clampf(elapsed + (preview ? dt / .16f : -dt / .19f), 0, 1); }
     float progress() const { return elapsed * elapsed * (3 - 2 * elapsed); }
+    // Smooth C1 slot-hold resistance: moves at rowResistance gain near origin, ramping to 1:1.
+    float resistedDeltaX(float dx) const {
+        if (rowBreakaway <= 0.f || rowResistance >= 1.f) return dx;
+        float ax = std::abs(dx);
+        float stiff = clampf(rowResistance, 0.f, 1.f);
+        float eff = ax - (1.f - stiff) * rowBreakaway * (1.f - std::exp(-ax / rowBreakaway));
+        return dx < 0.f ? -eff : eff;
+    }
     // Clamps pointer into the tab strip row while attached so horizontal reordering
     // stays stable even while the pointer tugs vertically within the resistance band.
     Vec2 trackPoint(Rect track, Vec2 mouse) const {
         return {clampf(mouse.x, track.x, std::max(track.x, track.right() - 1.f)), track.center().y};
     }
+    // Edge-past-midpoint slot targeting with hysteresis to prevent twitchy swaps in the row.
+    int targetSlot(const std::vector<Rect> &slots, Rect dragged, int current, float hysteresis = 4.f) const {
+        int count = int(slots.size());
+        if (current < 0 || current >= count) return current;
+        int to = current;
+        for (int i = current - 1; i >= 0; --i) {
+            if (dragged.x < slots[i].center().x - hysteresis) to = i;
+            else break;
+        }
+        if (to == current) {
+            for (int i = current + 1; i < count; ++i) {
+                if (dragged.right() > slots[i].center().x + hysteresis) to = i;
+                else break;
+            }
+        }
+        return to;
+    }
     Rect frame(Rect home, Rect track, Vec2 origin, Vec2 mouse) const {
         float t = progress();
         float width = lerpf(home.w - 5, previewWidth, t), height = lerpf(home.h - 6, previewHeight, t);
-        float rawX = home.center().x + mouse.x - origin.x;
+        float rawX = home.center().x + resistedDeltaX(mouse.x - origin.x);
         float minX = track.x + home.w * 0.5f;
         float maxX = std::max(minX, track.right() - home.w * 0.5f);
         float rowX = clampf(rawX, minX, maxX);
         float overX = rawX < minX ? rawX - minX : (rawX > maxX ? rawX - maxX : 0.f);
         if (overX != 0.f && maxRowPullX > 0.f) {
             float absX = std::abs(overX);
-            float pullX = maxRowPullX * (absX / (absX + 24.f));
+            float pullX = maxRowPullX * (absX / (absX + 48.f));
             rowX += overX < 0.f ? -pullX : pullX;
         }
-        float signedY = mouse.y - track.center().y;
-        float overY = std::max(0.f, std::abs(signedY) - 4.f);
-        float pullY = (overY > 0.f && maxRowPullY > 0.f) ? maxRowPullY * (overY / (overY + 26.f)) : 0.f;
-        float rowY = track.center().y + (signedY < 0.f ? -pullY : pullY);
+        // Locked dead-flat to track center while inside [track.y, track.bottom()];
+        // only yields slightly once pulled past the track wall against the tear-off band.
+        float overY = mouse.y < track.y ? (mouse.y - track.y)
+                    : (mouse.y > track.bottom() ? (mouse.y - track.bottom()) : 0.f);
+        float pullY = 0.f;
+        if (overY != 0.f && maxRowPullY > 0.f) {
+            float absY = std::abs(overY);
+            pullY = maxRowPullY * (absY / (absY + 48.f));
+            if (overY < 0.f) pullY = -pullY;
+        }
+        float rowY = track.center().y + pullY;
         return {lerpf(rowX, mouse.x, t) - width / 2, lerpf(rowY, mouse.y, t) - height / 2, width, height};
     }
     void reflow(std::vector<Rect> &slots, Rect track, int selected, int target, float activeWidth, float dt) const {
@@ -110,7 +144,7 @@ struct TabDrag {
         if (selected < 0 || selected >= count || target < 0 || target >= count) return;
         float gap = outside ? 0.f : activeWidth;
         float width = (track.w - gap) / std::max(1, count - 1);
-        float follow = 1 - std::exp(-32.f * dt);
+        float follow = 1 - std::exp(-18.f * dt);
         for (int i = 0; i < count; ++i) {
             if (i == selected) continue;
             int slot = i - (i > selected);

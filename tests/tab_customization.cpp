@@ -128,24 +128,34 @@ void dragResistanceAndPreview() {
     const Vec2 origin{500, 26};
     TabDrag drag;
 
-    // 1. Inside track within ±4pt vertical deadzone: attached with zero vertical drift.
-    drag.update(track, {450, 29});
+    // 1. Anywhere inside [track.y, track.bottom()]: locked dead-flat vertically + slot-hold horizontal resistance.
+    drag.update(track, {490, track.bottom() - 1.f});
     check(!drag.outside && !drag.preview);
-    Rect f = drag.frame(home, track, origin, {450, 29});
+    Rect f = drag.frame(home, track, origin, {490, track.bottom() - 1.f});
     check(std::abs(f.center().y - track.center().y) < 0.01f);
     check(std::abs(f.w - (home.w - 5)) < 0.01f);
+    // 10pt drag from origin (500 -> 490) resists leaving home slot (< 6pt actual movement).
+    float moved = std::abs(f.center().x - home.center().x);
+    check(moved > 2.f && moved < 6.f);
 
-    // 2. Pulling down past track edge but within detachPadY (18pt): resists leaving row.
-    Vec2 pullingDown{500, track.bottom() + 14.f};
+    // 2. Pulling down past track edge (+30pt) within detachPadY (44pt): strongly resists leaving row.
+    Vec2 pullingDown{500, track.bottom() + 30.f};
     drag.update(track, pullingDown);
     check(!drag.outside && !drag.preview);
     Rect resisted = drag.frame(home, track, origin, pullingDown);
-    check(resisted.center().y > track.center().y + 1.5f && resisted.center().y < track.center().y + drag.maxRowPullY);
+    check(resisted.center().y > track.center().y + 0.5f && resisted.center().y < track.center().y + drag.maxRowPullY);
     check(std::abs(resisted.w - (home.w - 5)) < 0.01f);
 
     // trackPoint stays inside track vertically for stable horizontal reordering during resistance.
     Vec2 tp = drag.trackPoint(track, pullingDown);
     check(track.contains(tp) && std::abs(tp.x - pullingDown.x) < 0.01f);
+
+    // targetSlot requires crossing neighbor midpoint plus hysteresis (prevents loose edge swaps).
+    std::vector<Rect> slots = {{100, 8, 200, 36}, {300, 8, 200, 36}, {500, 8, 200, 36}};
+    check(drag.targetSlot(slots, {210, 8, 200, 36}, 1) == 1); // edge at 210 > midpoint 200
+    check(drag.targetSlot(slots, {194, 8, 200, 36}, 1) == 0); // edge at 194 < 200 - 4
+    check(drag.targetSlot(slots, {390, 8, 200, 36}, 1) == 1); // right at 590 < midpoint 600
+    check(drag.targetSlot(slots, {406, 8, 200, 36}, 1) == 2); // right at 606 > 600 + 4
 
     // 3. Crossing detachPadY: detaches AND enters preview IMMEDIATELY (no floating pill dead zone).
     Vec2 detachedPt{500, track.bottom() + drag.detachPadY + 2.f};
