@@ -449,11 +449,11 @@ class ContextMenu {
         if (dt <= 0.0f) return;
         if (closingPanel_) {
             if (!closingStyle_.revealCurve) {
-                closingPanel_->reveal.step(dt);
+                stepPopoverSpring(closingPanel_->reveal, false, dt);
                 if (closingPanel_->reveal.value <= 0.02f) closingPanel_.reset();
             } else {
                 closingElapsed_ += dt;
-                float dur = closingStyle_.revealDuration > 0.f ? std::min(closingStyle_.revealDuration, 0.14f) : 0.14f;
+                float dur = closingStyle_.revealDuration > 0.f ? closingStyle_.revealDuration : 0.32f;
                 float value = clampf(1.0f - closingElapsed_ / dur, 0.0f, 1.0f);
                 closingPanel_->reveal.snap(value);
                 if (value <= 0.02f) closingPanel_.reset();
@@ -462,7 +462,7 @@ class ContextMenu {
         if (!anchored() || !active_.animates) return;
         auto &root = panels_.front();
         if (!active_.revealCurve)
-            root.reveal.step(dt);
+            stepPopoverSpring(root.reveal, true, dt);
         else if (active_.revealDuration > 0) {
             root.elapsed += dt;
             auto token = watch();
@@ -835,8 +835,8 @@ class ContextMenu {
             panels_.front().reveal.value > 0.02f) {
             closingPanel_ = std::move(panels_.front());
             closingPanel_->selected = -1;
-            closingPanel_->reveal.response = 0.14f;
-            closingPanel_->reveal.dampingRatio = 0.95f;
+            closingPanel_->reveal.response = 0.32f;
+            closingPanel_->reveal.dampingRatio = 0.89f;
             closingPanel_->reveal.target = 0.0f;
             closingAnchor_ = anchor_;
             closingStyle_ = active_;

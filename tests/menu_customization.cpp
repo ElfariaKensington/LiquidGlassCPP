@@ -328,18 +328,27 @@ int main() {
         for (int i = 0; i < 60; ++i) pm.tick(1.0f / 60.0f);
         assert(pm.isOpen() && !pm.isAnimatingClose());
 
-        // Outside click closes logically right away and starts retract transition.
+        // Outside click closes logically right away and starts smooth retract transition (0.32 / 0.89).
         click(pm, 10, 10);
         assert(!pm.isOpen() && closedCount == 1 && pm.isAnimatingClose());
-        pm.tick(0.05f);
+        pm.tick(0.10f);
         DrawList mid;
         pm.draw({}, mid);
         assert(mid.glassOverlay.size() == 1 && !mid.texts.empty());
-        assert(mid.texts[0].drawScale > 0.05f && mid.texts[0].drawScale < 0.95f);
+        assert(mid.texts[0].drawScale > 0.25f && mid.texts[0].drawScale < 0.75f);
 
         // Retract settles cleanly and emits nothing once complete.
         for (int i = 0; i < 40; ++i) pm.tick(1.0f / 60.0f);
         assert(!pm.isAnimatingClose());
+
+        // Verify stepPopoverSpring matches the smooth Downloads popover spring curve (0.31/0.74 open, 0.32/0.89 close).
+        Spring1D sp{0.0f, 0.31f, 0.74f};
+        stepPopoverSpring(sp, true, 0.10f);
+        assert(std::abs(sp.response - 0.31f) < 0.001f && std::abs(sp.dampingRatio - 0.74f) < 0.001f);
+        sp.snap(1.0f);
+        stepPopoverSpring(sp, false, 0.10f);
+        assert(std::abs(sp.response - 0.32f) < 0.001f && std::abs(sp.dampingRatio - 0.89f) < 0.001f);
+        assert(sp.value > 0.25f && sp.value < 0.75f);
         DrawList done;
         pm.draw({}, done);
         assert(done.glassOverlay.empty() && done.texts.empty());
