@@ -377,8 +377,8 @@ struct LinuxWindow {
         reply.xclient.message_type = aXdndStatus;
         reply.xclient.format = 32;
         reply.xclient.data.l[0] = static_cast<long>(win);
-        reply.xclient.data.l[1] = ops != DragOperation::None ? 1 : 0;
-        reply.xclient.data.l[4] = ops != DragOperation::None ? static_cast<long>(aXdndActionCopy) : 0;
+        reply.xclient.data.l[1] = ops != 0 ? 1 : 0;
+        reply.xclient.data.l[4] = ops != 0 ? static_cast<long>(aXdndActionCopy) : 0;
         XSendEvent(dpy, source, False, NoEventMask, &reply);
         XFlush(dpy);
     }
