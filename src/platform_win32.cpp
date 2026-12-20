@@ -1828,6 +1828,81 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 NotifyWinEvent(EVENT_SYSTEM_ALERT, host.hwnd, OBJID_CLIENT, CHILDID_SELF);
                 return true;
             });
+        auto* winPtr = window.get();
+        detail::WindowAccess::attachImmediateFrame(app,
+            [winPtr](FrameSubmissionOptions options, FrameSubmissionCompletion completion) -> FrameSubmissionResult {
+                auto& h = winPtr->host;
+                if (!h.hwnd || !IsWindow(h.hwnd) || !h.app) {
+                    FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                              FrameSubmissionGuarantee::Unconfirmed,
+                                              "Win32 window is unavailable"};
+                    if (completion) completion(res);
+                    return res;
+                }
+                RECT cr{};
+                GetClientRect(h.hwnd, &cr);
+                int cw = (int)(cr.right - cr.left);
+                int ch = (int)(cr.bottom - cr.top);
+                bool hidden = !IsWindowVisible(h.hwnd) || IsIconic(h.hwnd) || cw < 2 || ch < 2;
+                if (hidden && !options.allowWhileHidden) {
+                    FrameSubmissionResult res{FrameSubmissionStatus::WindowHidden,
+                                              FrameSubmissionGuarantee::Unconfirmed,
+                                              "Win32 window is hidden, minimized, or zero-sized"};
+                    if (completion) completion(res);
+                    return res;
+                }
+                auto& r = winPtr->renderer;
+                auto& dl = winPtr->list;
+                auto& a = *h.app;
+                detail::WindowAccess::updateDisplayHeadroom(a, r.refreshDisplayHeadroom());
+                if (!h.hwnd) {
+                    FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                              FrameSubmissionGuarantee::Unconfirmed,
+                                              "Win32 window closed before immediate frame"};
+                    if (completion) completion(res);
+                    return res;
+                }
+                syncWin32MenuBar(h, h.menuRevealRevision);
+                a.buildDrawList(dl, r);
+                if (!h.hwnd) {
+                    FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                              FrameSubmissionGuarantee::Unconfirmed,
+                                              "Win32 window closed during immediate frame build"};
+                    if (completion) completion(res);
+                    return res;
+                }
+                if (h.menuBarView.hasMenus()) {
+                    ElementContext mctx;
+                    mctx.vpW = std::max(1.0f, float(cw) / h.scale);
+                    mctx.vpH = std::max(1.0f, float(ch) / h.scale);
+                    mctx.darkMode = dl.backdrop.darkMode > 0.5f;
+                    mctx.windowActive = (GetForegroundWindow() == h.hwnd);
+                    h.menuBarView.draw(mctx, dl, r, a.windowConfig().titlebarHeight);
+                }
+                if (h.textCursor != dl.textCursor) {
+                    h.textCursor = dl.textCursor;
+                    POINT pt;
+                    if (GetCursorPos(&pt) && WindowFromPoint(pt) == h.hwnd)
+                        SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(h.textCursor ? 32513 : 32512)));
+                }
+                bool ok = r.renderImmediate(dl, options.waitForCompletion, {});
+                FrameSubmissionResult res;
+                if (!ok) {
+                    res = {hidden ? FrameSubmissionStatus::WindowHidden : FrameSubmissionStatus::Failed,
+                           FrameSubmissionGuarantee::Unconfirmed,
+                           "D3D11 immediate present failed"};
+                } else if (options.waitForCompletion) {
+                    res = {FrameSubmissionStatus::Presented,
+                           hidden ? FrameSubmissionGuarantee::QueueSubmitted : FrameSubmissionGuarantee::CompositorHandedOff,
+                           {}};
+                } else {
+                    res = {FrameSubmissionStatus::Submitted,
+                           FrameSubmissionGuarantee::QueueSubmitted,
+                           {}};
+                }
+                if (completion) completion(res);
+                return res;
+            });
         windows.push_back(std::move(window));
         if (owner) EnableWindow(owner,FALSE);
         app.onInput(InputEvent::signal(InputEvent::FocusLost));
@@ -1890,6 +1965,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             auto now = std::chrono::steady_clock::now();
             float dt = std::chrono::duration<float>(now - lastTime).count();
             lastTime = now;
+            detail::WindowAccess::FrameScope frameScope(&app);
             stepResizeAnimation(host, now);
             syncWin32MenuBar(host, host.menuRevealRevision);
             host.menuBarView.tick(dt, app.prefersReducedMotion());

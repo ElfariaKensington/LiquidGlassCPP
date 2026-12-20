@@ -424,6 +424,45 @@ SystemSessionCapabilities querySystemSessionCapabilities();
 uint64_t addSystemSessionListener(SystemSessionHandler handler);
 void removeSystemSessionListener(uint64_t listenerId);
 
+// Immediate UI-thread frame submission.
+// Rebuilds the window DrawList from updated state and submits a replacement frame
+// without waiting for the next periodic frame tick. Note: even Presented / GpuCompleted
+// / CompositorHandedOff does not guarantee that physical display scanout or an OS-level
+// screenshot/sleep capture has already observed the new pixels.
+enum class FrameSubmissionStatus {
+    Submitted,          // Rebuilt and submitted to the backend GPU/compositor queue
+    Presented,          // Backend reported GPU completion or compositor presentation handoff
+    DeferredReentrancy, // Called reentrantly during an active frame; coalesced and run immediately after it finishes
+    WindowHidden,       // Window is hidden, minimized, unmapped, or zero-sized
+    WindowUnavailable,  // Window/renderer is detached, closed, or destroyed
+    Failed,             // Backend failed to acquire a drawable/surface or submit the frame
+};
+
+enum class FrameSubmissionGuarantee {
+    Unconfirmed,
+    QueueSubmitted,      // Command buffer / swapchain present / swap buffers queued on UI thread
+    GpuCompleted,        // Backend waited for or observed GPU completion (Metal completed handler / waitUntilCompleted / glFinish)
+    CompositorHandedOff, // Surface committed/flushed to OS compositor (CATransaction flush / D3D11 Present + DwmFlush / XSync)
+};
+
+struct FrameSubmissionOptions {
+    bool waitForCompletion = false; // Synchronously wait for GPU/compositor submission completion where supported
+    bool allowWhileHidden = false;  // When false, hidden/minimized/unmapped windows return WindowHidden
+};
+
+struct FrameSubmissionResult {
+    FrameSubmissionStatus status = FrameSubmissionStatus::WindowUnavailable;
+    FrameSubmissionGuarantee guarantee = FrameSubmissionGuarantee::Unconfirmed;
+    std::string message;
+    bool ok() const {
+        return status == FrameSubmissionStatus::Submitted ||
+               status == FrameSubmissionStatus::Presented ||
+               status == FrameSubmissionStatus::DeferredReentrancy;
+    }
+};
+
+using FrameSubmissionCompletion = std::function<void(FrameSubmissionResult)>;
+
 // Native sharing presenter.
 enum class ShareItemKind { URL, Text, FilePath };
 enum class SharePreferredEdge { MinY, MaxY, MinX, MaxX };
@@ -647,6 +686,32 @@ public:
         auto fn = announceA11y_;
         return fn(message);
     }
+    FrameSubmissionResult requestImmediateFrame(FrameSubmissionOptions options = {},
+                                                FrameSubmissionCompletion completion = {}) {
+        if (!immediateFrame_) {
+            FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "Window is unavailable or detached"};
+            if (completion) completion(res);
+            return res;
+        }
+        if (inFrame_) {
+            deferredFramePending_ = true;
+            deferredFrameOptions_.waitForCompletion |= options.waitForCompletion;
+            deferredFrameOptions_.allowWhileHidden |= options.allowWhileHidden;
+            if (completion) deferredFrameCompletions_.push_back(std::move(completion));
+            return {FrameSubmissionStatus::DeferredReentrancy,
+                    FrameSubmissionGuarantee::Unconfirmed,
+                    "Coalesced reentrant immediate frame request"};
+        }
+        inFrame_ = true;
+        auto fn = immediateFrame_;
+        FrameSubmissionResult res = fn(options, std::move(completion));
+        inFrame_ = false;
+        drainDeferredImmediateFrames();
+        return res;
+    }
+    bool immediateFrameInProgress() const { return inFrame_; }
     const SystemPreferences& systemPreferences() const { return preferences_; }
     bool prefersReducedMotion() const { return preferences_.reduceMotion.value_or(false); }
     float displayHeadroom() const { return displayHeadroom_; }
@@ -685,8 +750,38 @@ private:
     std::vector<AccessibilityNode> accessibilityNodes_;
     std::function<bool(const std::vector<AccessibilityNode>&)> setA11yNodes_;
     std::function<bool(const std::string&)> announceA11y_;
+    std::function<FrameSubmissionResult(FrameSubmissionOptions, FrameSubmissionCompletion)> immediateFrame_;
+    bool inFrame_ = false;
+    bool deferredFramePending_ = false;
+    FrameSubmissionOptions deferredFrameOptions_{};
+    std::vector<FrameSubmissionCompletion> deferredFrameCompletions_;
     SystemPreferences preferences_;
     float displayHeadroom_ = 1.0f;
+
+    void drainDeferredImmediateFrames() {
+        constexpr int kMaxCoalescedPasses = 2;
+        int pass = 0;
+        while (deferredFramePending_ && immediateFrame_ && !inFrame_) {
+            deferredFramePending_ = false;
+            auto opts = std::exchange(deferredFrameOptions_, {});
+            auto completions = std::exchange(deferredFrameCompletions_, {});
+            if (pass >= kMaxCoalescedPasses) {
+                FrameSubmissionResult fail{FrameSubmissionStatus::Failed,
+                                           FrameSubmissionGuarantee::Unconfirmed,
+                                           "Exceeded maximum reentrant immediate frame passes"};
+                for (auto& cb : completions) if (cb) cb(fail);
+                break;
+            }
+            ++pass;
+            auto fanout = [list = std::move(completions)](FrameSubmissionResult r) mutable {
+                for (auto& cb : list) if (cb) cb(r);
+            };
+            inFrame_ = true;
+            auto fn = immediateFrame_;
+            fn(opts, std::move(fanout));
+            inFrame_ = false;
+        }
+    }
 };
 
 namespace detail {
@@ -725,6 +820,28 @@ struct WindowAccess {
         app.setA11yNodes_ = std::move(setNodes);
         app.announceA11y_ = std::move(announce);
     }
+    template<class Submit>
+    static void attachImmediateFrame(PlatformApp& app, Submit submit) {
+        app.immediateFrame_ = std::move(submit);
+    }
+    struct FrameScope {
+        PlatformApp* app = nullptr;
+        bool active = false;
+        explicit FrameScope(PlatformApp* target) : app(target) {
+            if (app && !app->inFrame_) {
+                app->inFrame_ = true;
+                active = true;
+            }
+        }
+        ~FrameScope() {
+            if (app && active) {
+                app->inFrame_ = false;
+                app->drainDeferredImmediateFrames();
+            }
+        }
+        FrameScope(const FrameScope&) = delete;
+        FrameScope& operator=(const FrameScope&) = delete;
+    };
     static void updatePreferences(PlatformApp& app, SystemPreferences value) {
         if (app.preferences_ == value) return;
         app.preferences_ = value;
@@ -821,6 +938,15 @@ struct WindowAccess {
         app.setA11yNodes_ = {};
         app.announceA11y_ = {};
         app.accessibilityNodes_.clear();
+        app.immediateFrame_ = {};
+        app.deferredFramePending_ = false;
+        app.deferredFrameOptions_ = {};
+        auto pendingFrameCbs = std::exchange(app.deferredFrameCompletions_, {});
+        for (auto& cb : pendingFrameCbs) {
+            if (cb) cb({FrameSubmissionStatus::WindowUnavailable,
+                        FrameSubmissionGuarantee::Unconfirmed,
+                        "Window detached before deferred frame ran"});
+        }
         app.open_ = {};
         app.close_ = {};
         app.resizeWindow_ = {};

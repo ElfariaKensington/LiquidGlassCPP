@@ -932,8 +932,17 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    renderImmediate(list, false, {});
+}
+
+bool MetalRenderer::renderImmediate(const DrawList& list,
+                                    bool waitForCompletion,
+                                    std::function<void(bool completed)> onCompleted) {
     impl_->imageCache.prune();
-    if (impl_->pixelW < 2 || impl_->pixelH < 2) return;
+    if (impl_->pixelW < 2 || impl_->pixelH < 2) {
+        if (onCompleted) onCompleted(false);
+        return false;
+    }
     auto& gl = impl_->gl;
     float vpW = list.backdrop.viewportW;
     float vpH = list.backdrop.viewportH;
@@ -1035,6 +1044,10 @@ void MetalRenderer::render(const DrawList& list) {
         auto complete = std::exchange(impl_->pendingHDRCompletion, {});
         if (complete) complete(stats);
     }
+    if (waitForCompletion) glFinish();
+    else glFlush();
+    if (onCompleted) onCompleted(true);
+    return true;
 }
 
 } // namespace lg

@@ -410,4 +410,116 @@ int main() {
     assert(!app.announceAccessibility(""));
     detail::WindowAccess::detach(app);
     assert(app.accessibilityNodes().empty());
+
+    // Immediate UI-thread frame submission: unavailable, hidden, reentrancy coalescing, cap, and detach
+    {
+        int unavailCbs = 0;
+        auto r0 = app.requestImmediateFrame({}, [&](FrameSubmissionResult r) {
+            ++unavailCbs;
+            assert(r.status == FrameSubmissionStatus::WindowUnavailable && r.guarantee == FrameSubmissionGuarantee::Unconfirmed && !r.ok());
+        });
+        assert(r0.status == FrameSubmissionStatus::WindowUnavailable && unavailCbs == 1);
+
+        int submitCount = 0;
+        bool simulateHidden = false;
+        bool triggerReentry = false;
+        bool infiniteReentry = false;
+        FrameSubmissionOptions lastOpts{};
+        int deferredCb1 = 0, deferredCb2 = 0, overflowCb = 0;
+        FrameSubmissionStatus deferredStatus1 = FrameSubmissionStatus::WindowUnavailable;
+        FrameSubmissionStatus overflowStatus = FrameSubmissionStatus::WindowUnavailable;
+        detail::WindowAccess::attachImmediateFrame(app,
+            [&](FrameSubmissionOptions opts, FrameSubmissionCompletion cb) -> FrameSubmissionResult {
+                ++submitCount;
+                lastOpts = opts;
+                if (simulateHidden && !opts.allowWhileHidden) {
+                    FrameSubmissionResult res{FrameSubmissionStatus::WindowHidden, FrameSubmissionGuarantee::Unconfirmed, "Hidden"};
+                    if (cb) cb(res);
+                    return res;
+                }
+                if (triggerReentry) {
+                    triggerReentry = false;
+                    assert(app.immediateFrameInProgress());
+                    auto re1 = app.requestImmediateFrame({false, false}, [&](FrameSubmissionResult r) {
+                        ++deferredCb1;
+                        deferredStatus1 = r.status;
+                    });
+                    auto re2 = app.requestImmediateFrame({true, true}, [&](FrameSubmissionResult r) {
+                        ++deferredCb2;
+                        assert(r.status == FrameSubmissionStatus::Presented);
+                    });
+                    assert(re1.status == FrameSubmissionStatus::DeferredReentrancy && re1.ok());
+                    assert(re2.status == FrameSubmissionStatus::DeferredReentrancy && re2.ok());
+                } else if (infiniteReentry) {
+                    auto re = app.requestImmediateFrame({true, false}, [&](FrameSubmissionResult r) {
+                        ++overflowCb;
+                        overflowStatus = r.status;
+                    });
+                    assert(re.status == FrameSubmissionStatus::DeferredReentrancy);
+                }
+                FrameSubmissionResult res{opts.waitForCompletion ? FrameSubmissionStatus::Presented : FrameSubmissionStatus::Submitted,
+                                          opts.waitForCompletion ? FrameSubmissionGuarantee::GpuCompleted : FrameSubmissionGuarantee::QueueSubmitted,
+                                          {}};
+                if (cb) cb(res);
+                return res;
+            });
+
+        // Hidden window check
+        simulateHidden = true;
+        auto rh = app.requestImmediateFrame({true, false});
+        assert(rh.status == FrameSubmissionStatus::WindowHidden && !rh.ok() && submitCount == 1);
+        auto rhAllow = app.requestImmediateFrame({true, true});
+        assert(rhAllow.status == FrameSubmissionStatus::Presented && rhAllow.ok() && submitCount == 2);
+        simulateHidden = false;
+
+        // Reentrant coalescing from inside an active immediate frame
+        triggerReentry = true;
+        int outerDone = 0;
+        auto rOuter = app.requestImmediateFrame({false, false}, [&](FrameSubmissionResult r) {
+            ++outerDone;
+            assert(r.status == FrameSubmissionStatus::Submitted);
+        });
+        assert(rOuter.status == FrameSubmissionStatus::Submitted && outerDone == 1);
+        assert(submitCount == 4); // 1 outer + 1 coalesced follow-up (two reentrant calls merged into one)
+        assert(lastOpts.waitForCompletion && lastOpts.allowWhileHidden);
+        assert(deferredCb1 == 1 && deferredCb2 == 1 && deferredStatus1 == FrameSubmissionStatus::Presented);
+        assert(!app.immediateFrameInProgress());
+
+        // Reentrant coalescing from inside periodic FrameScope
+        int periodicDeferred = 0;
+        {
+            detail::WindowAccess::FrameScope scope(&app);
+            assert(app.immediateFrameInProgress());
+            auto re = app.requestImmediateFrame({true, false}, [&](FrameSubmissionResult r) {
+                ++periodicDeferred;
+                assert(r.status == FrameSubmissionStatus::Presented);
+            });
+            assert(re.status == FrameSubmissionStatus::DeferredReentrancy);
+            assert(submitCount == 4); // has not run yet until FrameScope exits
+        }
+        assert(submitCount == 5 && periodicDeferred == 1 && !app.immediateFrameInProgress());
+
+        // Bounded reentrancy cap prevents infinite recursion
+        infiniteReentry = true;
+        auto rCap = app.requestImmediateFrame({false, false});
+        infiniteReentry = false;
+        assert(rCap.status == FrameSubmissionStatus::Submitted);
+        assert(submitCount == 8); // 1 outer + 2 coalesced passes (3rd capped with Failed)
+        assert(overflowCb == 3 && overflowStatus == FrameSubmissionStatus::Failed);
+
+        // Detach clears queued deferred completions with WindowUnavailable
+        int detachDeferred = 0;
+        FrameSubmissionStatus detachStatus = FrameSubmissionStatus::Presented;
+        {
+            detail::WindowAccess::FrameScope scope(&app);
+            auto re = app.requestImmediateFrame({true, false}, [&](FrameSubmissionResult r) {
+                ++detachDeferred;
+                detachStatus = r.status;
+            });
+            assert(re.status == FrameSubmissionStatus::DeferredReentrancy);
+            detail::WindowAccess::detach(app);
+        }
+        assert(detachDeferred == 1 && detachStatus == FrameSubmissionStatus::WindowUnavailable);
+        assert(app.requestImmediateFrame().status == FrameSubmissionStatus::WindowUnavailable);
+    }
 }

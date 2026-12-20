@@ -224,6 +224,11 @@ public:
     bool init(void* caMetalLayer, float scaleFactor);
     void resize(int pixelW, int pixelH, float scaleFactor);
     void render(const DrawList& list);
+    // Immediately encodes and submits a replacement frame on the UI thread.
+    // Does not guarantee physical display scanout or OS capture timing.
+    bool renderImmediate(const DrawList& list,
+                         bool waitForCompletion = false,
+                         std::function<void(bool completed)> onCompleted = {});
 #ifdef __APPLE__
     void renderPopup(void* layer, const DrawList& popup);
 #endif
