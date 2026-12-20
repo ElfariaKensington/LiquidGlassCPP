@@ -291,6 +291,111 @@ struct LinuxWindow {
         float startAlpha = 1.0f;
         float targetAlpha = 1.0f;
     } alphaAnim;
+    bool fullscreen = false;
+    Atom aNetWmState = None;
+    Atom aNetWmStateFullscreen = None;
+    Atom aXdndAware = None, aXdndEnter = None, aXdndPosition = None, aXdndStatus = None;
+    Atom aXdndLeave = None, aXdndDrop = None, aXdndFinished = None, aXdndSelection = None;
+    Atom aXdndActionCopy = None, aUriList = None, aUtf8String = None, aXdndProp = None;
+    Window xdndSource = 0;
+    Atom xdndTargetType = None;
+    int xdndX = 0, xdndY = 0;
+    bool xdndHasEntered = false;
+    bool xdndPendingDrop = false;
+    DragData xdndData;
+
+    bool setWindowFullscreen(bool enable) {
+        if (!running || !dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return false;
+        XEvent ev{};
+        ev.xclient.type = ClientMessage;
+        ev.xclient.window = win;
+        ev.xclient.message_type = aNetWmState;
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = enable ? 1 : 0; // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+        ev.xclient.data.l[1] = static_cast<long>(aNetWmStateFullscreen);
+        ev.xclient.data.l[2] = 0;
+        ev.xclient.data.l[3] = 1;
+        XSendEvent(dpy, RootWindow(dpy, screen), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        XFlush(dpy);
+        if (fullscreen != enable) {
+            fullscreen = enable;
+            detail::WindowAccess::updateFullscreen(app, fullscreen);
+        }
+        return true;
+    }
+
+    void syncFullscreenFromProperty() {
+        if (!dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return;
+        Atom actualType = None;
+        int actualFormat = 0;
+        unsigned long nitems = 0, bytesAfter = 0;
+        unsigned char* prop = nullptr;
+        bool isFs = false;
+        if (XGetWindowProperty(dpy, win, aNetWmState, 0, 1024, False, XA_ATOM,
+                               &actualType, &actualFormat, &nitems, &bytesAfter, &prop) == Success && prop) {
+            auto* atoms = reinterpret_cast<Atom*>(prop);
+            for (unsigned long i = 0; i < nitems; ++i) {
+                if (atoms[i] == aNetWmStateFullscreen) { isFs = true; break; }
+            }
+            XFree(prop);
+        }
+        if (fullscreen != isFs) {
+            fullscreen = isFs;
+            detail::WindowAccess::updateFullscreen(app, fullscreen);
+        }
+    }
+
+    static std::string decodeUriPercent(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '%' && i + 2 < s.size()) {
+                int hi = hex(s[i + 1]), lo = hex(s[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    void sendXdndStatus(Window source, uint32_t ops) {
+        if (!source) return;
+        XEvent reply{};
+        reply.xclient.type = ClientMessage;
+        reply.xclient.window = source;
+        reply.xclient.message_type = aXdndStatus;
+        reply.xclient.format = 32;
+        reply.xclient.data.l[0] = static_cast<long>(win);
+        reply.xclient.data.l[1] = ops != DragOperation::None ? 1 : 0;
+        reply.xclient.data.l[4] = ops != DragOperation::None ? static_cast<long>(aXdndActionCopy) : 0;
+        XSendEvent(dpy, source, False, NoEventMask, &reply);
+        XFlush(dpy);
+    }
+
+    void sendXdndFinished(Window source, bool accepted) {
+        if (!source) return;
+        XEvent reply{};
+        reply.xclient.type = ClientMessage;
+        reply.xclient.window = source;
+        reply.xclient.message_type = aXdndFinished;
+        reply.xclient.format = 32;
+        reply.xclient.data.l[0] = static_cast<long>(win);
+        reply.xclient.data.l[1] = accepted ? 1 : 0;
+        reply.xclient.data.l[2] = accepted ? static_cast<long>(aXdndActionCopy) : 0;
+        XSendEvent(dpy, source, False, NoEventMask, &reply);
+        XFlush(dpy);
+    }
 
     void applyAlphaNow(float alpha) {
         if (!dpy || !win) return;
@@ -655,11 +760,27 @@ struct LinuxWindow {
         swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
         swa.border_pixel = 0;
         swa.background_pixel = 0;
-        swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
+        swa.event_mask = ExposureMask | StructureNotifyMask | PropertyChangeMask | KeyPressMask | KeyReleaseMask |
                          ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
                          LeaveWindowMask | FocusChangeMask;
 
-        win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 120, 100, (unsigned int)winW, (unsigned int)winH,
+        int posX = 120, posY = 100;
+        if (wc.openAtCursor && !owner) {
+            Window rr = 0, rc = 0;
+            int rx = 0, ry = 0, wx = 0, wy = 0;
+            unsigned int mask = 0;
+            if (XQueryPointer(dpy, RootWindow(dpy, vi->screen), &rr, &rc, &rx, &ry, &wx, &wy, &mask)) {
+                int dispW = DisplayWidth(dpy, vi->screen);
+                int dispH = DisplayHeight(dpy, vi->screen);
+                int pad = (int)std::round(12.0f * scale);
+                int barOff = (int)std::round(26.0f * scale);
+                int maxX = std::max(pad, dispW - pad - winW);
+                int maxY = std::max(pad, dispH - pad - winH);
+                posX = std::clamp(rx - winW / 2, pad, maxX);
+                posY = std::clamp(ry - barOff, pad, maxY);
+            }
+        }
+        win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), posX, posY, (unsigned int)winW, (unsigned int)winH,
                                    0, vi->depth, InputOutput, vi->visual,
                                    CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
         XFree(vi);
@@ -680,6 +801,23 @@ struct LinuxWindow {
 
         aDel = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(dpy, win, &aDel, 1);
+        aNetWmState = XInternAtom(dpy, "_NET_WM_STATE", False);
+        aNetWmStateFullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        aXdndAware = XInternAtom(dpy, "XdndAware", False);
+        aXdndEnter = XInternAtom(dpy, "XdndEnter", False);
+        aXdndPosition = XInternAtom(dpy, "XdndPosition", False);
+        aXdndStatus = XInternAtom(dpy, "XdndStatus", False);
+        aXdndLeave = XInternAtom(dpy, "XdndLeave", False);
+        aXdndDrop = XInternAtom(dpy, "XdndDrop", False);
+        aXdndFinished = XInternAtom(dpy, "XdndFinished", False);
+        aXdndSelection = XInternAtom(dpy, "XdndSelection", False);
+        aXdndActionCopy = XInternAtom(dpy, "XdndActionCopy", False);
+        aUriList = XInternAtom(dpy, "text/uri-list", False);
+        aUtf8String = XInternAtom(dpy, "UTF8_STRING", False);
+        aXdndProp = XInternAtom(dpy, "LG_XDND_DATA", False);
+        Atom xdndVersion = 5;
+        XChangeProperty(dpy, win, aXdndAware, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char*>(&xdndVersion), 1);
 
         if (owner) {
             XSetTransientForHint(dpy,win,owner);
@@ -737,6 +875,117 @@ struct LinuxWindow {
         const auto& wc = app.windowConfig();
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == aDel) {
             if (!sheet) running = false;
+            return;
+        }
+        if (ev.type == PropertyNotify && ev.xproperty.atom == aNetWmState) {
+            syncFullscreenFromProperty();
+            return;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aXdndEnter) {
+            xdndSource = static_cast<Window>(ev.xclient.data.l[0]);
+            xdndTargetType = aUriList;
+            xdndHasEntered = false;
+            xdndPendingDrop = false;
+            xdndData = {};
+            bool moreTypes = (ev.xclient.data.l[1] & 1) != 0;
+            bool foundUri = false, foundText = false;
+            if (!moreTypes) {
+                for (int i = 2; i < 5; ++i) {
+                    Atom t = static_cast<Atom>(ev.xclient.data.l[i]);
+                    if (t == aUriList) foundUri = true;
+                    if (t == aUtf8String) foundText = true;
+                }
+            } else {
+                Atom typeListAtom = XInternAtom(dpy, "XdndTypeList", False);
+                Atom actualType = None; int actualFormat = 0;
+                unsigned long n = 0, after = 0; unsigned char* prop = nullptr;
+                if (XGetWindowProperty(dpy, xdndSource, typeListAtom, 0, 128, False, XA_ATOM,
+                                       &actualType, &actualFormat, &n, &after, &prop) == Success && prop) {
+                    auto* atoms = reinterpret_cast<Atom*>(prop);
+                    for (unsigned long i = 0; i < n; ++i) {
+                        if (atoms[i] == aUriList) foundUri = true;
+                        if (atoms[i] == aUtf8String) foundText = true;
+                    }
+                    XFree(prop);
+                }
+            }
+            xdndTargetType = foundUri ? aUriList : (foundText ? aUtf8String : aUriList);
+            return;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aXdndPosition) {
+            xdndSource = static_cast<Window>(ev.xclient.data.l[0]);
+            int rootX = static_cast<int>((ev.xclient.data.l[2] >> 16) & 0xFFFF);
+            int rootY = static_cast<int>(ev.xclient.data.l[2] & 0xFFFF);
+            Window child = 0;
+            XTranslateCoordinates(dpy, RootWindow(dpy, screen), win, rootX, rootY, &xdndX, &xdndY, &child);
+            DragEvent de{};
+            de.x = (float)xdndX / scale;
+            de.y = (float)xdndY / scale;
+            de.allowedOps = DragOperation::Copy;
+            uint32_t ops = DragOperation::Copy;
+            if (xdndHasEntered) ops = app.onDragUpdated(de, xdndData);
+            sendXdndStatus(xdndSource, ops);
+            return;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aXdndLeave) {
+            if (xdndHasEntered) app.onDragExited();
+            xdndSource = 0; xdndHasEntered = false; xdndPendingDrop = false; xdndData = {};
+            return;
+        }
+        if (ev.type == ClientMessage && ev.xclient.message_type == aXdndDrop) {
+            xdndSource = static_cast<Window>(ev.xclient.data.l[0]);
+            Time ts = static_cast<Time>(ev.xclient.data.l[2]);
+            xdndPendingDrop = true;
+            XConvertSelection(dpy, aXdndSelection, xdndTargetType, aXdndProp, win, ts ? ts : CurrentTime);
+            XFlush(dpy);
+            return;
+        }
+        if (ev.type == SelectionNotify && ev.xselection.selection == aXdndSelection && xdndPendingDrop) {
+            xdndPendingDrop = false;
+            bool accepted = false;
+            if (ev.xselection.property != None) {
+                Atom actualType = None; int actualFormat = 0;
+                unsigned long n = 0, after = 0; unsigned char* prop = nullptr;
+                if (XGetWindowProperty(dpy, win, ev.xselection.property, 0, 1024 * 64, True, AnyPropertyType,
+                                       &actualType, &actualFormat, &n, &after, &prop) == Success && prop) {
+                    std::string raw(reinterpret_cast<const char*>(prop), n);
+                    XFree(prop);
+                    DragData data;
+                    if (ev.xselection.target == aUriList) {
+                        size_t pos = 0;
+                        while (pos < raw.size()) {
+                            size_t nl = raw.find('\n', pos);
+                            std::string line = raw.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                            if (!line.empty() && line.back() == '\r') line.pop_back();
+                            if (!line.empty() && line[0] != '#') {
+                                if (line.rfind("file://", 0) == 0) {
+                                    std::string path = decodeUriPercent(line.substr(7));
+                                    if (!path.empty()) {
+                                        data.filePaths.push_back(std::move(path));
+                                        data.isFile = true;
+                                        if (data.url.empty()) data.url = line;
+                                    }
+                                } else {
+                                    if (data.url.empty()) { data.url = line; data.isLink = true; }
+                                }
+                            }
+                            if (nl == std::string::npos) break;
+                            pos = nl + 1;
+                        }
+                    } else {
+                        data.text = std::move(raw);
+                        data.isFragment = !data.text.empty();
+                    }
+                    DragEvent de{};
+                    de.x = (float)xdndX / scale;
+                    de.y = (float)xdndY / scale;
+                    de.allowedOps = DragOperation::Copy;
+                    app.onDragEntered(de, data);
+                    accepted = app.onDragPerformed(de, data);
+                }
+            }
+            sendXdndFinished(xdndSource, accepted);
+            xdndSource = 0; xdndHasEntered = false; xdndData = {};
             return;
         }
         if (sheet && ev.type != ConfigureNotify && ev.type != FocusOut) {
@@ -1344,6 +1593,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         detail::WindowAccess::attachWindowAlpha(target,
             [w](float alpha, float durationSeconds) -> bool {
                 return w->setWindowAlpha(alpha, durationSeconds);
+            });
+        detail::WindowAccess::attachFullscreen(target,
+            [w](bool enable) -> bool {
+                return w->setWindowFullscreen(enable);
             });
         detail::WindowAccess::attachDialogs(target,
             [&,w](FileDialogOptions options, FileDialogCompletion completion) {

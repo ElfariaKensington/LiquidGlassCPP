@@ -175,7 +175,43 @@ struct Win32Host {
         float startAlpha = 1.0f;
         float targetAlpha = 1.0f;
     } alphaAnim;
+    bool fullscreen = false;
+    DWORD savedStyle = 0;
+    DWORD savedExStyle = 0;
+    WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
 };
+
+static bool setWin32WindowFullscreen(Win32Host& host, bool enable) {
+    if (!host.hwnd || !IsWindow(host.hwnd)) return false;
+    if (host.fullscreen == enable) return true;
+    if (enable) {
+        host.savedStyle = static_cast<DWORD>(GetWindowLongPtrW(host.hwnd, GWL_STYLE));
+        host.savedExStyle = static_cast<DWORD>(GetWindowLongPtrW(host.hwnd, GWL_EXSTYLE));
+        host.savedPlacement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(host.hwnd, &host.savedPlacement);
+        HMONITOR mon = MonitorFromWindow(host.hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return false;
+        host.fullscreen = true;
+        SetWindowLongPtrW(host.hwnd, GWL_STYLE, (host.savedStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)) | WS_POPUP | WS_VISIBLE);
+        SetWindowLongPtrW(host.hwnd, GWL_EXSTYLE, host.savedExStyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+        SetWindowPos(host.hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+        host.fullscreen = false;
+        SetWindowLongPtrW(host.hwnd, GWL_STYLE, host.savedStyle);
+        SetWindowLongPtrW(host.hwnd, GWL_EXSTYLE, host.savedExStyle);
+        SetWindowPlacement(host.hwnd, &host.savedPlacement);
+        SetWindowPos(host.hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    if (host.app) detail::WindowAccess::updateFullscreen(*host.app, host.fullscreen);
+    return true;
+}
 
 static void destroyWin32Popup(Win32Host& host) {
     if (host.popupHwnd) {
@@ -333,6 +369,11 @@ static void syncWin32PopupAfterRender(Win32Host& host, MetalRenderer& renderer, 
                                          GetModuleHandleW(nullptr), &host);
         host.popupIgnoresMouse = popupList.popupIgnoresMouse;
         if (!host.popupHwnd) return;
+        if (!host.app->windowConfig().animateWindowVisibility) {
+            const BOOL disableTransitions = TRUE;
+            DwmSetWindowAttribute(host.popupHwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                                  &disableTransitions, sizeof(disableTransitions));
+        }
     } else if (host.popupIgnoresMouse != popupList.popupIgnoresMouse) {
         host.popupIgnoresMouse = popupList.popupIgnoresMouse;
         LONG_PTR ex = GetWindowLongPtrW(host.popupHwnd, GWL_EXSTYLE);
@@ -669,6 +710,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_NCHITTEST: {
+            if (host->fullscreen) return HTCLIENT;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             RECT wr{};
             GetWindowRect(hwnd, &wr);
@@ -717,6 +759,43 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowPos(hwnd, nullptr, prc->left, prc->top,
                          prc->right - prc->left, prc->bottom - prc->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            HDROP hdrop = reinterpret_cast<HDROP>(wp);
+            if (hdrop && host->app) {
+                DragData data;
+                UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, nullptr, 0);
+                for (UINT i = 0; i < count; ++i) {
+                    UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+                    if (len == 0) continue;
+                    std::wstring buf(len + 1, L'\0');
+                    if (DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+                        buf.resize(len);
+                        auto utf8 = wideToUtf8(buf.c_str(), static_cast<int>(buf.size()));
+                        if (!utf8.empty()) {
+                            data.filePaths.push_back(std::move(utf8));
+                            data.isFile = true;
+                        }
+                    }
+                }
+                POINT pt{};
+                DragQueryPoint(hdrop, &pt);
+                DragFinish(hdrop);
+                if (data.isFile) {
+                    DragEvent ev{};
+                    ev.x = (float)pt.x / host->scale;
+                    ev.y = (float)pt.y / host->scale;
+                    ev.allowedOps = DragOperation::Copy;
+                    ev.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    ev.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    ev.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+                    host->app->onDragEntered(ev, data);
+                    host->app->onDragPerformed(ev, data);
+                }
+            } else if (hdrop) {
+                DragFinish(hdrop);
+            }
             return 0;
         }
         case WM_SIZE: {
@@ -1791,6 +1870,24 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         int scrH = GetSystemMetrics(SM_CYSCREEN);
         int posX = std::max(0, (scrW - winW) / 2);
         int posY = std::max(0, (scrH - winH) / 2);
+        if (wc.openAtCursor && !owner) {
+            POINT cursor{};
+            if (GetCursorPos(&cursor)) {
+                HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) {
+                    int pad = (int)std::round(12.0f * host.scale);
+                    int barOff = (int)std::round(26.0f * host.scale);
+                    int minX = mi.rcWork.left + pad;
+                    int maxX = std::max(minX, (int)mi.rcWork.right - pad - winW);
+                    int minY = mi.rcWork.top + pad;
+                    int maxY = std::max(minY, (int)mi.rcWork.bottom - pad - winH);
+                    posX = std::clamp((int)cursor.x - winW / 2, minX, maxX);
+                    posY = std::clamp((int)cursor.y - barOff, minY, maxY);
+                }
+            }
+        }
 
         std::wstring title = utf8ToWideClip(wc.title);
         DWORD style = WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU |
@@ -1799,6 +1896,11 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                                     posX, posY, winW, winH, owner, nullptr, hInst, &host);
         if (!hwnd) return false;
         host.hwnd = hwnd;
+        DragAcceptFiles(hwnd, TRUE);
+        if (!wc.animateWindowVisibility) {
+            const BOOL disableTransitions = TRUE;
+            DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disableTransitions, sizeof(disableTransitions));
+        }
         GESTURECONFIG gestures[] = {{GID_ZOOM,GC_ZOOM,0},{GID_PAN,GC_PAN | GC_PAN_WITH_INERTIA,0}};
         SetGestureConfig(hwnd,0,2,gestures,sizeof(GESTURECONFIG));
 
@@ -1861,6 +1963,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         detail::WindowAccess::attachWindowAlpha(app,
             [&host](float alpha, float durationSeconds) -> bool {
                 return setWin32WindowAlpha(host, alpha, durationSeconds);
+            });
+        detail::WindowAccess::attachFullscreen(app,
+            [&host](bool enable) -> bool {
+                return setWin32WindowFullscreen(host, enable);
             });
         detail::WindowAccess::attachDialogs(app,
             [&host](FileDialogOptions options, FileDialogCompletion completion) {

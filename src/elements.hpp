@@ -319,26 +319,37 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
 // --- Native Content-Area Push Button (macOS 27 3 Rg: 24pt tall, 6pt corners) ---
 inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect& r,
                            const std::string& label, Vec4 bg, Vec4 textColor,
-                           Vec4 clip = {}, bool overlay = false, float cornerRadius = 6.0f,
+                           Vec4 clip = {}, bool overlay = false, float cornerRadius = -1.0f,
                            const PushButtonConfig* cfg = nullptr, ControlState state = {}) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
+    const bool dark = ctx.darkMode;
+    Vec4 pressedBg = dark ? Vec4::rgba(1, 1, 1, .24f) : Vec4::rgba(0, 0, 0, .145f);
     if (cfg) {
         bg = cfg->idleColor.value_or(bg);
-        if (state.hovered) bg = cfg->hoverColor.value_or(bg);
-        if (state.pressed) bg = cfg->pressedColor.value_or(bg);
+        if (state.hovered && cfg->hoverColor) bg = *cfg->hoverColor;
+        if (state.pressed) bg = cfg->pressedColor.value_or(pressedBg);
         textColor = cfg->textColor.value_or(textColor);
         cornerRadius = resolveCornerRadius(cfg->cornerRadius, r.h);
+    } else {
+        if (state.pressed) bg = lerp4(bg, pressedBg, .55f);
+        cornerRadius = resolveCornerRadius(cornerRadius, r.h);
     }
     if (!state.enabled) { bg.w *= .5f; textColor.w *= .42f; }
+    else if (state.pressed) textColor.w *= .76f;
+    Vec4 defaultBorder = dark ? Vec4::rgba(1, 1, 1, .12f) : Vec4::rgba(0, 0, 0, .09f);
+    Vec4 border = cfg ? cfg->borderColor.value_or(defaultBorder) : defaultBorder;
+    float borderW = cfg ? std::max(0.f, cfg->borderWidth) : .5f;
+    if (!state.enabled) border.w *= .5f;
+    Vec4 shadow = (!dark && state.enabled && !state.pressed) ? Vec4::rgba(0, 0, 0, .05f) : Vec4{};
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
-    rects.push_back(makeRectCmd(ctx, r, cornerRadius, bg, cfg ? cfg->borderColor.value_or(Vec4{}) : Vec4{},
-                                cfg ? std::max(0.f, cfg->borderWidth) : 0.f, {}, 0, 0, clip));
+    rects.push_back(makeRectCmd(ctx, r, cornerRadius, bg, border, borderW,
+                                shadow, shadow.w > 0 ? 1.5f : 0.f, shadow.w > 0 ? .5f : 0.f, clip));
     if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, r.inset(-2), cornerRadius + 2, {}, themeFor(ctx).focusRing,
                                     2, {}, 0, 0, clip));
     if (!label.empty())
         putTextCmd(ctx, out, label, r.center().x, r.center().y, cfg ? cfg->fontSize : 13.f,
-                   cfg ? cfg->fontWeight : FontWeight::Medium, textColor, 1, overlay ? 2 : 1, clip);
+                   cfg ? cfg->fontWeight : FontWeight::Regular, textColor, 1, overlay ? 2 : 1, clip);
 }
 
 inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
@@ -348,7 +359,7 @@ inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const Them
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
     state.pressed |= pressed;
     drawPushButton(ctx, out, r, {}, state.pressed ? tc.borderedClicked : tc.borderedIdle,
-                   tc.textPrimary, clip, overlay, 6, cfg, state);
+                   tc.textPrimary, clip, overlay, -1.f, cfg, state);
     auto color = cfg ? cfg->textColor.value_or(tc.textPrimary) : tc.textPrimary;
     if (!state.enabled) color.w *= .42f;
     float pad = cfg ? cfg->padX : 12.f;
@@ -414,10 +425,12 @@ inline float sliderValueFromX(const Rect& tr, float x) {
 // --- Crystal Lens Slider (uses canonical default LiquidGelWobble) ---
 inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                            const Rect& tr, float normT, float lensT,
-                           int ticks = 0, bool centered = false, Vec4 clip = {}) {
-    out.uiMainRects.push_back(makeRectCmd(ctx, tr, tr.h * 0.5f,
-                                          ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.16f) : Vec4::rgba(0, 0, 0, 0.12f),
-                                          {}, 0.0f, {}, 0.0f, 0.0f, clip));
+                           int ticks = 0, bool centered = false, Vec4 clip = {},
+                           bool overlay = false) {
+    auto& baseRects = overlay ? out.uiOverlayRects : out.uiMainRects;
+    baseRects.push_back(makeRectCmd(ctx, tr, tr.h * 0.5f,
+                                    ctx.darkMode ? Vec4::rgba(1, 1, 1, 0.16f) : Vec4::rgba(0, 0, 0, 0.12f),
+                                    {}, 0.0f, {}, 0.0f, 0.0f, clip));
     float t = clampf(normT, 0.0f, 1.0f);
     float halfKnob = std::min(14.0f, tr.w * 0.5f);
     float minX = tr.x + halfKnob;
@@ -428,20 +441,20 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
         float mid = tr.x + tr.w * 0.5f;
         float fw = std::fabs(kx - mid);
         if (fw > 0.25f) {
-            out.uiMainRects.push_back(makeRectCmd(ctx, {std::min(mid, kx), tr.y, fw, tr.h},
-                                                  tr.h * 0.5f, tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, clip));
+            baseRects.push_back(makeRectCmd(ctx, {std::min(mid, kx), tr.y, fw, tr.h},
+                                            tr.h * 0.5f, tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, clip));
         }
     } else if (t > 0.001f) {
         float fillW = (t >= 0.999f) ? tr.w : (kx - tr.x);
-        out.uiMainRects.push_back(makeRectCmd(ctx, {tr.x, tr.y, fillW, tr.h},
-                                              tr.h * 0.5f, tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, clip));
+        baseRects.push_back(makeRectCmd(ctx, {tr.x, tr.y, fillW, tr.h},
+                                        tr.h * 0.5f, tc.accentBlue, {}, 0.0f, {}, 0.0f, 0.0f, clip));
     }
     if (ticks > 1) {
         for (int i = 0; i < ticks; ++i) {
             float u = (float)i / (float)(ticks - 1);
             float tx = lerpf(minX, maxX, u);
-            out.uiMainRects.push_back(makeRectCmd(ctx, {tx - 1.0f, tr.y + tr.h + 4.0f, 2.0f, 5.0f},
-                                                  1.0f, tc.separator, {}, 0.0f, {}, 0.0f, 0.0f, clip));
+            baseRects.push_back(makeRectCmd(ctx, {tx - 1.0f, tr.y + tr.h + 4.0f, 2.0f, 5.0f},
+                                            1.0f, tc.separator, {}, 0.0f, {}, 0.0f, 0.0f, clip));
         }
     }
     float lt = clampf(lensT, 0.0f, 1.0f);
@@ -462,7 +475,7 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
     }
     if (lt < 0.96f) {
         float wa = 1.0f - lt;
-        auto& dst = (lt > 0.02f) ? out.uiOverlayRects : out.uiMainRects;
+        auto& dst = (overlay || lt > 0.02f) ? out.uiOverlayRects : out.uiMainRects;
         dst.push_back(makeRectCmd(ctx, knobR, lh * 0.5f, Vec4::rgba(1, 1, 1, wa),
                                   Vec4::rgba(0, 0, 0, 0.10f * wa), 0.5f,
                                   Vec4::rgba(0, 0, 0, 0.16f * wa), 5.0f, 1.5f, clip));
@@ -1329,9 +1342,23 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
 
 // --- Checkbox & Radio Button ---
 namespace detail {
+inline float stepCheckboxAnim(float& progress, bool checked, float dt,
+                              float duration = 0.14f, bool animate = true) {
+    const float target = checked ? 1.f : 0.f;
+    if (!animate || duration <= 0.001f || dt <= 0.f) {
+        progress = target;
+    } else {
+        const float step = dt / duration;
+        progress = progress < target ? std::min(target, progress + step)
+                                     : std::max(target, progress - step);
+    }
+    return progress * progress * (3.f - 2.f * progress);
+}
+
 inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                        float x, float y, bool checked, const std::string& label, Vec4 clip,
-                       const CheckboxRadioConfig* cfg, ControlState state, bool mixed, bool radio, bool overlay) {
+                       const CheckboxRadioConfig* cfg, ControlState state, bool mixed, bool radio, bool overlay,
+                       float checkProgress = -1.f) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.checkboxRadio;
     const CheckboxRadioConfig defaults;
     const auto& style = cfg ? *cfg : defaults;
@@ -1339,35 +1366,53 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
     if (size <= 0) return;
     Rect box{x, y, size, size};
     bool on = checked || mixed;
-    Vec4 defaultUnchecked = ctx.darkMode ? Vec4::rgba(1, 1, 1, .12f) : Vec4::rgba(1, 1, 1, .78f);
-    Vec4 defaultBorder = ctx.darkMode ? Vec4::rgba(1, 1, 1, .26f) : Vec4::rgba(0, 0, 0, .22f);
-    Vec4 fill = on ? style.checkedColor.value_or(tc.accentBlue) : style.uncheckedColor.value_or(defaultUnchecked);
+    float t = checkProgress >= 0.f ? clampf(checkProgress, 0.f, 1.f) : (on ? 1.f : 0.f);
+    Vec4 defaultUnchecked = ctx.darkMode ? Vec4::rgba(1, 1, 1, .10f) : Vec4::rgba(0, 0, 0, .055f);
+    Vec4 defaultBorder = ctx.darkMode ? Vec4::rgba(1, 1, 1, .28f) : Vec4::rgba(0, 0, 0, .26f);
+    Vec4 uncheckedFill = style.uncheckedColor.value_or(defaultUnchecked);
+    Vec4 checkedFill = style.checkedColor.value_or(tc.accentBlue);
+    Vec4 fill = lerp4(uncheckedFill, checkedFill, t);
+    Vec4 border = style.borderColor.value_or(defaultBorder);
+    border.w *= (1.f - t);
     Vec4 glyph = style.glyphColor.value_or(Vec4::hex(0xffffff));
     auto text = style.labelColor.value_or(tc.textPrimary);
-    if (!state.enabled) { fill.w *= .5f; glyph.w *= .5f; text.w *= .42f; }
+    if (!state.enabled) { fill.w *= .5f; border.w *= .5f; glyph.w *= .5f; text.w *= .42f; }
     else if (state.pressed) fill = lerp4(fill, on ? tc.accentBlueClicked : tc.borderedClicked, .45f);
     float radius = radio ? size * .5f : resolveCornerRadius(style.checkboxRadius, size);
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
     if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, box.inset(-2), radius + 2, {}, tc.focusRing, 2, {}, 0, 0, clip));
-    rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(defaultBorder),
-                               on ? 0.f : 1.f, {}, 0, 0, clip));
-    if (radio && on)
-        rects.push_back(makeRectCmd(ctx, box.inset(size * 5 / 16), size * 3 / 16, glyph, {}, 0, {}, 0, 0, clip));
-    else if (on)
-        putTextCmd(ctx, out, mixed ? "−" : "✓", box.center().x, box.center().y, size * 11 / 16,
-                   FontWeight::Bold, glyph, 1, overlay ? 2 : 1, clip);
+    rects.push_back(makeRectCmd(ctx, box, radius, fill, border, border.w > .005f ? 1.f : 0.f, {}, 0, 0, clip));
+    if (t > .08f) {
+        float gAlpha = clampf((t - .08f) / .84f, 0.f, 1.f);
+        float gScale = lerpf(.55f, 1.f, gAlpha);
+        if (radio) {
+            float dot = (size * 6.f / 16.f) * gScale;
+            Vec4 dotCol = glyph; dotCol.w *= gAlpha;
+            rects.push_back(makeRectCmd(ctx, {box.center().x - dot * .5f, box.center().y - dot * .5f, dot, dot},
+                                        dot * .5f, dotCol, {}, 0, {}, 0, 0, clip));
+        } else {
+            Vec4 gCol = glyph; gCol.w *= gAlpha;
+            putTextCmd(ctx, out, mixed ? "−" : "✓", box.center().x, box.center().y, size * 11 / 16,
+                       FontWeight::Bold, gCol, 1, overlay ? 2 : 1, clip, gScale);
+        }
+    }
     putTextCmd(ctx, out, label, box.right() + style.labelGap, box.center().y,
                style.labelFontSize, FontWeight::Regular, text, 0, overlay ? 2 : 1, clip);
 }
 
 } // namespace detail
 
+inline float stepCheckboxAnim(float& progress, bool checked, float dt,
+                              float duration = 0.14f, bool animate = true) {
+    return detail::stepCheckboxAnim(progress, checked, dt, duration, animate);
+}
+
 inline void drawCheckbox(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                          float x, float y, bool checked, const std::string& label, Vec4 clip = {},
                          const CheckboxRadioConfig* cfg = nullptr, ControlState state = {}, bool mixed = false,
-                         bool overlay = false) {
-    detail::drawChoice(ctx, out, tc, x, y, checked, label, clip, cfg, state, mixed, false, overlay);
+                         bool overlay = false, float checkProgress = -1.f) {
+    detail::drawChoice(ctx, out, tc, x, y, checked, label, clip, cfg, state, mixed, false, overlay, checkProgress);
 }
 
 inline void drawRadioButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
@@ -1483,20 +1528,48 @@ inline PopoverTransform makePopoverTransform(Vec2 anchor, float animT, float ini
 inline PopoverTransform drawGlassPopoverFrame(const ElementContext& ctx, DrawList& out,
                                               const Rect& box, Vec2 anchor, float animT,
                                               float initialScale = 0.62f, GlassVariant variant = GlassVariant::Menu) {
-    PopoverTransform xf = makePopoverTransform(anchor, animT, initialScale);
+    const bool downward = anchor.y > box.center().y;
+    const float minBeakX = box.x + std::min(26.f, box.w * 0.5f);
+    const float maxBeakX = box.right() - std::min(26.f, box.w * 0.5f);
+    const float beakX = clampf(anchor.x, minBeakX, maxBeakX);
+    PopoverTransform xf = makePopoverTransform({beakX, anchor.y}, animT, initialScale);
     if (animT <= 0.02f) return xf;
     Rect pR = xf.rect(box);
     GlassCmdGPU pc = makeGlassCmd(ctx, pR, 23.5f * xf.scale, variant);
     applyMenuShadow(ctx, pc, xf.scale);
-    pc.shadowAlpha *= xf.opacity;
-    pc.fillColor.w *= xf.opacity;
+    pc.transparency = 1.0f - xf.opacity;
     pc.shapeCount = 2;
-    pc.mergeSmoothness = 4.0f * xf.scale;
-    Vec2 beak = xf.pt(anchor.x, box.y - 4.f);
-    pc.shapes[1] = {beak.x, beak.y, 10.0f * xf.scale, 10.0f * xf.scale, -1.0f, 1.0f, 1.0f, 1.0f};
+    pc.mergeSmoothness = 9.0f * xf.scale;
+    Vec2 beak = xf.pt(beakX, downward ? (box.bottom() + 2.0f) : (box.y - 2.0f));
+    pc.shapes[1] = {beak.x, beak.y, 12.5f * xf.scale, 10.0f * xf.scale, downward ? -2.0f : -1.0f, 1.0f, 1.0f, 1.0f};
     out.beginOverlayGroup(DrawList::OverlayLayer::Popover);
     out.glassOverlay.push_back(pc);
     return xf;
+}
+
+// --- Soft Scroll-Under-Toolbar Edge Blur (macOS 26/27 NSScrollEdgeEffect) ---
+// Renders a full-width blurred toolbar band that dissolves smoothly over `edgeHeight`
+// with a C2 quintic falloff so scrolled content flows seamlessly under floating toolbar pills.
+inline void drawScrollEdgeEffect(const ElementContext& ctx, DrawList& out, Rect frame,
+                                 float edgeHeight = 22.0f, Vec4 tint = {}, float blurMix = 0.90f,
+                                 float opacity = 1.0f) {
+    opacity = clampf(opacity, 0.0f, 1.0f);
+    if (frame.w <= 0.f || frame.h <= 0.f || opacity <= 0.002f) return;
+    float effEdge = std::max(6.0f, std::min(edgeHeight, frame.h));
+    GlassCmdGPU cmd = makeGlassCmd(ctx, frame, effEdge, GlassVariant::Regular);
+    cmd.refractionHeight = 0.0f; // Activates Frosted Top Bar / Soft Scroll Edge shader mode
+    cmd.refractionAmount = 0.0f;
+    cmd.shapes[0].radius = effEdge;
+    cmd.blurMix = clampf(blurMix * ctx.optBlur, 0.0f, 1.0f);
+    cmd.saturation = ctx.darkMode ? 1.12f : 1.14f;
+    cmd.faceWhite = 1.0f;
+    cmd.faceBlack = 0.0f;
+    cmd.rimHighlightAmount = 0.0f;
+    cmd.shadowAlpha = 0.0f;
+    cmd.bleedAmount = 0.0f;
+    cmd.fillColor = tint;
+    cmd.transparency = 1.0f - opacity;
+    out.glassMain.push_back(cmd);
 }
 
 // --- Canonical Sidebar Surface (macOS 27 Edge-to-Edge Docked & macOS 26 Full-Height Floating) ---

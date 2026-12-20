@@ -382,6 +382,8 @@ struct WindowConfig {
     SidebarRenderFn     customTitlebarContent;
     SidebarRenderFn     customWindowOverlay;
     bool forwardCloseShortcut = false; // Deliver Cmd+W to a tabbed host.
+    bool animateWindowVisibility = true; // Let the native host animate window show and hide.
+    bool openAtCursor = false; // Place new window titlebar at cursor (clamped to screen) instead of centering.
 };
 
 struct SearchBarConfig {
@@ -436,16 +438,16 @@ struct CardConfig {
 
 struct PushButtonConfig {
     float height        = 24.0f;
-    float cornerRadius  = 6.0f;  // < 0 => full capsule
+    float cornerRadius  = -1.0f; // < 0 => macOS 27 full capsule (height * 0.5f)
     float padX          = 12.0f;
     float fontSize      = 13.0f;
-    FontWeight fontWeight = FontWeight::Medium;
+    FontWeight fontWeight = FontWeight::Regular;
     std::optional<Vec4> idleColor;
     std::optional<Vec4> pressedColor;
     std::optional<Vec4> hoverColor;
     std::optional<Vec4> textColor;
     std::optional<Vec4> borderColor;
-    float borderWidth   = 0.0f;
+    float borderWidth   = 0.5f;
     SpringConfig spring;
 };
 
@@ -519,6 +521,8 @@ struct CheckboxRadioConfig {
     std::optional<Vec4> labelColor;
     float labelFontSize  = 13.0f;
     float labelGap       = 8.0f;
+    bool animate         = false;
+    float animationDuration = 0.14f;
 };
 
 struct TextFieldConfig {

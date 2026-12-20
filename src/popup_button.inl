@@ -197,14 +197,8 @@ class PopUpButton {
             if (panel.items[i].checked) { checkedIdx = i; break; }
         panel.checked = checkedIdx;
         place(ctx, lastRenderer_);
-        if (fromKeyboard) {
-            int start = checkedIdx >= 0 ? checkedIdx : (up ? int(panel.items.size()) - 1 : 0);
-            contextMenu.selectRow(panel, start, up ? -1 : 1);
-        } else {
-            // Native macOS NSPopUpButton opens on click with the checkmark visible and no
-            // blue highlight until the pointer moves or arrow keys navigate.
-            panel.selected = -1;
-        }
+        int start = checkedIdx >= 0 ? checkedIdx : (up ? int(panel.items.size()) - 1 : 0);
+        contextMenu.selectRow(panel, start, up ? -1 : 1);
         contextMenu.didShow();
         return true;
     }

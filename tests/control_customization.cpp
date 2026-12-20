@@ -222,4 +222,73 @@ static void glassButtonTouchDownAndDrag() {
     assert(out.glassOverlay[0].shapes[0].scale < 0.99f);
     assert(out.texts[0].drawScale < 0.99f);
 }
-int main() { motion(); surfaces(); button(); buttonModes(); glassButtonTouchDownAndDrag(); }
+
+void pushButtonAndAnimatedCheckbox() {
+    ElementContext ctx{};
+    ctx.windowActive = true;
+    ctx.darkMode = false;
+    auto pointer = [](InputEvent::Type t, float x, float y) {
+        InputEvent e{};
+        e.type = t; e.x = x; e.y = y;
+        return e;
+    };
+
+    // 1. Native macOS 27 PushButton: capsule shape, steady on hover, darkens/dims on press, drag-out disarms.
+    PushButton pb;
+    pb.frame = {20, 20, 100, 24};
+    pb.label = "Revoke All";
+    int clicks = 0;
+    pb.onClick = [&] { ++clicks; };
+
+    DrawList idleOut, hoverOut, pressOut;
+    pb.draw(ctx, idleOut);
+    assert(idleOut.uiMainRects.size() == 1);
+    assert(near(idleOut.uiMainRects[0].radius, 12.f)); // Full capsule (24 * 0.5)
+    assert(idleOut.uiMainRects[0].borderWidth > 0.f);
+
+    pb.input(pointer(InputEvent::MouseMove, 60, 32));
+    pb.draw(ctx, hoverOut);
+    assert(near(hoverOut.uiMainRects[0].fillColor.w, idleOut.uiMainRects[0].fillColor.w)); // Steady on hover
+
+    assert(pb.input(pointer(InputEvent::MouseDown, 60, 32)));
+    pb.draw(ctx, pressOut);
+    assert(pressOut.uiMainRects[0].fillColor.w > idleOut.uiMainRects[0].fillColor.w + 0.04f); // Darkens on press
+    assert(pressOut.texts[0].color.w < idleOut.texts[0].color.w); // Subtle label dim
+
+    // Drag outside disarms press; release outside does not trigger onClick.
+    assert(pb.input(pointer(InputEvent::MouseMove, 200, 32)));
+    assert(!pb.state().pressed);
+    assert(pb.input(pointer(InputEvent::MouseUp, 200, 32)));
+    assert(clicks == 0);
+
+    // Click inside triggers onClick.
+    assert(pb.input(pointer(InputEvent::MouseDown, 60, 32)));
+    assert(pb.input(pointer(InputEvent::MouseUp, 60, 32)));
+    assert(clicks == 1);
+
+    // 2. Checkbox: visible unchecked border/fill on white + optional check/uncheck transition animation.
+    Checkbox cb;
+    cb.frame = {20, 60, 180, 22};
+    cb.label = "Show Favorites";
+    cb.config.animate = true;
+    cb.config.animationDuration = 0.20f;
+    DrawList cbOut;
+    cb.draw(ctx, cbOut);
+    assert(cbOut.uiMainRects.size() == 1);
+    assert(cbOut.uiMainRects[0].fillColor.w >= 0.05f && cbOut.uiMainRects[0].borderColor.w >= 0.24f);
+
+    cb.setChecked(true);
+    assert(cb.animationProgress() == 0.f);
+    cb.tick(0.10f);
+    assert(cb.animationProgress() > 0.45f && cb.animationProgress() < 0.55f);
+    cbOut.clear();
+    cb.draw(ctx, cbOut);
+    assert(cbOut.texts.size() == 2); // checkmark + label
+    assert(cbOut.texts[0].drawScale > 0.55f && cbOut.texts[0].drawScale < 0.99f); // animated scale
+    cb.tick(0.15f);
+    assert(near(cb.animationProgress(), 1.f));
+    cb.setChecked(false);
+    cb.tick(0.10f);
+    assert(cb.animationProgress() > 0.45f && cb.animationProgress() < 0.55f);
+}
+int main() { motion(); surfaces(); button(); buttonModes(); glassButtonTouchDownAndDrag(); pushButtonAndAnimatedCheckbox(); }

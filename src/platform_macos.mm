@@ -14,7 +14,13 @@
 
 @class LGAccessibleElement;
 
-@interface GlassMetalView : NSView
+@interface GlassMetalView : NSView <NSDraggingDestination, NSDraggingSource> {
+@public
+    uint32_t _dragSourceAllowedOps;
+    lg::DragSourceCompletion _dragSourceCompletion;
+    lg::DragData _cachedDragData;
+    NSInteger _cachedDragSequence;
+}
 @property (nonatomic) lg::MetalRenderer* renderer;
 @property (nonatomic) lg::PlatformApp* app;
 @property (nonatomic) NSInteger trackedButton;
@@ -22,12 +28,19 @@
 @property (nonatomic) BOOL focusKnown;
 @property (nonatomic) NSInteger indirectContactCount;
 - (void)observeIndirectContacts:(NSEvent*)event;
+@property (strong) NSEvent* lastPointerEvent;
 @property (strong) NSMutableArray<NSEvent*>* firstClick;
 @property (strong) NSArray<LGAccessibleElement*>* a11yElements;
 - (void)updateAccessibilityNodes:(const std::vector<lg::AccessibilityNode>&)nodes;
 - (void)updateFocus;
 - (void)pointerDown:(NSEvent*)event;
 - (void)pointerMotion:(NSEvent*)event;
+- (BOOL)startDragWithData:(const lg::DragData&)data
+               allowedOps:(uint32_t)allowedOps
+                    image:(const lg::Image*)dragImage
+                  hotspot:(lg::Vec2)hotspot
+               completion:(lg::DragSourceCompletion)completion;
+- (void)cancelDragSource;
 @end
 
 @interface LGAccessibleElement : NSAccessibilityElement {
@@ -140,6 +153,8 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
         self.allowedTouchTypes = NSTouchTypeMaskIndirect;
         self.wantsRestingTouches = YES;
         self.indirectContactCount = -1;
+        _cachedDragSequence = -1;
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeHTML, NSPasteboardTypeString]];
         NSTrackingArea* ta = [[NSTrackingArea alloc] initWithRect:self.bounds
                                                           options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                             owner:self
@@ -333,6 +348,7 @@ static NSInteger pointerButton(NSEvent* event) {
 
 - (void)deliverPointer:(NSEvent*)event {
     using E = lg::InputEvent;
+    self.lastPointerEvent = event;
     NSInteger button = pointerButton(event);
     switch (event.type) {
         case NSEventTypeLeftMouseDown:
@@ -441,6 +457,272 @@ static NSInteger pointerButton(NSEvent* event) {
 - (void)mouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
 - (void)rightMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
 - (void)otherMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
+
+static uint32_t fromNSDragOperation(NSDragOperation op) {
+    if (op == NSDragOperationEvery) return lg::DragOperation::Every;
+    uint32_t mask = lg::DragOperation::None;
+    if (op & NSDragOperationCopy)    mask |= lg::DragOperation::Copy;
+    if (op & NSDragOperationLink)    mask |= lg::DragOperation::Link;
+    if (op & NSDragOperationGeneric) mask |= lg::DragOperation::Generic;
+    if (op & NSDragOperationPrivate) mask |= lg::DragOperation::Private;
+    if (op & NSDragOperationMove)    mask |= lg::DragOperation::Move;
+    if (op & NSDragOperationDelete)  mask |= lg::DragOperation::Delete;
+    return mask;
+}
+
+static NSDragOperation toNSDragOperation(uint32_t mask) {
+    if (mask == lg::DragOperation::Every) return NSDragOperationEvery;
+    NSDragOperation op = NSDragOperationNone;
+    if (mask & lg::DragOperation::Copy)    op |= NSDragOperationCopy;
+    if (mask & lg::DragOperation::Link)    op |= NSDragOperationLink;
+    if (mask & lg::DragOperation::Generic) op |= NSDragOperationGeneric;
+    if (mask & lg::DragOperation::Private) op |= NSDragOperationPrivate;
+    if (mask & lg::DragOperation::Move)    op |= NSDragOperationMove;
+    if (mask & lg::DragOperation::Delete)  op |= NSDragOperationDelete;
+    return op;
+}
+
+static lg::DragData extractMacDragData(NSPasteboard* pb) {
+    lg::DragData data;
+    if (!pb) return data;
+    @autoreleasepool {
+        NSArray<NSURL*>* fileUrls = [pb readObjectsForClasses:@[NSURL.class]
+                                                      options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+        for (NSURL* u in fileUrls) {
+            if (u.isFileURL && u.path.UTF8String) {
+                data.filePaths.emplace_back(u.path.UTF8String);
+                data.isFile = true;
+                if (data.url.empty() && u.absoluteString.UTF8String) {
+                    data.url = u.absoluteString.UTF8String;
+                }
+            }
+        }
+        if (!data.isFile) {
+            NSArray<NSURL*>* urls = [pb readObjectsForClasses:@[NSURL.class] options:nil];
+            for (NSURL* u in urls) {
+                if (u.absoluteString.length > 0 && u.absoluteString.UTF8String) {
+                    data.url = u.absoluteString.UTF8String;
+                    data.isLink = true;
+                    break;
+                }
+            }
+            if (!data.isLink) {
+                NSString* urlStr = [pb stringForType:NSPasteboardTypeURL];
+                if (urlStr.length > 0 && urlStr.UTF8String) {
+                    data.url = urlStr.UTF8String;
+                    data.isLink = true;
+                }
+            }
+            NSString* title = [pb stringForType:(NSPasteboardType)@"public.url-name"];
+            if (title.length > 0 && title.UTF8String) data.urlTitle = title.UTF8String;
+        }
+        NSString* html = [pb stringForType:NSPasteboardTypeHTML];
+        if (html.length > 0 && html.UTF8String) {
+            data.html = html.UTF8String;
+            data.isFragment = true;
+        }
+        NSString* text = [pb stringForType:NSPasteboardTypeString];
+        if (text.length > 0 && text.UTF8String) {
+            data.text = text.UTF8String;
+            data.isFragment = true;
+            if (!data.isFile && !data.isLink) {
+                NSString* trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                NSURL* parsed = trimmed.length > 0 ? [NSURL URLWithString:trimmed] : nil;
+                NSString* scheme = parsed.scheme.lowercaseString;
+                if (scheme && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
+                               [scheme isEqualToString:@"file"] || [scheme isEqualToString:@"safarium"])) {
+                    if (parsed.absoluteString.UTF8String) {
+                        data.url = parsed.absoluteString.UTF8String;
+                        data.isLink = true;
+                    }
+                }
+            }
+        }
+    }
+    return data;
+}
+
+- (lg::DragEvent)dragEventFromInfo:(id<NSDraggingInfo>)sender {
+    NSPoint local = [self convertPoint:sender.draggingLocation fromView:nil];
+    lg::DragEvent ev{};
+    ev.x = (float)local.x;
+    ev.y = (float)local.y;
+    ev.allowedOps = fromNSDragOperation(sender.draggingSourceOperationMask);
+    NSEventModifierFlags mods = NSEvent.modifierFlags;
+    ev.cmd   = (mods & NSEventModifierFlagCommand) != 0;
+    ev.shift = (mods & NSEventModifierFlagShift) != 0;
+    ev.alt   = (mods & NSEventModifierFlagOption) != 0;
+    ev.ctrl  = (mods & NSEventModifierFlagControl) != 0;
+    return ev;
+}
+
+- (const lg::DragData&)dragDataForInfo:(id<NSDraggingInfo>)sender {
+    NSInteger seq = sender.draggingSequenceNumber;
+    if (_cachedDragSequence != seq) {
+        _cachedDragData = extractMacDragData(sender.draggingPasteboard);
+        _cachedDragSequence = seq;
+    }
+    return _cachedDragData;
+}
+
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (!self.app) return NSDragOperationNone;
+    _cachedDragSequence = -1;
+    const auto& data = [self dragDataForInfo:sender];
+    auto ev = [self dragEventFromInfo:sender];
+    return toNSDragOperation(self.app->onDragEntered(ev, data));
+}
+
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    if (!self.app) return NSDragOperationNone;
+    const auto& data = [self dragDataForInfo:sender];
+    auto ev = [self dragEventFromInfo:sender];
+    return toNSDragOperation(self.app->onDragUpdated(ev, data));
+}
+
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    _cachedDragSequence = -1;
+    _cachedDragData = {};
+    if (self.app) self.app->onDragExited();
+}
+
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    (void)sender;
+    return self.app != nullptr;
+}
+
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (!self.app) return NO;
+    const auto& data = [self dragDataForInfo:sender];
+    auto ev = [self dragEventFromInfo:sender];
+    bool accepted = self.app->onDragPerformed(ev, data);
+    _cachedDragSequence = -1;
+    _cachedDragData = {};
+    return accepted ? YES : NO;
+}
+
+- (BOOL)startDragWithData:(const lg::DragData&)data
+               allowedOps:(uint32_t)allowedOps
+                    image:(const lg::Image*)dragImage
+                  hotspot:(lg::Vec2)hotspot
+               completion:(lg::DragSourceCompletion)completion {
+    if (!self.window) return NO;
+    NSPasteboardItem* pbItem = [[NSPasteboardItem alloc] init];
+    BOOL hasContent = NO;
+    if (!data.filePaths.empty()) {
+        NSURL* fileUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:data.filePaths.front().c_str()]];
+        if (fileUrl.absoluteString) {
+            [pbItem setString:fileUrl.absoluteString forType:NSPasteboardTypeFileURL];
+            hasContent = YES;
+        }
+    }
+    if (!data.url.empty()) {
+        NSString* urlStr = [NSString stringWithUTF8String:data.url.c_str()];
+        if (urlStr) {
+            [pbItem setString:urlStr forType:NSPasteboardTypeURL];
+            hasContent = YES;
+        }
+        if (!data.urlTitle.empty()) {
+            NSString* titleStr = [NSString stringWithUTF8String:data.urlTitle.c_str()];
+            if (titleStr) [pbItem setString:titleStr forType:(NSPasteboardType)@"public.url-name"];
+        }
+    }
+    if (!data.html.empty()) {
+        NSString* htmlStr = [NSString stringWithUTF8String:data.html.c_str()];
+        if (htmlStr) {
+            [pbItem setString:htmlStr forType:NSPasteboardTypeHTML];
+            hasContent = YES;
+        }
+    }
+    if (!data.text.empty()) {
+        NSString* textStr = [NSString stringWithUTF8String:data.text.c_str()];
+        if (textStr) {
+            [pbItem setString:textStr forType:NSPasteboardTypeString];
+            hasContent = YES;
+        }
+    } else if (!data.url.empty()) {
+        NSString* urlStr = [NSString stringWithUTF8String:data.url.c_str()];
+        if (urlStr) [pbItem setString:urlStr forType:NSPasteboardTypeString];
+    }
+    if (!hasContent) return NO;
+
+    NSImage* nsImage = nil;
+    NSSize imgSize = NSMakeSize(32, 32);
+    if (dragImage && *dragImage && dragImage->width() > 0 && dragImage->height() > 0) {
+        int iw = dragImage->width(), ih = dragImage->height();
+        const auto& px = dragImage->pixels();
+        if (px.size() >= size_t(iw) * size_t(ih) * 4) {
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            NSData* copyData = [NSData dataWithBytes:px.data() length:size_t(iw) * size_t(ih) * 4];
+            CGDataProviderRef prov = CGDataProviderCreateWithCFData((__bridge CFDataRef)copyData);
+            CGImageRef cg = CGImageCreate(iw, ih, 8, 32, size_t(iw) * 4, cs,
+                                          CGBitmapInfo(kCGImageAlphaPremultipliedLast) | kCGBitmapByteOrder32Big,
+                                          prov, nullptr, true, kCGRenderingIntentDefault);
+            if (cg) {
+                CGFloat s = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
+                imgSize = NSMakeSize(std::max(1.0, iw / s), std::max(1.0, ih / s));
+                nsImage = [[NSImage alloc] initWithCGImage:cg size:imgSize];
+                CGImageRelease(cg);
+            }
+            CGDataProviderRelease(prov);
+            CGColorSpaceRelease(cs);
+        }
+    }
+    if (!nsImage) {
+        nsImage = [[NSImage alloc] initWithSize:imgSize];
+    }
+
+    NSEvent* trigger = self.lastPointerEvent ?: NSApp.currentEvent;
+    NSPoint locInWin = trigger ? trigger.locationInWindow : [self.window mouseLocationOutsideOfEventStream];
+    if (!trigger || (trigger.type != NSEventTypeLeftMouseDown && trigger.type != NSEventTypeLeftMouseDragged)) {
+        trigger = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDragged
+                                     location:locInWin
+                                modifierFlags:NSEvent.modifierFlags
+                                    timestamp:NSProcessInfo.processInfo.systemUptime
+                                 windowNumber:self.window.windowNumber
+                                      context:nil
+                                  eventNumber:0
+                                   clickCount:1
+                                     pressure:1.0];
+    }
+    NSPoint local = [self convertPoint:locInWin fromView:nil];
+    NSRect dragFrame = NSMakeRect(local.x - hotspot.x, local.y - hotspot.y, imgSize.width, imgSize.height);
+    NSDraggingItem* item = [[NSDraggingItem alloc] initWithPasteboardWriter:pbItem];
+    [item setDraggingFrame:dragFrame contents:nsImage];
+
+    self.trackedButton = 0;
+    _dragSourceAllowedOps = allowedOps;
+    _dragSourceCompletion = std::move(completion);
+    NSDraggingSession* session = [self beginDraggingSessionWithItems:@[item] event:trigger source:self];
+    if (!session) {
+        _dragSourceCompletion = {};
+        return NO;
+    }
+    return YES;
+}
+
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session
+sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    (void)session;
+    (void)context;
+    return toNSDragOperation(_dragSourceAllowedOps);
+}
+
+- (void)cancelDragSource {
+    _dragSourceCompletion = {};
+    _dragSourceAllowedOps = lg::DragOperation::None;
+}
+
+- (void)draggingSession:(NSDraggingSession*)session
+           endedAtPoint:(NSPoint)screenPoint
+              operation:(NSDragOperation)operation {
+    (void)session;
+    (void)screenPoint;
+    auto done = std::exchange(_dragSourceCompletion, {});
+    if (!self.app) return;
+    if (done) done(fromNSDragOperation(operation));
+}
 
 - (BOOL)isAccessibilityElement { return NO; }
 - (NSArray*)accessibilityChildren { return self.a11yElements ?: @[]; }
@@ -1090,6 +1372,7 @@ static void ensureMacSystemSessionObservers() {
                                                    backing:NSBackingStoreBuffered
                                                      defer:NO];
     self.window.releasedWhenClosed = NO;
+    if (!wc.animateWindowVisibility) self.window.animationBehavior = NSWindowAnimationBehaviorNone;
     self.window.hasShadow = wc.hasShadow ? YES : NO;
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
@@ -1100,6 +1383,9 @@ static void ensureMacSystemSessionObservers() {
     self.window.movable = NO;
     self.window.movableByWindowBackground = NO;
     self.window.minSize = wc.resizable ? NSMakeSize(wc.minWidth, wc.minHeight) : NSMakeSize(1, 1);
+    if (wc.resizable) {
+        self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+    }
     [[self.window standardWindowButton:NSWindowCloseButton] setHidden:YES];
     [[self.window standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
     [[self.window standardWindowButton:NSWindowZoomButton] setHidden:YES];
@@ -1206,6 +1492,26 @@ static void ensureMacSystemSessionObservers() {
                 w.alphaValue = target;
             }
             return true;
+        });
+    lg::detail::WindowAccess::attachFullscreen(*self.app,
+        [weakWin](bool fullscreen) -> bool {
+            NSWindow* w = weakWin;
+            if (!w) return false;
+            bool current = (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
+            if (current != fullscreen) [w toggleFullScreen:nil];
+            return true;
+        });
+    lg::detail::WindowAccess::attachDragSource(*self.app,
+        [weakHost](const lg::DragData& data, uint32_t allowedOps,
+                   const lg::Image* dragImage, lg::Vec2 hotspot,
+                   lg::DragSourceCompletion onEnded) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.metalView) return false;
+            return bool([host.metalView startDragWithData:data
+                                               allowedOps:allowedOps
+                                                    image:dragImage
+                                                  hotspot:hotspot
+                                               completion:std::move(onEnded)]);
         });
     lg::detail::WindowAccess::attachDialogs(*self.app,
         [weakHost](lg::FileDialogOptions options, lg::FileDialogCompletion completion) {
@@ -1475,14 +1781,37 @@ static void ensureMacSystemSessionObservers() {
     _renderer.resize((int)(wc.defaultWidth * scale), (int)(wc.defaultHeight * scale), (float)scale);
 
     _lastTime = std::chrono::steady_clock::now();
-    [self.window center];
+    if (wc.openAtCursor && !parent) {
+        const NSPoint pointer = NSEvent.mouseLocation;
+        NSScreen* screen = NSScreen.mainScreen;
+        for (NSScreen* candidate in NSScreen.screens) {
+            if (NSPointInRect(pointer, candidate.frame)) { screen = candidate; break; }
+        }
+        if (screen) {
+            const NSRect work = screen.visibleFrame;
+            const NSRect cur = self.window.frame;
+            const CGFloat w = std::min(NSWidth(cur), std::max<CGFloat>(1.0, NSWidth(work) - 24.0));
+            const CGFloat h = std::min(NSHeight(cur), std::max<CGFloat>(1.0, NSHeight(work) - 24.0));
+            const CGFloat minX = NSMinX(work) + 12.0;
+            const CGFloat maxX = std::max(minX, NSMaxX(work) - 12.0 - w);
+            const CGFloat minY = NSMinY(work) + 12.0;
+            const CGFloat maxY = std::max(minY, NSMaxY(work) - 12.0 - h);
+            const CGFloat x = std::round(std::clamp(pointer.x - w * 0.5, minX, maxX));
+            const CGFloat y = std::round(std::clamp(pointer.y + 26.0 - h, minY, maxY));
+            [self.window setFrameOrigin:NSMakePoint(x, y)];
+        } else {
+            [self.window center];
+        }
+    } else {
+        [self.window center];
+    }
     [activeHosts addObject:self];
     if (parent) {
         [parent beginSheet:self.window completionHandler:^(NSModalResponse response) {
             if (self.displayLink) [self.window close];
         }];
     } else [self.window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
+    if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
     [self.metalView updateFocus];
 
     self.displayLink = [self.metalView displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
@@ -1512,6 +1841,7 @@ static void ensureMacSystemSessionObservers() {
     if (self.window.sheetParent) [self.window.sheetParent endSheet:self.window];
     [self.popup orderOut:nil];
     self.window.delegate = nil;
+    [self.metalView cancelDragSource];
     self.metalView.renderer = nullptr;
     self.metalView.app = nullptr;
     lg::detail::WindowAccess::detach(*self.app);
@@ -1533,6 +1863,14 @@ static void ensureMacSystemSessionObservers() {
 
 - (void)windowDidBecomeKey:(NSNotification*)note { [self.metalView updateFocus]; }
 - (void)windowDidResignKey:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)windowDidEnterFullScreen:(NSNotification*)note {
+    (void)note;
+    if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, true);
+}
+- (void)windowDidExitFullScreen:(NSNotification*)note {
+    (void)note;
+    if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, false);
+}
 - (void)applicationDidBecomeActive:(NSNotification*)note { [self.metalView updateFocus]; }
 - (void)applicationDidResignActive:(NSNotification*)note { [self.metalView updateFocus]; }
 
@@ -1559,6 +1897,8 @@ static void ensureMacSystemSessionObservers() {
             styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
             backing:NSBackingStoreBuffered defer:NO];
         self.popup.owner = self.metalView;
+        if (!self.app->windowConfig().animateWindowVisibility)
+            self.popup.animationBehavior = NSWindowAnimationBehaviorNone;
         self.popup.opaque = NO;
         self.popup.backgroundColor = NSColor.clearColor;
         self.popup.hasShadow = NO;

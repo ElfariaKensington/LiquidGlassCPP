@@ -129,11 +129,11 @@ static inline float sdSquircleBox(float2 p, float2 b, float r) {
 static inline float smin(float a, float b, float k) {
     if (k <= 0.001) return min(a, b);
     float h = max(k - abs(a - b), 0.0) / k;
-    return min(a, b) - h * h * k * 0.25;
+    return min(a, b) - h * h * h * k * (1.0 / 6.0);
 }
 
 static inline float sdUpArrow(float2 p, float halfW, float h) {
-    // Smooth upward-pointing popover beak centered at (0,0), base at y = +h*0.5, tip at y = -h*0.5
+    // Smooth macOS 27 bell-curve popover beak centered at (0,0), base at y = +h*0.5, tip at y = -h*0.5.
     p.x = abs(p.x);
     float2 a = float2(0.0, -h * 0.5);
     float2 b = float2(halfW, h * 0.5);
@@ -144,7 +144,8 @@ static inline float sdUpArrow(float2 p, float halfW, float h) {
     float side = (pa.x * e.y - pa.y * e.x);
     float dBase = p.y - h * 0.5;
     float d = (side < 0.0 && dBase < 0.0) ? -min(dEdge, -dBase) : (dBase > 0.0 && p.x < halfW ? dBase : dEdge);
-    return d - 1.5; // slight rounded tip
+    float tipR = min(4.0, h * 0.42);
+    return d - tipR;
 }
 
 static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
@@ -155,7 +156,8 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
         float2 local = pt - float2(s.cx, s.cy);
         float di;
         if (s.radius < -0.5) {
-            // Upward Popover Beak primitive seamlessly merged via smin!
+            // Upward (-1) or downward (-2) Popover Beak primitive seamlessly merged via smin.
+            if (s.radius < -1.5) local.y = -local.y;
             di = sdUpArrow(local, s.hx * s.scale, s.hy * s.scale);
         } else {
             float sx = max(0.5, s.scale * s.stretchX);
@@ -334,15 +336,25 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         }
     }
 
-    // Special mode: Frosted Top Bar (refractionHeight < 0.5) — clean 52pt frosted bar with soft 6pt bottom feather
+    // Special mode: Frosted Top Bar / Soft Scroll Edge (refractionHeight < 0.5)
+    // Uses shapes[0].radius as the bottom soft feather height (defaults to 6pt when <= 0.5).
     if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
+        float xMin = cmd.shapes[0].cx - cmd.shapes[0].hx;
+        float xMax = cmd.shapes[0].cx + cmd.shapes[0].hx;
+        float yTop = cmd.shapes[0].cy - cmd.shapes[0].hy;
         float yBot = cmd.shapes[0].cy + cmd.shapes[0].hy;
-        float topFade = smoothstep(yBot, yBot - 6.0, pt.y);
+        if (pt.x < xMin || pt.x > xMax || pt.y < yTop || pt.y > yBot) discard_fragment();
+        float edgeH = max(6.0, cmd.shapes[0].radius);
+        float solidEnd = max(yTop, yBot - edgeH);
+        float u = clamp((pt.y - solidEnd) / max(1.0, yBot - solidEnd), 0.0, 1.0);
+        // C2 quintic smoothstep falloff matching Swift ToolbarGlassView.quinticFalloff (zero banding)
+        float topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
         if (topFade < 0.002) discard_fragment();
-        float3 bCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV, cmd.blurMix);
-        bCol = adjustSaturation(bCol, cmd.saturation);
-        bCol = bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
-        bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a);
+        float effBlur = cmd.blurMix * topFade;
+        float3 bCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV, effBlur);
+        bCol = adjustSaturation(bCol, mix(1.0, cmd.saturation, topFade));
+        bCol = mix(bCol, bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack, topFade);
+        bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a * topFade);
         return float4(clamp(bCol, 0.0, 1.0), topFade * (1.0 - cmd.transparency));
     }
 
@@ -409,8 +421,8 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             contactWidth = 0.50;
         }
         if ((menu || popover) && contactAlpha > 0.001) {
-            contactAlpha = 0.09 + 0.19 * capWeight;
-            contactWidth = 0.50;
+            contactAlpha = 0.12 + 0.16 * capWeight;
+            contactWidth = 0.55;
         }
         if (contactAlpha > 0.001) {
             float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
@@ -689,7 +701,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     );
     // Boost specular rim around pressed glass (scaled cleanly by hdrPressShine so press shine can be turned off!)
     if (controlPill) spec *= 1.0 - n.x * n.x;
-    if ((popover || menu) && !dark) spec *= abs(n.y);
+    if ((popover || menu) && !dark) spec *= (0.48 + 0.52 * abs(n.y));
     float pressShineGain = clamp(cmd.hdrPressShine / 0.25, 0.0, 1.35);
     float hoverShineGain = clamp(cmd.hdrHoverShine / 0.20, 0.0, 1.35);
     float pressMask = (cmd.shapeCount > 1u)

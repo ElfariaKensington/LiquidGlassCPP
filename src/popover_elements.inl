@@ -4,14 +4,22 @@ namespace lg {
 
 inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList &local, Rect box, Vec2 beak,
                                             float progress = 1, const GlassStyleOverride &glassStyle = {}) {
+    progress = clampf(progress, 0.0f, 1.1f);
+    if (std::abs(progress - 1.f) < .001f) progress = 1.f;
     if (progress <= .02f || box.w <= 0 || box.h <= 0) return {beak, 0, 0};
     auto xf = drawGlassPopoverFrame(ctx, local, box, beak, progress, 0.f,
                                     glassStyle.variant.value_or(GlassVariant::Menu));
     if (!local.glassOverlay.empty()) {
         auto &panel = local.glassOverlay.back();
-        panel.refractionAmount *= xf.scale;
-        if (!ctx.darkMode) panel.fillColor = Vec4::hex(0xfefefe, .80f * xf.opacity);
+        panel.blurMix = clampf(1.0f * ctx.optBlur, 0.0f, 1.0f);
+        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
+        panel.rimHighlightAmount = (ctx.darkMode ? 0.56f : 0.78f) * ctx.optRim;
+        panel.fillColor = ctx.darkMode ? Vec4::hex(0x222226, .62f)
+                                       : Vec4::hex(0xfafafa, .58f);
         applyGlassOverride(panel, glassStyle);
+        if (glassStyle.cornerRadius)
+            panel.shapes[0].radius = clampf(*glassStyle.cornerRadius * xf.scale, 0.f,
+                                            std::min(panel.shapes[0].hx, panel.shapes[0].hy));
     }
 
     return xf;

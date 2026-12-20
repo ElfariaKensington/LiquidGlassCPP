@@ -44,6 +44,9 @@ public:
     explicit operator bool() const { return bool(data_); }
     int width() const { return data_ ? data_->width : 0; }
     int height() const { return data_ ? data_->height : 0; }
+    std::span<const uint8_t> pixels() const {
+        return data_ ? std::span<const uint8_t>(data_->pixels) : std::span<const uint8_t>{};
+    }
 
     // A failed update preserves the previous pixels. Use fromPixels again on resize.
     bool update(std::span<const uint8_t> bytes, PixelFormat format = PixelFormat::RGBA8, size_t stride = 0) {

@@ -97,7 +97,7 @@ static void pointerAndBinding() {
     };
     click(20);
     assert(b.isOpen() && host.focused() == "choice");
-    assert(b.contextMenu.highlightedItem() == nullptr); // Mouse click open shows checkmark without forced blue highlight
+    assert(b.contextMenu.highlightedItem() && b.contextMenu.highlightedItem()->id == 31); // Always opens with selected item highlighted
     auto box = b.contextMenu.bounds();
     // Default macOS NSPopUpButton opens directly over the button aligned to the checked row ("Last").
     assert(box.y <= b.frame.y && box.bottom() >= b.frame.bottom());
