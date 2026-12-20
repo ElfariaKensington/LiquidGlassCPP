@@ -761,7 +761,7 @@ public:
                 float ratio = maxScrollY() > 0.0f ? (scrollY_ / maxScrollY()) : 0.0f;
                 float thumbY = body.y + 4.0f + (trackH - thumbH) * ratio;
                 Vec4 thumbCol = ctx.darkMode ? Vec4{1.f, 1.f, 1.f, 0.35f} : Vec4{0.f, 0.f, 0.f, 0.28f};
-                dl.uiOverlayRects.push_back(makeRectCmd(ctx, {body.right() - 8.0f, thumbY, 4.0f, thumbH}, 2.0f, thumbCol));
+                rects.push_back(makeRectCmd(ctx, {body.right() - 8.0f, thumbY, 4.0f, thumbH}, 2.0f, thumbCol));
             }
             scope.apply(dl, 1, body);
         }

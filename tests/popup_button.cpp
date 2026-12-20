@@ -1,4 +1,5 @@
 #include "elements.hpp"
+#include "image_renderer.inl"
 #include <cassert>
 
 using namespace lg;
@@ -160,9 +161,181 @@ static void layoutAndCustomization() {
     assert(!b.open(ctx));
 }
 
+static void overlayLayeringAndAllFloatingElements() {
+    auto flatSplit = [](std::span<const GlassCmdGPU> glass) {
+        std::vector<std::vector<GlassCmdGPU>> batches;
+        if (!glass.empty()) batches.emplace_back(glass.begin(), glass.end());
+        return batches;
+    };
+    auto findPassWithText = [](const std::vector<detail::OverlayPass>& passes, const std::string& needle) -> int {
+        for (size_t i = 0; i < passes.size(); ++i) {
+            for (const auto& t : passes[i].texts) {
+                if (t.tier == 2 && t.text == needle) return int(i);
+            }
+        }
+        return -1;
+    };
+
+    ElementContext ctx;
+    ctx.vpW = 640; ctx.vpH = 480;
+    ThemeColors tc = themeFor(ctx);
+    Renderer renderer;
+
+    // 1. PopUpButton drawn BEFORE subsequent overlay checkboxes/labels (exact Settings sheet case)
+    {
+        PopUpButton popup;
+        popup.overlay = true;
+        popup.frame = {120, 40, 260, 24};
+        popup.addItem("Downloads", 1);
+        popup.addItem("Desktop", 2);
+        popup.addItem("Ask for each download", 3);
+        popup.setValue(1);
+        assert(popup.open(ctx));
+
+        DrawList out;
+        popup.draw(ctx, out);
+        drawCheckbox(ctx, out, tc, 120, 76, true, "Restore windows and tabs from last session", {}, nullptr, {}, false, true);
+        drawCheckbox(ctx, out, tc, 120, 106, false, "Open safe files after downloading", {}, nullptr, {}, false, true);
+
+        auto passes = detail::overlayPasses(out, flatSplit);
+        int checkPass = findPassWithText(passes, "Restore windows and tabs from last session");
+        int menuPass = findPassWithText(passes, "Ask for each download");
+        assert(checkPass >= 0 && menuPass > checkPass);
+        assert(!passes[menuPass].glass.empty());
+    }
+
+    // 2. PopUpButton inside ModalSheet followed by checkboxes + glassTopLens + ToolTip
+    {
+        ModalSheet sheet;
+        sheet.size = {520, 340};
+        sheet.open();
+        PopUpButton popup;
+        popup.overlay = true;
+        popup.addItem("Option A", 1);
+        popup.addItem("Option B", 2);
+        popup.setValue(1);
+        popup.frame = {100, 100, 200, 24};
+        assert(popup.open(ctx));
+
+        DrawList out;
+        putTextCmd(ctx, out, "ToolbarLabel", 20, 14, 12, FontWeight::Regular, tc.textPrimary, 0, 2);
+        out.glassTopLens.push_back(makeGlassCmd(ctx, {10, 4, 80, 24}, 12, GlassVariant::LensKnob));
+        sheet.content = [&](const ElementContext& c, DrawList& dl, Rect sh, ControlState) {
+            popup.frame = {sh.x + 20, sh.y + 40, 200, 24};
+            popup.draw(c, dl);
+            drawCheckbox(c, dl, tc, sh.x + 20, sh.y + 80, true, "AfterPopupInSheet", {}, nullptr, {}, false, true);
+        };
+        sheet.draw(ctx, out);
+        drawToolTipLabel(ctx, out, {200, 20, 80, 22}, "TopTip");
+
+        auto passes = detail::overlayPasses(out, flatSplit);
+        int toolbarIdx = findPassWithText(passes, "ToolbarLabel");
+        int lensIdx = -1;
+        for (size_t i = 0; i < passes.size(); ++i) {
+            if (!passes[i].glass.empty() && passes[i].rects.empty() && passes[i].texts.empty()) {
+                lensIdx = int(i); break;
+            }
+        }
+        int sheetCheckIdx = findPassWithText(passes, "AfterPopupInSheet");
+        int popupMenuIdx = findPassWithText(passes, "Option B");
+        int tipIdx = findPassWithText(passes, "TopTip");
+        assert(toolbarIdx >= 0 && lensIdx > toolbarIdx);
+        assert(sheetCheckIdx > lensIdx);
+        assert(popupMenuIdx > sheetCheckIdx);
+        assert(tipIdx > popupMenuIdx);
+    }
+
+    // 3. PopUpButton inside ScrollView escapes container clip & sorts above ScrollView scrollbar
+    {
+        ScrollView sv;
+        sv.frame = {40, 40, 260, 60};
+        sv.contentSize = {260, 240};
+        sv.autoHide = false;
+        PopUpButton popup;
+        popup.overlay = true;
+        popup.frame = {50, 50, 180, 24};
+        popup.addItem("First", 1);
+        popup.addItem("Second", 2);
+        popup.addItem("Third", 3);
+        popup.setValue(1);
+        assert(popup.open(ctx));
+        sv.content = [&](const ElementContext& c, DrawList& dl, Rect, ControlState) {
+            popup.draw(c, dl);
+        };
+        DrawList out;
+        sv.draw(ctx, out);
+        auto passes = detail::overlayPasses(out, flatSplit);
+        int menuPass = findPassWithText(passes, "Third");
+        assert(menuPass >= 0 && !passes[menuPass].glass.empty());
+        assert(passes[menuPass].glass[0].clipRect.w == 0 || passes[menuPass].glass[0].clipRect.w > sv.frame.h);
+    }
+
+    // 4. PopUpButton inside AlertPresenter accessory escapes clip and sorts above Alert buttons
+    {
+        AlertPresenter alert;
+        PopUpButton popup;
+        popup.overlay = true;
+        popup.addItem("Keep", 1);
+        popup.addItem("Remove", 2);
+        popup.setValue(1);
+        AlertOptions opts;
+        opts.headline = "Confirm";
+        opts.suppression = AlertSuppression{"Do not ask again", false};
+        opts.actions = {{1, "OK", AlertActionRole::Default}};
+        opts.accessory.height = 28;
+        opts.accessory.draw = [&](const ElementContext& c, DrawList& dl, Rect area, ControlState) {
+            popup.frame = {area.x, area.y, area.w, 24};
+            if (!popup.isOpen()) popup.open(c);
+            popup.draw(c, dl);
+        };
+        assert(alert.present(opts, [](AlertResult) {}));
+        DrawList out;
+        alert.draw(ctx, out, renderer);
+        auto passes = detail::overlayPasses(out, flatSplit);
+        int alertBtnPass = findPassWithText(passes, "OK");
+        int accMenuPass = findPassWithText(passes, "Remove");
+        assert(alertBtnPass >= 0 && accMenuPass > alertBtnPass);
+    }
+
+    // 5. drawGlassMenu sorts above subsequent overlay controls
+    {
+        DrawList out;
+        drawGlassMenu(ctx, out, tc, {40, 40, 180, 60}, {"Cut", "Copy"}, {}, 0, 1);
+        putTextCmd(ctx, out, "LaterControl", 60, 60, 13, FontWeight::Regular, tc.textPrimary, 0, 2);
+        auto passes = detail::overlayPasses(out, flatSplit);
+        int laterPass = findPassWithText(passes, "LaterControl");
+        int menuPass = findPassWithText(passes, "Copy");
+        assert(laterPass >= 0 && menuPass > laterPass);
+    }
+
+    // 6. Main-layer TableView scrollbar stays in uiMainRects, not uiOverlayRects
+    {
+        TableView tv;
+        tv.overlay = false;
+        tv.frame = {0, 0, 240, 80};
+        tv.config.showHeader = false;
+        std::vector<TableRow> rows;
+        for (int i = 0; i < 12; ++i) rows.push_back({std::to_string(i), {"Row " + std::to_string(i)}});
+        tv.setRows(rows);
+        DrawList out;
+        tv.draw(ctx, out, renderer);
+        assert(out.uiOverlayRects.empty() && !out.uiMainRects.empty());
+    }
+
+    // 7. Inactive window retains GlassVariant::Menu elevation shadow (does not collapse to 0.04)
+    {
+        ElementContext inactiveCtx = ctx;
+        inactiveCtx.windowActive = false;
+        inactiveCtx.darkMode = false;
+        auto g = makeGlassCmd(inactiveCtx, {20, 20, 200, 120}, 14.0f, GlassVariant::Menu);
+        assert(g.shadowAlpha > 0.15f);
+    }
+}
+
 int main() {
     keyboard();
     callbackLifetime();
     pointerAndBinding();
     layoutAndCustomization();
+    overlayLayeringAndAllFloatingElements();
 }

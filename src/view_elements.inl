@@ -135,12 +135,16 @@ inline Rect intersectBounds(Rect a, Rect b) {
 // own order and pre-existing clips can only become narrower.
 struct PaintRange {
     size_t back, main, chrome, overlay, lens, ui, top, text, image;
+    uint8_t basePriority;
     explicit PaintRange(const DrawList& o)
         : back(o.backdropRects.size()), main(o.glassMain.size()), chrome(o.glassChrome.size()),
           overlay(o.glassOverlay.size()), lens(o.glassTopLens.size()), ui(o.uiMainRects.size()),
-          top(o.uiOverlayRects.size()), text(o.texts.size()), image(o.images.size()) {}
+          top(o.uiOverlayRects.size()), text(o.texts.size()), image(o.images.size()),
+          basePriority(o.currentOverlayPriority()) {}
     void apply(DrawList& o, float alpha, std::optional<Rect> clip) const {
         if (alpha >= 1 && !clip) return;
+        const uint8_t minEscape = static_cast<uint8_t>(DrawList::OverlayLayer::Menu);
+        auto escapesClip = [&](uint8_t prio) { return prio > basePriority && prio >= minEscape; };
         auto mask = [&](Vec4& original) {
             if (!clip) return;
             Rect r = *clip;
@@ -149,31 +153,33 @@ struct PaintRange {
             // A zero width means unbounded to the renderer.
             original = r.w > 0 && r.h > 0 ? Vec4{r.x,r.y,r.w,r.h} : Vec4{-2,-2,1,1};
         };
-        auto glass = [&](auto& commands, size_t i) {
+        auto glass = [&](auto& commands, size_t i, bool checkEscape) {
             for (;i<commands.size();++i) {
                 auto& g = commands[i];
-                mask(g.clipRect);
+                if (!checkEscape || !escapesClip(o.overlayPriorityAtGlass(i))) mask(g.clipRect);
                 if (alpha < 1) g.transparency = 1 - alpha*(1-g.transparency);
             }
         };
-        auto rects = [&](auto& commands, size_t i) {
+        auto rects = [&](auto& commands, size_t i, bool checkEscape) {
             for (;i<commands.size();++i) {
                 auto& r = commands[i];
-                mask(r.clipRect);
+                if (!checkEscape || !escapesClip(o.overlayPriorityAtRect(i))) mask(r.clipRect);
                 r.fillColor.w *= alpha;
                 r.borderColor.w *= alpha;
                 r.shadowColor.w *= alpha;
             }
         };
-        glass(o.glassMain,main); glass(o.glassChrome,chrome);
-        glass(o.glassOverlay,overlay); glass(o.glassTopLens,lens);
-        rects(o.backdropRects,back); rects(o.uiMainRects,ui); rects(o.uiOverlayRects,top);
+        glass(o.glassMain,main,false); glass(o.glassChrome,chrome,false);
+        glass(o.glassOverlay,overlay,true); glass(o.glassTopLens,lens,false);
+        rects(o.backdropRects,back,false); rects(o.uiMainRects,ui,false); rects(o.uiOverlayRects,top,true);
         for (auto i=image;i<o.images.size();++i) {
-            mask(o.images[i].style.clipRect);
+            if (o.images[i].style.layer != ImageLayer::Overlay || !escapesClip(o.overlayPriorityAtImage(i)))
+                mask(o.images[i].style.clipRect);
             o.images[i].style.opacity *= alpha;
         }
         for (auto i=text;i<o.texts.size();++i) {
-            mask(o.texts[i].clipRect);
+            if (o.texts[i].tier != 2 || !escapesClip(o.overlayPriorityAtText(i)))
+                mask(o.texts[i].clipRect);
             o.texts[i].color.w *= alpha;
         }
     }

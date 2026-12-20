@@ -179,7 +179,9 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
                                 float hoverAmt = 0.0f, float pressAmt = 0.0f,
                                 float focusAmt = 0.0f, float scale = 1.0f,
                                 float sx = 1.0f, float sy = 1.0f) {
-    GlassVariant effVar = ctx.windowActive ? variant : GlassVariant::Inactive;
+    // Floating menus/popovers/panels keep their Menu material & elevation shadow
+    // even when the host window is temporarily inactive (e.g. auxiliary window or capture).
+    GlassVariant effVar = (ctx.windowActive || variant == GlassVariant::Menu) ? variant : GlassVariant::Inactive;
     GlassOpticalParams p = makeGlassParams(effVar, ctx.darkMode, tint);
     float maxR = std::min(r.w, r.h) * 0.5f;
     float effR = std::clamp(radius, 0.0f, maxR);
@@ -1409,7 +1411,7 @@ inline void drawGlassMenu(const ElementContext& ctx, DrawList& out, const ThemeC
     auto menu = makeGlassCmd(ctx, mR, 14.0f, GlassVariant::Menu);
     menu.menuSurface = 1;
     applyMenuShadow(ctx, menu);
-    out.beginOverlayGroup();
+    DrawList::ScopedOverlayGroup menuScope(out, DrawList::OverlayLayer::Menu);
     out.glassOverlay.push_back(menu);
     float padM = 5.0f;
     float rowH = labels.empty() ? 24.0f : (mR.h - padM * 2.0f) / (float)labels.size();
@@ -1473,7 +1475,7 @@ inline PopoverTransform drawGlassPopoverFrame(const ElementContext& ctx, DrawLis
     pc.mergeSmoothness = 4.0f * xf.scale;
     Vec2 beak = xf.pt(anchor.x, box.y - 4.f);
     pc.shapes[1] = {beak.x, beak.y, 10.0f * xf.scale, 10.0f * xf.scale, -1.0f, 1.0f, 1.0f, 1.0f};
-    out.beginOverlayGroup();
+    out.beginOverlayGroup(DrawList::OverlayLayer::Popover);
     out.glassOverlay.push_back(pc);
     return xf;
 }

@@ -1013,11 +1013,10 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             overlaySourceTex = dstTex;
         }
 
-        // --- PASS 3: Multi-layer Overlay Glass (Floating Sidebar, Toolbar Pills, Menu, Popover) + Overlay UI ---
+        // --- PASS 3: Priority-ordered Overlay Glass (Content, Top Lens, Panel, Popover, Menu, Alert, Tooltip) ---
         // Preserve the completed scene and its matching blur pyramid for an overflow panel.
         const bool hasPopup = list.popupTarget && list.popupTarget->popupFrame.w > 0;
-        const bool needsScene = !list.glassTopLens.empty() || hasPopup;
-        id<MTLTexture> pass3Target = needsScene ? impl_->sceneTex : drawable.texture;
+        id<MTLTexture> pass3Target = hasPopup ? impl_->sceneTex : drawable.texture;
         id<MTLTexture> ovSrc = overlaySourceTex;
         auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
         for (size_t i = 0; i < passes.size(); ++i) {
@@ -1043,8 +1042,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             ovSrc = ovDst;
         }
 
-        // --- PASS 4 (Top Lens: Sidebar Glass Bubble / Toolbar Segmented Lens): Refract strictly 1 layer behind ---
-        if (needsScene) {
+        if (hasPopup) {
             impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = drawable.texture;
@@ -1055,17 +1053,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             [enc setRenderPipelineState:impl_->pipeBlit];
             [enc setFragmentTexture:impl_->sceneTex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-            impl_->drawGlassCulled(enc, list.glassTopLens, impl_->sceneTex, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
             [enc endEncoding];
-        }
-
-        // The popup must include any final lens drawn over the window UI.
-        if (hasPopup && !list.glassTopLens.empty()) {
-            auto copy = [cb blitCommandEncoder];
-            [copy copyFromTexture:drawable.texture toTexture:impl_->sceneTex];
-            [copy endEncoding];
-            impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur);
         }
         if (onCompleted && !waitForCompletion) {
             auto cbFn = std::make_shared<std::function<void(bool)>>(std::move(onCompleted));

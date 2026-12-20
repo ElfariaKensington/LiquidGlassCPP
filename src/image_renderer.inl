@@ -55,37 +55,46 @@ inline ImageUniforms imageUniforms(const ImageCall& call, float w, float h) {
 }
 
 // Overlay panel boundaries keep the glass and the foreground UI it owns in
-// submission order. Within a group the existing glass depth and UI ordering apply.
+// z-priority order, preserving submission order within each layer.
 struct OverlayGroup {
     std::span<const GlassCmdGPU> glass;
     std::span<const UIRectCmdGPU> rects;
     std::span<const DrawList::TextCall> texts;
     std::span<const ImageCall> images;
     size_t rectOffset, textOffset;
+    uint8_t priority = static_cast<uint8_t>(DrawList::OverlayLayer::Content);
 };
 
 inline std::vector<OverlayGroup> overlayGroups(const DrawList& list) {
     std::vector<OverlayGroup> groups;
     DrawList::OverlayStart start{};
     const DrawList::OverlayStart sizes{list.glassOverlay.size(), list.uiOverlayRects.size(),
-                                       list.texts.size(), list.images.size()};
+                                       list.texts.size(), list.images.size(),
+                                       list.currentOverlayPriority()};
     auto append = [&](DrawList::OverlayStart end) {
+        uint8_t nextPriority = end.priority;
         end.glass = std::clamp(end.glass, start.glass, sizes.glass);
         end.rects = std::clamp(end.rects, start.rects, sizes.rects);
         end.texts = std::clamp(end.texts, start.texts, sizes.texts);
         end.images = std::clamp(end.images, start.images, sizes.images);
-        if (start == end) return;
-        auto slice = [](const auto& commands, size_t first, size_t last) {
-            return std::span(commands).subspan(first, last-first);
-        };
-        groups.push_back({slice(list.glassOverlay,start.glass,end.glass),
-                          slice(list.uiOverlayRects,start.rects,end.rects),
-                          slice(list.texts,start.texts,end.texts),
-                          slice(list.images,start.images,end.images),start.rects,start.texts});
+        if (!start.sameOffsets(end)) {
+            auto slice = [](const auto& commands, size_t first, size_t last) {
+                return std::span(commands).subspan(first, last-first);
+            };
+            groups.push_back({slice(list.glassOverlay,start.glass,end.glass),
+                              slice(list.uiOverlayRects,start.rects,end.rects),
+                              slice(list.texts,start.texts,end.texts),
+                              slice(list.images,start.images,end.images),
+                              start.rects, start.texts, start.priority});
+        }
         start = end;
+        start.priority = nextPriority;
     };
     for (const auto& end : list.overlayStarts) append(end);
     append(sizes);
+    std::stable_sort(groups.begin(), groups.end(), [](const OverlayGroup& a, const OverlayGroup& b) {
+        return a.priority < b.priority;
+    });
     return groups;
 }
 
@@ -100,7 +109,15 @@ struct OverlayPass {
 template<class Split>
 std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
     std::vector<OverlayPass> passes;
+    constexpr uint8_t kLensPriority = 5; // After Content (0), before Panel (10)/Popover/Menu/Alert/Tooltip
+    bool lensEmitted = list.glassTopLens.empty();
+    auto emitLens = [&]() {
+        if (lensEmitted) return;
+        lensEmitted = true;
+        passes.push_back({list.glassTopLens, {}, {}, {}, 0});
+    };
     for (const auto& group : overlayGroups(list)) {
+        if (!lensEmitted && group.priority >= kLensPriority) emitLens();
         auto layers = split(group.glass);
         const bool hasUI = !group.rects.empty() ||
             std::any_of(group.texts.begin(), group.texts.end(), [](const auto& t) { return t.tier == 2; }) ||
@@ -114,6 +131,7 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
         pass.images = group.images;
         pass.rectOffset = group.rectOffset;
     }
+    emitLens();
     if (passes.empty()) passes.emplace_back();
     return passes;
 }
