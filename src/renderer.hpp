@@ -308,9 +308,7 @@ public:
     bool renderImmediate(const DrawList& list,
                          bool waitForCompletion = false,
                          std::function<void(bool completed)> onCompleted = {});
-#ifdef __APPLE__
     void renderPopup(void* layer, const DrawList& popup);
-#endif
     bool captureNextFrameToPNG(const std::string& path);
     // One pending diagnostic. Completion runs on the render caller's thread.
     bool measureNextFrameHDR(HDRFrameCompletion completion);

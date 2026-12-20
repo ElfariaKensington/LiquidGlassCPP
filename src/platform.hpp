@@ -530,6 +530,13 @@ struct WindowResizeOptions {
     bool preserveTopEdge = true;
     float durationSeconds = 0.0f; // <= 0 uses platform default
 };
+
+struct PopupCanvasCapabilities {
+    bool supported = false;
+    bool pointerTransparent = false;
+    bool preservesCaptureOnZeroAlpha = false;
+};
+PopupCanvasCapabilities queryPopupCanvasCapabilities();
 namespace detail {
 struct WindowAccess;
 inline void secureZeroBuffer(void* data, size_t size) {
@@ -582,6 +589,18 @@ public:
         activate(bringAppToFront);
         return true;
     }
+    // Sets the source window's presentation alpha (0..1) without hiding, unmapping,
+    // releasing pointer capture, or stealing focus, while keeping any independent
+    // popup canvas visible at full opacity.
+    bool setWindowAlpha(float alpha, float durationSeconds = 0.0f) {
+        if (!setWindowAlpha_ || !std::isfinite(alpha)) return false;
+        if (!std::isfinite(durationSeconds) || durationSeconds < 0.0f) durationSeconds = 0.0f;
+        alpha = clampf(alpha, 0.0f, 1.0f);
+        windowAlpha_ = alpha;
+        auto fn = setWindowAlpha_;
+        return fn(alpha, durationSeconds);
+    }
+    float windowAlpha() const { return windowAlpha_; }
     // Requests are asynchronous and window-owned. Call on the UI thread.
     // A false return means no dialog was submitted and no callback will run.
     // A submitted request completes once on the UI thread while its owner lives.
@@ -734,6 +753,8 @@ private:
     std::function<bool(float, float, WindowResizeOptions)> resizeWindow_;
     std::function<void(const std::string&)> setTitle_;
     std::function<void(bool)> activateWindow_;
+    std::function<bool(float, float)> setWindowAlpha_;
+    float windowAlpha_ = 1.0f;
     struct DialogState { FileDialogCompletion completion; };
     std::shared_ptr<DialogState> dialogState_;
     std::function<bool(FileDialogOptions, FileDialogCompletion)> dialog_;
@@ -795,6 +816,11 @@ struct WindowAccess {
         app.resizeWindow_ = std::move(resize);
         app.setTitle_ = std::move(setTitle);
         app.activateWindow_ = std::move(activate);
+    }
+    template<class SetAlpha>
+    static void attachWindowAlpha(PlatformApp& app, SetAlpha setAlpha) {
+        app.setWindowAlpha_ = std::move(setAlpha);
+        app.windowAlpha_ = 1.0f;
     }
     template<class Dialog, class Cancel> static void attachDialogs(PlatformApp& app, Dialog dialog, Cancel cancel) {
         app.dialog_ = std::move(dialog);
@@ -952,6 +978,8 @@ struct WindowAccess {
         app.resizeWindow_ = {};
         app.setTitle_ = {};
         app.activateWindow_ = {};
+        app.setWindowAlpha_ = {};
+        app.windowAlpha_ = 1.0f;
         app.setWindowActionCallback({});
         app.onWindowClosed();
     }

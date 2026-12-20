@@ -1189,6 +1189,24 @@ static void ensureMacSystemSessionObservers() {
             LiquidGlassHostDelegate* host = weakHost;
             if (host && host.metalView) [host.metalView updateFocus];
         });
+    lg::detail::WindowAccess::attachWindowAlpha(*self.app,
+        [weakWin, weakHost](float alpha, float durationSeconds) -> bool {
+            NSWindow* w = weakWin;
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!w || !host || !host.app) return false;
+            CGFloat target = (CGFloat)lg::clampf(alpha, 0.0f, 1.0f);
+            BOOL shouldAnimate = durationSeconds > 0.001f && w.isVisible && !host.app->prefersReducedMotion();
+            if (shouldAnimate) {
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+                    ctx.duration = (NSTimeInterval)durationSeconds;
+                    ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+                    w.animator.alphaValue = target;
+                } completionHandler:nil];
+            } else {
+                w.alphaValue = target;
+            }
+            return true;
+        });
     lg::detail::WindowAccess::attachDialogs(*self.app,
         [weakHost](lg::FileDialogOptions options, lg::FileDialogCompletion completion) {
             LiquidGlassHostDelegate* host = weakHost;
@@ -1549,6 +1567,7 @@ static void ensureMacSystemSessionObservers() {
         self.popup.contentView.layer = [CAMetalLayer layer];
     }
     self.popup.ignoresMouseEvents = _popupList.popupIgnoresMouse;
+    self.popup.alphaValue = 1.0;
     if (!NSEqualRects(self.popup.frame, screen)) [self.popup setFrame:screen display:NO];
     if (!self.popup.isVisible) [self.window addChildWindow:self.popup ordered:NSWindowAbove];
     _renderer.renderPopup((__bridge void*)self.popup.contentView.layer, _popupList);
@@ -2032,6 +2051,10 @@ namespace detail {
 DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
     return macVerifyCurrentUserPasswordSync(password);
 }
+}
+
+PopupCanvasCapabilities queryPopupCanvasCapabilities() {
+    return {true, true, true};
 }
 
 ShareCapabilities queryShareCapabilities() {

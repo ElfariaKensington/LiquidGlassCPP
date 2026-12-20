@@ -548,4 +548,38 @@ int main() {
         assert(detachDeferred == 1 && detachStatus == FrameSubmissionStatus::WindowUnavailable);
         assert(app.requestImmediateFrame().status == FrameSubmissionStatus::WindowUnavailable);
     }
+
+    // Cross-platform independent popup canvas & source-window presentation alpha contract
+    {
+        auto caps = queryPopupCanvasCapabilities();
+        assert(caps.supported && caps.pointerTransparent && caps.preservesCaptureOnZeroAlpha);
+
+        Host alphaApp;
+        assert(alphaApp.windowAlpha() == 1.0f);
+        assert(!alphaApp.setWindowAlpha(0.0f)); // detached
+
+        float appliedAlpha = 1.0f;
+        float appliedDuration = -1.0f;
+        detail::WindowAccess::attachWindowAlpha(alphaApp, [&](float a, float d) {
+            appliedAlpha = a;
+            appliedDuration = d;
+            return true;
+        });
+        assert(!alphaApp.setWindowAlpha(std::numeric_limits<float>::quiet_NaN()));
+        assert(alphaApp.setWindowAlpha(-0.5f, 0.16f) && appliedAlpha == 0.0f &&
+               std::abs(appliedDuration - 0.16f) < 0.001f && alphaApp.windowAlpha() == 0.0f);
+        assert(alphaApp.setWindowAlpha(1.5f, -1.0f) && appliedAlpha == 1.0f &&
+               appliedDuration == 0.0f && alphaApp.windowAlpha() == 1.0f);
+        detail::WindowAccess::detach(alphaApp);
+        assert(!alphaApp.setWindowAlpha(0.0f) && alphaApp.windowAlpha() == 1.0f);
+
+        DrawList mainList, popupList;
+        mainList.popupTarget = &popupList;
+        mainList.popupRoom = 240.0f;
+        popupList.popupFrame = {-40.0f, 12.0f, 140.0f, 110.0f};
+        popupList.popupIgnoresMouse = true;
+        assert(mainList.popupTarget->popupFrame.w == 140.0f && mainList.popupTarget->popupIgnoresMouse);
+        popupList.clear();
+        assert(popupList.popupFrame.w == 0.0f && !popupList.popupIgnoresMouse);
+    }
 }
