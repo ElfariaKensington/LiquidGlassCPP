@@ -51,6 +51,9 @@ struct GlassStyleOverride {
     std::optional<bool> effectIsInteractive; // Set false to disable material hover, press and lift
     std::optional<float> opacity; // Final surface alpha, independent of fill and tint
     std::optional<float> hdrMaxHeadroom;      // Max extended-sRGB headroom (>= 1.0; 1.0 = pure SDR)
+    std::optional<float> hdrRestingExposure;  // Linear SDR-relative exposure; 1.0 disables resting sheen
+    std::optional<float> hdrRestingRimStrength; // 0..1, only effective with actual display headroom
+    std::optional<float> hdrRestingSheenOpacity; // 0..1, Optional low-opacity body sheen
 };
 
 inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, bool isLens = false) {
@@ -92,6 +95,9 @@ inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, b
     if (ov.hdrHoverShine)       cmd.hdrHoverShine  = std::max(0.0f, *ov.hdrHoverShine);
     if (ov.hdrPressShine)       cmd.hdrPressShine  = std::max(0.0f, *ov.hdrPressShine);
     if (ov.hdrMaxHeadroom)      cmd.hdrMaxHeadroom = std::max(1.0f, *ov.hdrMaxHeadroom);
+    if (ov.hdrRestingExposure) cmd.hdrRestingExposure = std::max(1.0f, *ov.hdrRestingExposure);
+    if (ov.hdrRestingRimStrength) cmd.hdrRestingRimStrength = clampf(*ov.hdrRestingRimStrength,0,1);
+    if (ov.hdrRestingSheenOpacity) cmd.hdrRestingSheenOpacity = clampf(*ov.hdrRestingSheenOpacity,0,1);
     if (ov.enableHoverHdrShine && !*ov.enableHoverHdrShine) cmd.hdrHoverShine = 0.0f;
     if (ov.enablePressHdrShine && !*ov.enablePressHdrShine) cmd.hdrPressShine = 0.0f;
 }

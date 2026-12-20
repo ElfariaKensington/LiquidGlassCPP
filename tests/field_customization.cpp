@@ -116,7 +116,70 @@ static void searchActions() {
     assert(field.recentSearches.size() == 2 && field.recentSearches[0] == "abcdef");
 }
 
+static void secureFields() {
+    Renderer renderer;
+    ElementContext ctx;
+    DrawList out;
+    SecureTextField field;
+    field.config.showClearButton = false;
+    field.frame = {0,0,180,30};
+    field.setValue("a\xc3\xa9" "z");
+    const std::string bullet = "\xe2\x80\xa2";
+    const auto masked = bullet + bullet + bullet;
+    assert(field.isSecureEntry() && field.editor.isSecureEntry());
+    assert(field.editor.displayText() == masked);
+    field.focus();
+    field.editor.selectAll(0);
+    assert(field.editor.selectedText().empty());
+    auto shortcut = InputEvent::signal(InputEvent::KeyDown);
+    shortcut.cmd = true;
+    shortcut.ch = 'c';
+    assert(field.input(shortcut));
+    shortcut.ch = 'x';
+    assert(field.input(shortcut));
+    assert(field.value() == "a\xc3\xa9" "z" && field.editor.hasSelection());
+    bool completionRequested = false;
+    field.onRequestCompletion = [&](std::string) { completionRequested = true; };
+    field.isAutomaticTextCompletionEnabled = true;
+    assert(!field.requestCompletion() && !field.insertCompletion("replacement"));
+    field.input(typing("abc"));
+    assert(field.value() == "abc" && !completionRequested);
+    assert(field.editor.undoStack.empty() && !field.editor.undo());
+    field.draw(ctx,out,renderer);
+    assert(out.texts.back().text == masked && field.editor.cachedMeasureText == masked);
+    field.setValue("a\xc3\xa9" "z");
+    out.clear();
+    field.draw(ctx,out,renderer);
+    assert(field.editor.charBoundaries == (std::vector<size_t>{0,1,3,4}));
+    assert(field.editor.cachedMeasureText == masked);
+    ViewHost host;
+    auto view = View::control("password",field,&renderer);
+    view.semantics.label = "Password";
+    view.semantics.value = field.value();
+    out.clear();
+    host.draw(view,{0,0,180,30},ctx,out);
+    assert(host.elements.size() == 1);
+    assert(host.elements[0].info.secureEntry && host.elements[0].info.value.empty());
+    assert(host.elements[0].info.role == "secureTextField");
+    field.dismiss();
+    assert(!field.value().empty());
+    field.clearsOnDismiss = true;
+    field.dismiss();
+    assert(field.value().empty());
+    TextArea area;
+    area.frame = {0,0,180,60};
+    area.editor.enableSecureEntry();
+    area.setValue("abc");
+    area.measureText = [&](const std::string& str,float,FontWeight) {
+        assert(str.find_first_of("abc") == std::string::npos);
+        return float(str.size());
+    };
+    out.clear();
+    area.draw(ctx,out,renderer);
+    assert(out.texts.back().text == masked);
+}
 int main() {
+    secureFields();
     editingPolicy();
     callbacks();
     searchActions();

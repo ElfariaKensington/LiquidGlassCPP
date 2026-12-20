@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 COMMON_FLAGS=(-std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -mmacosx-version-min=14.0)
-FRAMEWORKS=(-framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework UniformTypeIdentifiers -framework ImageIO)
+FRAMEWORKS=(-framework Cocoa -framework Metal -framework QuartzCore -framework CoreText -framework CoreGraphics -framework UniformTypeIdentifiers -framework ImageIO -framework UserNotifications -framework LocalAuthentication -framework LocalAuthenticationEmbeddedUI)
 
 build_single_arch() {
     local target_arch="$1"

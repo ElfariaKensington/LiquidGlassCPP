@@ -217,6 +217,7 @@ inline void drawFloatingPanel(const ElementContext &c, DrawList &out, Rect box,
     cmd.shadowBlur = 10;
     if (!c.darkMode) cmd.fillColor = Vec4::hex(0xfefefe, .85f);
     applyGlassOverride(cmd, panelStyle);
+    out.beginOverlayGroup();
     out.glassOverlay.push_back(cmd);
 }
 

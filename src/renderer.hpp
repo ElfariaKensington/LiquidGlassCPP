@@ -5,6 +5,8 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 namespace lg {
 
@@ -86,6 +88,12 @@ struct alignas(16) GlassCmdGPU {
     float tabContact = 0; // Nonzero for the selected tab. Controls the narrow outer contour.
     uint32_t toolbarSurface = 0;
     float transparency = 0; // Final coverage reduction, including material, lens and shadow.
+    // Linear SDR-relative exposure and the display's actual linear headroom.
+    // Resting sheen is opt-in via exposure > 1.0; strength scales the fine rim.
+    float hdrRestingExposure = 1.0f;
+    float hdrRestingRimStrength = .14f;
+    float hdrDisplayHeadroom = 1.0f;
+    float hdrRestingSheenOpacity = 0.0f; // Optional low-opacity panel-wide exposure lift
 };
 
 struct alignas(16) UIRectCmdGPU {
@@ -148,6 +156,19 @@ struct DrawList {
     };
     std::vector<TextCall> texts;
     std::vector<ImageCall> images;
+
+    // A floating surface and its subsequent overlay content form a compositing
+    // group. A later group samples the completed earlier groups, including UI.
+    struct OverlayStart {
+        size_t glass, rects, texts, images;
+        bool operator==(const OverlayStart&) const = default;
+    };
+    std::vector<OverlayStart> overlayStarts;
+    void beginOverlayGroup() {
+        OverlayStart start{glassOverlay.size(), uiOverlayRects.size(), texts.size(), images.size()};
+        if (start != OverlayStart{} && (overlayStarts.empty() || overlayStarts.back() != start))
+            overlayStarts.push_back(start);
+    }
     bool drawImage(const Image& image, Rect frame, ImageStyle style = {}) {
         if (!image || !(frame.w>0 && frame.h>0) || !std::isfinite(frame.right()) ||
             !std::isfinite(frame.bottom())) return false;
@@ -177,6 +198,7 @@ struct DrawList {
         uiMainRects.clear();
         glassChrome.clear();
         glassOverlay.clear();
+        overlayStarts.clear();
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();
@@ -184,6 +206,15 @@ struct DrawList {
         textCursor = false;
     }
 };
+
+// Stats of the floating-point composited frame before SDR PNG conversion.
+struct HDRFrameStats {
+    int width = 0, height = 0;
+    float maxRGB = 0;
+    uint64_t pixelsAboveSDR = 0;
+    bool valid = false;
+};
+using HDRFrameCompletion = std::function<void(HDRFrameStats)>;
 
 class MetalRenderer {
 public:
@@ -197,6 +228,12 @@ public:
     void renderPopup(void* layer, const DrawList& popup);
 #endif
     bool captureNextFrameToPNG(const std::string& path);
+    // One pending diagnostic. Completion runs on the render caller's thread.
+    bool measureNextFrameHDR(HDRFrameCompletion completion);
+#ifdef _WIN32
+    // The window host refreshes swapchain format and headroom when the monitor or HDR mode changes.
+    float refreshDisplayHeadroom();
+#endif
     float measureTextWidth(const std::string& text, float sizePt, FontWeight weight);
 
 private:

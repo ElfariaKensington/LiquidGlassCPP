@@ -10,8 +10,14 @@
 #include <list>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <wincred.h>
+#include <thread>
+#include <atomic>
 
-#include "platform.hpp"
+#include "elements.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -49,6 +55,39 @@ std::wstring utf8ToWideClip(const std::string& s) {
     return w;
 }
 
+constexpr UINT kFileDialogMessage = WM_APP + 0x251;
+constexpr UINT kAuthCompleteMessage = WM_APP + 0x252;
+
+struct Win32AuthDelivery {
+    DeviceAuthCompletion completion;
+    DeviceAuthResult result;
+};
+
+struct QueuedFileDialog {
+    FileDialogOptions options;
+    FileDialogCompletion completion;
+};
+
+template<class T> struct COMRelease {
+    void operator()(T* object) const { if (object) object->Release(); }
+};
+template<class T> using COMPtr = std::unique_ptr<T, COMRelease<T>>;
+
+static FileDialogResult fileDialogError(HRESULT hr) {
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {FileDialogStatus::Cancelled, {}, {}};
+    return {FileDialogStatus::Failed, {}, "Native file dialog failed (HRESULT " + std::to_string(uint32_t(hr)) + ")"};
+}
+
+static bool shellItemPath(IShellItem* item, std::vector<std::string>& paths) {
+    PWSTR path = nullptr;
+    if (!item || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return false;
+    auto utf8 = wideToUtf8(path);
+    CoTaskMemFree(path);
+    if (utf8.empty()) return false;
+    paths.push_back(std::move(utf8));
+    return true;
+}
+
 struct Win32Host {
     PlatformApp* app = nullptr;
     MetalRenderer* renderer = nullptr;
@@ -65,7 +104,163 @@ struct Win32Host {
     double zoomDistance = 0;
     POINT panPoint{};
     bool momentum = false;
+    std::optional<QueuedFileDialog> queuedDialog;
+    IFileDialog* activeDialog = nullptr;
+    std::shared_ptr<std::atomic<bool>> activeAuthCancel;
+    AppMenuBarView menuBarView;
+    uint64_t menuBarRevision = 0;
+    uint64_t menuRevealRevision = 0;
+    bool altDownSolo = false;
+    struct ResizeAnim {
+        bool active = false;
+        std::chrono::steady_clock::time_point startTime{};
+        float duration = 0.20f;
+        float startW = 0.0f;
+        float startH = 0.0f;
+        float targetW = 0.0f;
+        float targetH = 0.0f;
+        bool preserveTopEdge = true;
+        LONG anchorY = 0;
+    } resizeAnim;
 };
+
+static bool applyWindowContentSize(Win32Host& host, float widthPt, float heightPt, WindowResizeOptions options) {
+    if (!host.hwnd || !host.app) return false;
+    int targetW = std::max(1, (int)std::round(widthPt * host.scale));
+    int targetH = std::max(1, (int)std::round(heightPt * host.scale));
+    RECT wr{};
+    if (!GetWindowRect(host.hwnd, &wr)) return false;
+    int curW = (int)(wr.right - wr.left);
+    int curH = (int)(wr.bottom - wr.top);
+    if (std::abs(curW - targetW) <= 1 && std::abs(curH - targetH) <= 1) {
+        host.resizeAnim.active = false;
+        return true;
+    }
+    bool shouldAnimate = options.animated && IsWindowVisible(host.hwnd) && !host.app->prefersReducedMotion();
+    if (!shouldAnimate) {
+        host.resizeAnim.active = false;
+        LONG newY = options.preserveTopEdge ? wr.top : (wr.bottom - targetH);
+        return SetWindowPos(host.hwnd, nullptr, wr.left, newY, targetW, targetH,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) != FALSE;
+    }
+    host.resizeAnim.active = true;
+    host.resizeAnim.startTime = std::chrono::steady_clock::now();
+    host.resizeAnim.duration = options.durationSeconds > 0.0f ? options.durationSeconds : 0.20f;
+    host.resizeAnim.startW = (float)curW;
+    host.resizeAnim.startH = (float)curH;
+    host.resizeAnim.targetW = (float)targetW;
+    host.resizeAnim.targetH = (float)targetH;
+    host.resizeAnim.preserveTopEdge = options.preserveTopEdge;
+    host.resizeAnim.anchorY = options.preserveTopEdge ? wr.top : wr.bottom;
+    return true;
+}
+
+static void stepResizeAnimation(Win32Host& host, std::chrono::steady_clock::time_point now) {
+    auto& anim = host.resizeAnim;
+    if (!anim.active || !host.hwnd) return;
+    float elapsed = std::chrono::duration<float>(now - anim.startTime).count();
+    float t = anim.duration > 0.0001f ? std::clamp(elapsed / anim.duration, 0.0f, 1.0f) : 1.0f;
+    float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    int curW = std::max(1, (int)std::round(anim.startW + (anim.targetW - anim.startW) * eased));
+    int curH = std::max(1, (int)std::round(anim.startH + (anim.targetH - anim.startH) * eased));
+    RECT wr{};
+    if (GetWindowRect(host.hwnd, &wr)) {
+        LONG newY = anim.preserveTopEdge ? anim.anchorY : (anim.anchorY - curH);
+        SetWindowPos(host.hwnd, nullptr, wr.left, newY, curW, curH,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+    if (t >= 1.0f) anim.active = false;
+}
+
+static void cancelFileDialog(Win32Host& host) {
+    if (host.activeDialog) {
+        host.activeDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+    } else if (host.queuedDialog) {
+        auto request = std::move(*host.queuedDialog);
+        host.queuedDialog.reset();
+        request.completion({FileDialogStatus::Cancelled, {}, {}});
+    }
+}
+
+static FileDialogResult showFileDialog(Win32Host& host, const FileDialogOptions& options) {
+    HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(initialized)) return {FileDialogStatus::Unavailable, {}, "Native file dialogs require a single-threaded COM apartment"};
+    struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } uninitialize;
+    bool save = options.mode == FileDialogMode::SaveFile;
+    IFileDialog* raw = nullptr;
+    HRESULT hr = CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr,
+        CLSCTX_INPROC_SERVER, IID_IFileDialog, reinterpret_cast<void**>(&raw));
+    COMPtr<IFileDialog> dialog(raw);
+    if (FAILED(hr)) return fileDialogError(hr);
+    FILEOPENDIALOGOPTIONS flags{};
+    if (FAILED(hr = dialog->GetOptions(&flags))) return fileDialogError(hr);
+    flags |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+    if (save) flags |= FOS_OVERWRITEPROMPT;
+    else if (options.mode == FileDialogMode::OpenFolders) flags |= FOS_PICKFOLDERS;
+    else flags |= FOS_FILEMUSTEXIST;
+    if (!save && options.multiple) flags |= FOS_ALLOWMULTISELECT;
+    if (FAILED(hr = dialog->SetOptions(flags))) return fileDialogError(hr);
+    if (!options.title.empty()) dialog->SetTitle(utf8ToWideClip(options.title).c_str());
+    if (!options.acceptLabel.empty()) dialog->SetOkButtonLabel(utf8ToWideClip(options.acceptLabel).c_str());
+    if (save && !options.suggestedName.empty()) dialog->SetFileName(utf8ToWideClip(options.suggestedName).c_str());
+    if (!options.initialDirectory.empty()) {
+        IShellItem* folderRaw = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(utf8ToWideClip(options.initialDirectory).c_str(), nullptr,
+            IID_IShellItem, reinterpret_cast<void**>(&folderRaw)))) {
+            COMPtr<IShellItem> folder(folderRaw);
+            dialog->SetFolder(folder.get());
+        }
+    }
+    if (options.mode != FileDialogMode::OpenFolders) {
+        std::vector<std::wstring> labels, patterns;
+        for (const auto& filter : options.filters) {
+            std::wstring pattern;
+            for (const auto& ext : filter.extensions) {
+                if (ext.empty()) continue;
+                if (!pattern.empty()) pattern += L";";
+                pattern += L"*." + utf8ToWideClip(ext);
+            }
+            if (pattern.empty()) continue;
+            labels.push_back(utf8ToWideClip(filter.label));
+            patterns.push_back(std::move(pattern));
+        }
+        std::vector<COMDLG_FILTERSPEC> specs;
+        for (size_t i = 0; i < labels.size(); ++i) specs.push_back({labels[i].c_str(), patterns[i].c_str()});
+        if (!specs.empty() && FAILED(hr = dialog->SetFileTypes(static_cast<UINT>(specs.size()), specs.data())))
+            return fileDialogError(hr);
+        if (save && !options.filters.empty() && !options.filters.front().extensions.empty())
+            dialog->SetDefaultExtension(utf8ToWideClip(options.filters.front().extensions.front()).c_str());
+    }
+    host.activeDialog = dialog.get();
+    hr = dialog->Show(host.hwnd);
+    host.activeDialog = nullptr;
+    if (FAILED(hr)) return fileDialogError(hr);
+    FileDialogResult result{FileDialogStatus::Accepted, {}, {}};
+    if (save) {
+        IShellItem* itemRaw = nullptr;
+        if (FAILED(hr = dialog->GetResult(&itemRaw))) return fileDialogError(hr);
+        COMPtr<IShellItem> item(itemRaw);
+        if (!shellItemPath(item.get(), result.paths)) return {FileDialogStatus::Failed, {}, "No filesystem path returned"};
+    } else {
+        IFileOpenDialog* openRaw = nullptr;
+        hr = dialog->QueryInterface(IID_IFileOpenDialog, reinterpret_cast<void**>(&openRaw));
+        if (FAILED(hr)) return fileDialogError(hr);
+        COMPtr<IFileOpenDialog> open(openRaw);
+        IShellItemArray* arrayRaw = nullptr;
+        if (FAILED(hr = open->GetResults(&arrayRaw))) return fileDialogError(hr);
+        COMPtr<IShellItemArray> array(arrayRaw);
+        DWORD count = 0;
+        if (FAILED(hr = array->GetCount(&count))) return fileDialogError(hr);
+        for (DWORD i = 0; i < count; ++i) {
+            IShellItem* itemRaw = nullptr;
+            if (FAILED(hr = array->GetItemAt(i, &itemRaw))) return fileDialogError(hr);
+            COMPtr<IShellItem> item(itemRaw);
+            if (!shellItemPath(item.get(), result.paths)) return {FileDialogStatus::Failed, {}, "No filesystem path returned"};
+        }
+    }
+    return result;
+}
+
 
 void fillMods(InputEvent& ie) {
     ie.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -98,6 +293,34 @@ uint32_t mapVirtualKey(WPARAM vk) {
     }
 }
 
+struct Win32MenuBarState {
+    AppMenuBar menuBar;
+    uint64_t revision = 0;
+    MenuBarVisibility visibility = MenuBarVisibility::AutoToggle;
+    MenuBarToggleBinding toggleBinding = MenuBarToggleBinding::altKey();
+    MenuBarStyleConfig style{};
+    bool revealed = false;
+    uint64_t revealRevision = 0;
+};
+static Win32MenuBarState& win32MenuBar() {
+    static Win32MenuBarState st;
+    return st;
+}
+static void syncWin32MenuBar(Win32Host& host, uint64_t& lastRevealRev) {
+    auto& st = win32MenuBar();
+    if (host.menuBarRevision != st.revision) {
+        host.menuBarView.setMenuBar(st.menuBar);
+        host.menuBarRevision = st.revision;
+    }
+    host.menuBarView.visibility = st.visibility;
+    host.menuBarView.toggleBinding = st.toggleBinding;
+    host.menuBarView.style = st.style;
+    if (lastRevealRev != st.revealRevision) {
+        host.menuBarView.setRevealed(st.revealed);
+        lastRevealRev = st.revealRevision;
+    }
+}
+
 LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* host = reinterpret_cast<Win32Host*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -108,6 +331,25 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!host || !host->app) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
+        case kFileDialogMessage: {
+            if (host->queuedDialog) {
+                auto request = std::move(*host->queuedDialog);
+                host->queuedDialog.reset();
+                auto result = showFileDialog(*host, request.options);
+                request.completion(std::move(result));
+            }
+            return 0;
+        }
+        case kAuthCompleteMessage: {
+            std::unique_ptr<Win32AuthDelivery> delivery(reinterpret_cast<Win32AuthDelivery*>(lp));
+            if (delivery && delivery->completion) {
+                delivery->completion(std::move(delivery->result));
+            }
+            return 0;
+        }
+        case WM_SETTINGCHANGE:
+            if (host->hwnd) detail::WindowAccess::updatePreferences(*host->app, querySystemPreferences());
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && host->textCursor) {
                 SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32513)));
@@ -161,9 +403,14 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            const auto& wc = host->app->windowConfig();
-            mmi->ptMinTrackSize.x = (LONG)std::round(wc.minWidth * host->scale);
-            mmi->ptMinTrackSize.y = (LONG)std::round(wc.minHeight * host->scale);
+            if (host->resizable) {
+                const auto& wc = host->app->windowConfig();
+                mmi->ptMinTrackSize.x = (LONG)std::round(wc.minWidth * host->scale);
+                mmi->ptMinTrackSize.y = (LONG)std::round(wc.minHeight * host->scale);
+            } else {
+                mmi->ptMinTrackSize.x = 1;
+                mmi->ptMinTrackSize.y = 1;
+            }
             return 0;
         }
         case WM_DPICHANGED: {
@@ -188,6 +435,8 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(InputEvent::signal(InputEvent::FocusGained));
             return 0;
         case WM_KILLFOCUS:
+            host->altDownSolo = false;
+            host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
             cancelCapture(*host, hwnd);
             host->app->onInput(InputEvent::signal(InputEvent::FocusLost));
             return 0;
@@ -222,6 +471,8 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ie.x = (float)GET_X_LPARAM(lp) / host->scale;
             ie.y = (float)GET_Y_LPARAM(lp) / host->scale;
             fillMods(ie);
+            syncWin32MenuBar(*host, host->menuRevealRevision);
+            if (host->menuBarView.input(ie, host->renderer)) return 0;
             host->app->onInput(ie);
             return 0;
         }
@@ -268,6 +519,12 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ie.y = (float)pt.y / host->scale;
             ie.clickCount = host->clickCount;
             fillMods(ie);
+            host->altDownSolo = false;
+            syncWin32MenuBar(*host, host->menuRevealRevision);
+            if (host->menuBarView.input(ie, host->renderer)) {
+                win32MenuBar().revealed = host->menuBarView.isRevealed();
+                return 0;
+            }
             host->app->onInput(ie);
             return 0;
         }
@@ -346,17 +603,38 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(ie);
             return 0;
         }
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            if (wp == VK_MENU && host->altDownSolo) {
+                host->altDownSolo = false;
+                syncWin32MenuBar(*host, host->menuRevealRevision);
+                host->menuBarView.handleStandaloneAltToggle();
+                win32MenuBar().revealed = host->menuBarView.isRevealed();
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if (msg == WM_SYSKEYDOWN && wp == VK_F4) {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
+            if (wp == VK_MENU) {
+                if ((lp & (1L << 30)) == 0) host->altDownSolo = true;
+                return 0;
+            }
+            host->altDownSolo = false;
             InputEvent ie{};
             ie.type = InputEvent::KeyDown;
             fillMods(ie);
+            syncWin32MenuBar(*host, host->menuRevealRevision);
             uint32_t mapped = mapVirtualKey(wp);
             if (mapped != 0) {
                 ie.keyCode = mapped;
+                if (host->menuBarView.input(ie, host->renderer)) {
+                    win32MenuBar().revealed = host->menuBarView.isRevealed();
+                    return 0;
+                }
                 host->app->onInput(ie);
                 return 0;
             }
@@ -366,9 +644,31 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ie.ch = (char)wp;
             } else if (wp == VK_SPACE) {
                 ie.ch = ' ';
+            } else if (wp == VK_OEM_COMMA) {
+                ie.ch = ',';
+            } else if (wp == VK_OEM_PERIOD) {
+                ie.ch = '.';
+            } else if (wp == VK_OEM_4) {
+                ie.ch = '[';
+            } else if (wp == VK_OEM_6) {
+                ie.ch = ']';
+            } else if (wp == VK_OEM_PLUS) {
+                ie.ch = '+';
+            } else if (wp == VK_OEM_MINUS) {
+                ie.ch = '-';
+            } else if (wp == VK_OEM_5) {
+                ie.ch = '\\';
             }
             if ((ie.ctrl || ie.cmd || ie.alt) && ie.ch != 0) {
+                if (host->menuBarView.input(ie, host->renderer)) {
+                    win32MenuBar().revealed = host->menuBarView.isRevealed();
+                    return 0;
+                }
                 host->app->onInput(ie);
+                return 0;
+            }
+            if (host->menuBarView.isDropdownOpen()) {
+                host->menuBarView.input(ie, host->renderer);
                 return 0;
             }
             return 0;
@@ -399,6 +699,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            detail::WindowAccess::detachDialogs(*host->app);
             host->hwnd = nullptr;
             if (auto owner = GetWindow(hwnd,GW_OWNER)) {
                 EnableWindow(owner,TRUE);
@@ -444,7 +745,260 @@ void setClipboardText(const std::string& text) {
     CloseClipboard();
 }
 
+SystemPreferences querySystemPreferences() {
+    BOOL enabled = TRUE;
+    if (!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) return {};
+    return {!bool(enabled)};
+}
+
+MenuBarCapabilities queryMenuBarCapabilities() {
+    return {true, false, true, false, true, false, false};
+}
+
+bool setApplicationMenuBar(AppMenuBar menuBar) {
+    auto& st = win32MenuBar();
+    st.menuBar = std::move(menuBar);
+    ++st.revision;
+    return true;
+}
+
+void clearApplicationMenuBar() {
+    auto& st = win32MenuBar();
+    st.menuBar.menus.clear();
+    st.revealed = false;
+    ++st.revision;
+}
+
+void refreshApplicationMenuBar() {
+    ++win32MenuBar().revision;
+}
+
+void setMenuBarVisibility(MenuBarVisibility visibility) {
+    win32MenuBar().visibility = visibility;
+    if (visibility == MenuBarVisibility::AlwaysVisible) win32MenuBar().revealed = true;
+    else if (visibility == MenuBarVisibility::AlwaysHidden) win32MenuBar().revealed = false;
+    ++win32MenuBar().revealRevision;
+}
+
+MenuBarVisibility menuBarVisibility() { return win32MenuBar().visibility; }
+
+void setMenuBarToggleBinding(MenuBarToggleBinding binding) {
+    win32MenuBar().toggleBinding = binding;
+}
+
+MenuBarToggleBinding menuBarToggleBinding() { return win32MenuBar().toggleBinding; }
+
+void setMenuBarStyle(MenuBarStyleConfig style) {
+    win32MenuBar().style = std::move(style);
+}
+
+const MenuBarStyleConfig& menuBarStyle() { return win32MenuBar().style; }
+
+void setMenuBarRevealed(bool revealed) {
+    win32MenuBar().revealed = revealed;
+    ++win32MenuBar().revealRevision;
+}
+
+bool isMenuBarRevealed() {
+    const auto& st = win32MenuBar();
+    if (st.visibility == MenuBarVisibility::AlwaysHidden) return false;
+    if (st.visibility == MenuBarVisibility::AlwaysVisible) return !st.menuBar.menus.empty();
+    return st.revealed && !st.menuBar.menus.empty();
+}
+
+void toggleMenuBar() {
+    auto& st = win32MenuBar();
+    if (st.visibility == MenuBarVisibility::AutoToggle) {
+        st.revealed = !st.revealed;
+        ++st.revealRevision;
+    }
+}
+
+namespace {
+constexpr UINT kTrayNotifyMessage = WM_APP + 17;
+struct Win32NotificationState {
+    HWND hwnd = nullptr;
+    bool iconAdded = false;
+    uint64_t nextId = 0;
+    std::string activeId;
+    ForegroundNotificationPolicy policy{};
+    std::function<void(DesktopNotificationActivation)> onActivate;
+};
+static Win32NotificationState& win32Notifications() {
+    static Win32NotificationState st;
+    return st;
+}
+static LRESULT CALLBACK notifyHelperWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == kTrayNotifyMessage) {
+        if (LOWORD(lp) == NIN_BALLOONUSERCLICK) {
+            auto& st = win32Notifications();
+            if (st.onActivate && !st.activeId.empty()) {
+                auto cb = st.onActivate;
+                std::string id = st.activeId;
+                cb({std::move(id), "default"});
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static bool ensureNotifyWindow() {
+    auto& st = win32Notifications();
+    if (st.hwnd) return true;
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = notifyHelperWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"LiquidGlassNotifyHelper";
+    RegisterClassExW(&wc);
+    st.hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    return st.hwnd != nullptr;
+}
+} // namespace
+
+NotificationCapabilities queryNotificationCapabilities() {
+    return {true, false, false, true, false};
+}
+
+void queryNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    if (completion) completion(NotificationPermission::Authorized, {});
+}
+
+void requestNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    if (completion) completion(NotificationPermission::Authorized, {});
+}
+
+void setForegroundNotificationPolicy(ForegroundNotificationPolicy policy) {
+    win32Notifications().policy = policy;
+}
+
+void setNotificationActivationCallback(std::function<void(DesktopNotificationActivation)> callback) {
+    win32Notifications().onActivate = std::move(callback);
+}
+
+void postDesktopNotification(DesktopNotificationRequest request,
+                             std::function<void(DesktopNotificationResult)> completion) {
+    auto& st = win32Notifications();
+    std::string finalId = request.id.empty() ? ("lg-win-" + std::to_string(++st.nextId)) : request.id;
+    if (!ensureNotifyWindow()) {
+        if (completion) completion({NotificationPostStatus::Failed, finalId, "Could not create notification host window"});
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = st.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kTrayNotifyMessage;
+    nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    std::wstring tip = utf8ToWideClip(request.title.empty() ? "Notification" : request.title);
+    wcsncpy(nid.szTip, tip.c_str(), sizeof(nid.szTip) / sizeof(wchar_t) - 1);
+    if (!st.iconAdded) {
+        st.iconAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        if (st.iconAdded) Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | (request.playSound ? 0 : NIIF_NOSOUND);
+    std::wstring wTitle = utf8ToWideClip(request.title);
+    std::string fullBody = request.subtitle.empty() ? request.body : (request.subtitle + "\n" + request.body);
+    std::wstring wBody = utf8ToWideClip(fullBody);
+    wcsncpy(nid.szInfoTitle, wTitle.c_str(), sizeof(nid.szInfoTitle) / sizeof(wchar_t) - 1);
+    wcsncpy(nid.szInfo, wBody.c_str(), sizeof(nid.szInfo) / sizeof(wchar_t) - 1);
+    BOOL ok = st.iconAdded && Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (ok) st.activeId = finalId;
+    if (completion) {
+        completion({ok ? NotificationPostStatus::Posted : NotificationPostStatus::Failed,
+                    finalId, ok ? "" : "Shell_NotifyIconW failed to post notification"});
+    }
+}
+
+void removeDesktopNotification(const std::string& id) {
+    auto& st = win32Notifications();
+    if (!st.iconAdded || !st.hwnd) return;
+    if (!id.empty() && st.activeId != id) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = st.hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.szInfo[0] = L'\0';
+    nid.szInfoTitle[0] = L'\0';
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    st.activeId.clear();
+}
+
+namespace {
+using CredUIPromptFn = DWORD (WINAPI*)(PCREDUI_INFOW, DWORD, ULONG*, LPCVOID, ULONG, LPVOID*, ULONG*, BOOL*, DWORD);
+static CredUIPromptFn loadWinCredPrompt() {
+    static HMODULE mod = LoadLibraryW(L"credui.dll");
+    return mod ? reinterpret_cast<CredUIPromptFn>(GetProcAddress(mod, "CredUIPromptForWindowsCredentialsW")) : nullptr;
+}
+} // namespace
+
+DeviceAuthCapabilities queryDeviceAuthCapabilities() {
+    bool hasCredUI = loadWinCredPrompt() != nullptr;
+    return {false, hasCredUI, false, hasCredUI ? "Windows Hello" : ""};
+}
+
+ShareCapabilities queryShareCapabilities() {
+    // Classic Win32 desktop windows without an AppContainer/WinRT Share source
+    // do not expose a native anchored share picker equivalent to NSSharingServicePicker.
+    return {false, false, false};
+}
+
+AccessibilityCapabilities queryAccessibilityCapabilities() {
+    return {true, false, true, false, true};
+}
+
+struct Win32AppHost {
+    AppLifecycleConfig lifecycle;
+    bool running = false;
+    bool quitRequested = false;
+    bool terminated = false;
+    std::function<bool(std::shared_ptr<PlatformApp>)> openWindow;
+    std::function<size_t()> countWindows;
+};
+static Win32AppHost& win32AppHost() {
+    static Win32AppHost host;
+    return host;
+}
+
 int runPlatformApp(PlatformApp& app) {
+    return runPlatformApp(app, AppLifecycleConfig{});
+}
+
+bool openApplicationWindow(std::shared_ptr<PlatformApp> window) {
+    auto& host = win32AppHost();
+    if (!window || !host.running || host.terminated || !host.openWindow) return false;
+    return host.openWindow(std::move(window));
+}
+
+void requestApplicationQuit() {
+    auto& host = win32AppHost();
+    if (host.terminated) return;
+    if (host.lifecycle.onQuitRequested) {
+        auto cb = host.lifecycle.onQuitRequested;
+        if (!cb()) return;
+    }
+    host.quitRequested = true;
+    PostQuitMessage(0);
+}
+
+void triggerApplicationReopen() {
+    auto& host = win32AppHost();
+    if (!host.running || host.terminated || !host.lifecycle.onReopen) return;
+    auto cb = host.lifecycle.onReopen;
+    cb(liveWindowCount() > 0);
+}
+
+size_t liveWindowCount() {
+    auto& host = win32AppHost();
+    return host.countWindows ? host.countWindows() : 0;
+}
+
+int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
@@ -532,27 +1086,146 @@ int runPlatformApp(PlatformApp& app) {
                 auto* target = child.get();
                 return create(*target,std::move(child),kind == WindowKind::Sheet ? hwnd : nullptr);
             }, [hwnd] { PostMessageW(hwnd,WM_CLOSE,0,0); });
+        detail::WindowAccess::attachWindowManagement(app,
+            [&host](float widthPt, float heightPt, WindowResizeOptions options) {
+                return applyWindowContentSize(host, widthPt, heightPt, options);
+            },
+            [&host](const std::string& title) {
+                if (!host.hwnd) return;
+                SetWindowTextW(host.hwnd, utf8ToWideClip(title).c_str());
+            },
+            [&host](bool bringAppToFront) {
+                if (!host.hwnd) return;
+                if (IsIconic(host.hwnd)) ShowWindow(host.hwnd, SW_RESTORE);
+                else ShowWindow(host.hwnd, SW_SHOW);
+                BringWindowToTop(host.hwnd);
+                if (bringAppToFront) {
+                    SetForegroundWindow(host.hwnd);
+                    SetActiveWindow(host.hwnd);
+                }
+            });
+        detail::WindowAccess::attachDialogs(app,
+            [&host](FileDialogOptions options, FileDialogCompletion completion) {
+                if (!host.hwnd || host.queuedDialog || host.activeDialog || !IsWindowEnabled(host.hwnd)) return false;
+                host.queuedDialog = QueuedFileDialog{std::move(options), std::move(completion)};
+                if (!PostMessageW(host.hwnd, kFileDialogMessage, 0, 0)) { host.queuedDialog.reset(); return false; }
+                return true;
+            }, [&host] { cancelFileDialog(host); });
+        detail::WindowAccess::attachDeviceAuth(app,
+            [&host](DeviceAuthRequest req, DeviceAuthCompletion completion) -> bool {
+                if (!host.hwnd) return false;
+                auto promptFn = loadWinCredPrompt();
+                if (!promptFn) {
+                    auto* del = new Win32AuthDelivery{std::move(completion),
+                        {DeviceAuthStatus::Unavailable, "Windows credential prompt is unavailable"}};
+                    return PostMessageW(host.hwnd, kAuthCompleteMessage, 0, reinterpret_cast<LPARAM>(del)) != FALSE;
+                }
+                auto cancelled = std::make_shared<std::atomic<bool>>(false);
+                host.activeAuthCancel = cancelled;
+                HWND owner = host.hwnd;
+                std::wstring caption = L"Authentication Required";
+                std::wstring msg = utf8ToWideClip(req.reason.empty() ? "Verify your identity to continue." : req.reason);
+                std::thread([promptFn, owner, caption, msg, cancelled, completion = std::move(completion)]() mutable {
+                    CREDUI_INFOW info{};
+                    info.cbSize = sizeof(info);
+                    info.hwndParent = owner;
+                    info.pszCaptionText = caption.c_str();
+                    info.pszMessageText = msg.c_str();
+                    ULONG authPkg = 0;
+                    LPVOID outBuf = nullptr;
+                    ULONG outSize = 0;
+                    DWORD err = promptFn(&info, 0, &authPkg, nullptr, 0, &outBuf, &outSize, nullptr,
+                                         CREDUIWIN_GENERIC);
+                    if (outBuf) {
+                        SecureZeroMemory(outBuf, outSize);
+                        CoTaskMemFree(outBuf);
+                    }
+                    DeviceAuthResult res;
+                    if (cancelled->load() || err == ERROR_CANCELLED) {
+                        res.status = DeviceAuthStatus::Cancelled;
+                    } else if (err == ERROR_SUCCESS) {
+                        res.status = DeviceAuthStatus::Matched;
+                    } else {
+                        res.status = DeviceAuthStatus::Failed;
+                        res.message = "Windows authentication failed (code " + std::to_string(err) + ")";
+                    }
+                    auto* del = new Win32AuthDelivery{std::move(completion), std::move(res)};
+                    if (!PostMessageW(owner, kAuthCompleteMessage, 0, reinterpret_cast<LPARAM>(del))) {
+                        delete del;
+                    }
+                }).detach();
+                return true;
+            },
+            [&host] {
+                if (host.activeAuthCancel) host.activeAuthCancel->store(true);
+            },
+            [](std::optional<Rect>) -> bool { return false; });
+        detail::WindowAccess::attachSharing(app,
+            [](ShareRequest, ShareCompletion completion) -> bool {
+                if (completion) completion({ShareStatus::Unavailable, {}, "Native share picker is unavailable on Win32"});
+                return false;
+            });
+        detail::WindowAccess::attachAccessibility(app,
+            [&host](const std::vector<AccessibilityNode>& nodes) -> bool {
+                if (!host.hwnd) return false;
+                for (size_t i = 0; i < nodes.size(); ++i) {
+                    if (nodes[i].focused) {
+                        NotifyWinEvent(EVENT_OBJECT_FOCUS, host.hwnd, OBJID_CLIENT, (LONG)(i + 1));
+                        break;
+                    }
+                }
+                return true;
+            },
+            [&host](const std::string&) -> bool {
+                if (!host.hwnd) return false;
+                NotifyWinEvent(EVENT_SYSTEM_ALERT, host.hwnd, OBJID_CLIENT, CHILDID_SELF);
+                return true;
+            });
         windows.push_back(std::move(window));
         if (owner) EnableWindow(owner,FALSE);
         app.onInput(InputEvent::signal(InputEvent::FocusLost));
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
+        detail::WindowAccess::updatePreferences(app, querySystemPreferences());
 
         return true;
     };
     if (!create(app,{},nullptr)) return 1;
+    auto& appHost = win32AppHost();
+    appHost.lifecycle = std::move(lifecycle);
+    appHost.running = true;
+    appHost.quitRequested = false;
+    appHost.terminated = false;
+    appHost.openWindow = [&](std::shared_ptr<PlatformApp> child) -> bool {
+        if (!child) return false;
+        auto* raw = child.get();
+        return create(*raw, std::move(child), nullptr);
+    };
+    appHost.countWindows = [&]() -> size_t {
+        size_t n = 0;
+        for (const auto& w : windows) if (w && w->host.hwnd) ++n;
+        return n;
+    };
+    auto lastBgTick = std::chrono::steady_clock::now();
+    float bgInterval = appHost.lifecycle.backgroundTickIntervalSeconds;
+    if (!std::isfinite(bgInterval) || bgInterval < 0.01f) bgInterval = 0.01f;
+
     MSG msg{};
     bool running = true;
-    while (running && !windows.empty()) {
+    while (running && !appHost.quitRequested && (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
+                if (!appHost.quitRequested && appHost.lifecycle.onQuitRequested) {
+                    auto cb = appHost.lifecycle.onQuitRequested;
+                    if (!cb()) continue;
+                }
                 running = false;
                 break;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (!running) break;
+        if (!running || appHost.quitRequested) break;
         for (auto it=windows.begin();it!=windows.end();) {
             auto& window = **it;
             auto& host = window.host;
@@ -570,8 +1243,23 @@ int runPlatformApp(PlatformApp& app) {
             auto now = std::chrono::steady_clock::now();
             float dt = std::chrono::duration<float>(now - lastTime).count();
             lastTime = now;
+            stepResizeAnimation(host, now);
+            syncWin32MenuBar(host, host.menuRevealRevision);
+            host.menuBarView.tick(dt, app.prefersReducedMotion());
+            detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
+            if (!host.hwnd) continue;
             app.tick(dt);
             app.buildDrawList(drawList, renderer);
+            if (host.menuBarView.hasMenus()) {
+                RECT cr{};
+                GetClientRect(hwnd, &cr);
+                ElementContext mctx;
+                mctx.vpW = std::max(1.0f, float(cr.right - cr.left) / host.scale);
+                mctx.vpH = std::max(1.0f, float(cr.bottom - cr.top) / host.scale);
+                mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+                mctx.windowActive = (GetForegroundWindow() == hwnd);
+                host.menuBarView.draw(mctx, drawList, renderer, app.windowConfig().titlebarHeight);
+            }
             if (host.textCursor != drawList.textCursor) {
                 host.textCursor = drawList.textCursor;
                 POINT pt;
@@ -580,11 +1268,34 @@ int runPlatformApp(PlatformApp& app) {
             }
             renderer.render(drawList);
         }
+        if (appHost.lifecycle.onBackgroundTick && running && !appHost.quitRequested) {
+            auto nowBg = std::chrono::steady_clock::now();
+            float dtBg = std::chrono::duration<float>(nowBg - lastBgTick).count();
+            if (dtBg >= bgInterval) {
+                lastBgTick = nowBg;
+                auto cb = appHost.lifecycle.onBackgroundTick;
+                cb(dtBg);
+            }
+        }
+        if (windows.empty() && appHost.lifecycle.keepAliveWithoutWindows && running && !appHost.quitRequested) {
+            DWORD waitMs = (DWORD)std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
+        }
     }
-    for (auto& w : windows) {
-        if (w->host.hwnd) DestroyWindow(w->host.hwnd);
-        detail::WindowAccess::detach(*w->host.app);
+    if (!appHost.terminated) {
+        appHost.terminated = true;
+        appHost.running = false;
+        for (auto& w : windows) {
+            if (w->host.hwnd) DestroyWindow(w->host.hwnd);
+            detail::WindowAccess::detach(*w->host.app);
+        }
+        windows.clear();
+        auto onTerm = std::exchange(appHost.lifecycle.onWillTerminate, {});
+        if (onTerm) onTerm();
     }
+    appHost.openWindow = {};
+    appHost.countWindows = {};
+    appHost.lifecycle = {};
     return 0;
 }
 

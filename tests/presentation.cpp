@@ -1,7 +1,7 @@
 #include "elements.hpp"
 #include <cassert>
 using namespace lg;
-int main() {
+static void presentation() {
     ElementContext ctx;
     DrawList out;
     ModalSheet sheet;
@@ -40,3 +40,39 @@ int main() {
     assert(slots[0].x==110 && slots[1].x==0 && slots[2].y==40);
     assert(grid.contentHeight(210,3)==76);
 }
+
+static void alerts() {
+    AlertPresenter alert;
+    AlertOptions options;
+    options.headline="Remove item?"; options.informativeText="This action removes an item.";
+    options.severity=AlertSeverity::Critical;
+    options.actions={{7,"Remove",AlertActionRole::Destructive},{8,"Cancel",AlertActionRole::Cancel}};
+    options.defaultActionID=8;
+    int completions=0; AlertResult result;
+    auto completed=[&](AlertResult response){++completions;result=std::move(response);assert(!alert.isOpen());};
+    assert(alert.present(options,completed) && !alert.present(options,completed));
+    auto enter=InputEvent::signal(InputEvent::KeyDown); enter.keyCode=KeyCode::Return;
+    assert(alert.input(enter) && completions==1 && result.kind==AlertResultKind::Cancelled && result.actionID==8);
+    assert(!alert.input(enter) && !alert.dismiss());
+    options.defaultActionID=7;
+    assert(alert.present(options,completed));
+    assert(alert.input(enter) && completions==2 && result.kind==AlertResultKind::Action && result.actionID==7);
+    options.prompt=AlertPrompt{"Name","Enter a name",true};
+    options.suppression=AlertSuppression{"Remember this choice",false};
+    assert(alert.present(options,completed));
+    auto key=InputEvent::signal(InputEvent::KeyDown);key.keyCode=KeyCode::Tab;
+    assert(alert.input(key)); key.keyCode=0;key.ch=' ';
+    assert(alert.input(key) && alert.suppressionChecked());
+    assert(alert.input(enter) && result.suppressionChecked && result.promptText=="Name" && result.actionID==7);
+    assert(completions==3);
+    assert(alert.present(options,completed) && alert.setActionEnabled(7,false));
+    assert(alert.input(enter) && result.actionID==8 && result.kind==AlertResultKind::Cancelled);
+    options.actions.push_back(options.actions[0]);
+    assert(!alert.present(options,completed));
+    AlertOptions normal; normal.headline="Information";
+    assert(alert.present(normal,[&](AlertResult first){assert(first.actionID==1);assert(alert.present(normal,completed));}));
+    assert(alert.input(enter) && alert.isOpen());
+    auto escape=InputEvent::signal(InputEvent::KeyDown);escape.keyCode=KeyCode::Escape;
+    assert(alert.input(escape) && !alert.isOpen() && result.kind==AlertResultKind::Cancelled && !result.actionID);
+}
+int main() { presentation(); alerts(); }

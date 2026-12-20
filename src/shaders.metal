@@ -63,6 +63,7 @@ struct GlassCmdGPU {
     float hdrMaxHeadroom;
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
+    float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
 };
 
 struct UIRectCmdGPU {
@@ -92,6 +93,18 @@ vertex FullscreenOut fullscreen_vert(uint vid [[vertex_id]]) {
     out.pos = float4(pos[vid], 0.0, 1.0);
     out.uv  = float2(pos[vid].x * 0.5 + 0.5, 0.5 - pos[vid].y * 0.5);
     return out;
+}
+
+// Flatten the transparent child window over the parent for refraction only.
+// The popup render target already contains premultiplied color after blending.
+fragment float4 popup_source_frag(FullscreenOut in [[stage_in]],
+                                  texture2d<float> parent [[texture(0)]],
+                                  texture2d<float> popup [[texture(1)]],
+                                  constant float4& crop [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 front = popup.read(uint2(in.pos.xy));
+    float3 back = parent.sample(s, crop.xy + in.uv * crop.zw).rgb;
+    return float4(front.rgb + (1.0 - front.a) * back, 1.0);
 }
 
 // ============================================================================
@@ -757,6 +770,20 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
                          + float3(0.68, 0.72, 0.78) * touchRim) * cmd.hdrPressShine;
         float maxHeadroom = max(1.0, cmd.hdrMaxHeadroom);
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHeadroom);
+    }
+
+    // A resting sheen adds extended-range light only to the narrow specular lip.
+    // The exposure is linear, while the material buffer uses extended sRGB.
+    float restingLinear = min(cmd.hdrRestingExposure, cmd.hdrDisplayHeadroom);
+    if (restingLinear > 1.02 && cmd.hdrMaxHeadroom > 1.0 && cmd.focusAmount < 0.005) {
+        float encodedExposure = 1.055 * pow(restingLinear, 1.0 / 2.4) - 0.055;
+        float ceiling = min(encodedExposure, cmd.hdrMaxHeadroom);
+        float bodyOpacity = clamp(cmd.hdrRestingSheenOpacity, 0.0, 1.0);
+        glassCol = mix(glassCol, max(glassCol, float3(ceiling)), bodyOpacity);
+        float strength = clamp(cmd.hdrRestingRimStrength, 0.0, 1.0);
+        float rimMask = crispRim * (0.45 + 0.55 * abs(n.y));
+        float emission = max(0.0, ceiling - 1.0) * rimMask * strength;
+        glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
     }
 
     float4 insideCol = float4(glassCol, 1.0);

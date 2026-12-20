@@ -195,6 +195,7 @@ cbuffer GlassCmdGPU : register(b0) {
     float hdrMaxHeadroom;
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
+    float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
 };
 
 Texture2D<float4> sharpTex     : register(t0);
@@ -640,6 +641,20 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
                          + float3(0.68, 0.72, 0.78) * touchRim) * hdrPressShine;
         float maxHR = max(1.0, hdrMaxHeadroom);
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHR);
+    }
+
+    // A resting sheen adds extended-range light only to the narrow specular lip.
+    // The exposure is linear, while the material buffer uses extended sRGB.
+    float restingLinear = min(hdrRestingExposure, hdrDisplayHeadroom);
+    if (restingLinear > 1.02 && hdrMaxHeadroom > 1.0 && focusAmount < 0.005) {
+        float encodedExposure = 1.055 * pow(restingLinear, 1.0 / 2.4) - 0.055;
+        float ceiling = min(encodedExposure, hdrMaxHeadroom);
+        float bodyOpacity = clamp(hdrRestingSheenOpacity, 0.0, 1.0);
+        glassCol = lerp(glassCol, max(glassCol, ceiling.xxx), bodyOpacity);
+        float strength = clamp(hdrRestingRimStrength, 0.0, 1.0);
+        float rimMask = crispRim * (0.45 + 0.55 * abs(n.y));
+        float emission = max(0.0, ceiling - 1.0) * rimMask * strength;
+        glassCol += min(emission.xxx, max(float3(0.0,0.0,0.0), ceiling.xxx - glassCol));
     }
 
     float4 insideCol = float4(glassCol, 1.0);

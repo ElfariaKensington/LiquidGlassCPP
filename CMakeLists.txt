@@ -35,6 +35,9 @@ if(APPLE)
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
         "-framework ImageIO"
+        "-framework UserNotifications"
+        "-framework LocalAuthentication"
+        "-framework LocalAuthenticationEmbeddedUI"
     )
 elseif(WIN32)
     if(MSVC)
@@ -43,7 +46,7 @@ elseif(WIN32)
     else()
         target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     endif()
-    target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32)
+    target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32 shell32 uuid)
 elseif(UNIX)
     find_package(X11 REQUIRED)
     if(TARGET X11::Xi)
@@ -55,9 +58,10 @@ elseif(UNIX)
     find_package(PNG 1.6 REQUIRED)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
+    pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
     target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     target_include_directories(LiquidGlass PRIVATE ${FREETYPE_INCLUDE_DIRS} ${FONTCONFIG_INCLUDE_DIRS} ${X11_INCLUDE_DIR})
-    target_link_libraries(LiquidGlass PUBLIC PNG::PNG OpenGL::GL OpenGL::GLX ${X11_LIBRARIES} ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES} pthread dl)
+    target_link_libraries(LiquidGlass PUBLIC PNG::PNG OpenGL::GL OpenGL::GLX ${X11_LIBRARIES} ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES} PkgConfig::GIO pthread dl)
 endif()
 
 option(LG_BUILD_DEMO "Build the interactive LiquidGlassDemo application" ON)
@@ -99,7 +103,8 @@ if(LG_BUILD_TESTS)
     foreach(test IN ITEMS control_customization menu_customization tab_customization
                           field_customization sidebar_customization value_customization layout_customization
                           view_customization selection_customization toolbar_model
-                          popup_button text_area scroll_view images presentation)
+                          popup_button text_area scroll_view images presentation platform_services
+                          date_picker table_outline menu_bar_view)
         add_executable(${test} tests/${test}.cpp)
         target_link_libraries(${test} PRIVATE LiquidGlass)
         if(MSVC)
