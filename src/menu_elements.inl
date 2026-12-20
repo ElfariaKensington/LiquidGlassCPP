@@ -12,6 +12,8 @@ class ContextMenu {
         std::optional<float> rowHeight, separatorHeight, selectionRadius;
         std::optional<Vec4> textColor, disabledTextColor, selectionColor, selectedTextColor, separatorColor;
         float menuPaddingX = 5, popoverPadding = 16;
+        std::optional<float> popoverPaddingY;
+        float separatorInset = 0, separatorThickness = 1, selectionInsetY = 0;
         float fontSize = 13, minimumWidth = 0, pickerWidth = 83;
         FontWeight fontWeight = FontWeight::Regular;
         bool showsStateColumn = true;
@@ -232,6 +234,10 @@ class ContextMenu {
         active_ = style;
         active_.menuPaddingX = std::max(0.f, active_.menuPaddingX);
         active_.popoverPadding = std::max(6.f, active_.popoverPadding);
+        if (active_.popoverPaddingY) active_.popoverPaddingY = std::max(4.f, *active_.popoverPaddingY);
+        active_.separatorInset = std::max(0.f, active_.separatorInset);
+        active_.separatorThickness = std::max(.5f, active_.separatorThickness);
+        active_.selectionInsetY = std::max(0.f, active_.selectionInsetY);
         active_.fontSize = std::max(1.f, active_.fontSize);
         active_.subtitleSize = std::max(1.f, active_.subtitleSize);
         active_.indentWidth = std::max(0.f, active_.indentWidth);
@@ -751,13 +757,19 @@ class ContextMenu {
                     makeRectCmd(ctx, box, radius * xf.scale, xf.fade(color), {}, 0, {}, 0, 0, clip, -1));
             };
             if (item.isSeparator()) {
-                rect({r.x, cy - .5f * xf.scale, r.w, xf.scale}, 0, theme.separator);
+                float inset = st.separatorInset * xf.scale;
+                float thick = st.separatorThickness * xf.scale;
+                if (r.w > inset * 2.f)
+                    rect({r.x + inset, cy - thick * .5f, r.w - inset * 2.f, thick}, 0, theme.separator);
                 continue;
             }
             bool highlighted = panel.selected == i && selectable(item);
-            if (highlighted && (!item.picker || !item.customContent))
-                rect(r, st.selectionRadius.value_or(6.f),
-                     st.selectionColor.value_or(Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x0070f5)));
+            if (highlighted && (!item.picker || !item.customContent)) {
+                Rect selR = r.inset(0, st.selectionInsetY * xf.scale);
+                if (selR.h > 0)
+                    rect(selR, st.selectionRadius.value_or(6.f),
+                         st.selectionColor.value_or(Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x0070f5)));
+            }
             Vec4 fg = foreground(theme, item, highlighted, true);
             if (item.customContent) {
                 auto token = watch();
@@ -968,7 +980,7 @@ class ContextMenu {
     }
 
     void layout(Panel &panel) const {
-        float y = panel.anchored ? active_.popoverPadding : 5.f;
+        float y = panel.anchored ? active_.popoverPaddingY.value_or(active_.popoverPadding) : 5.f;
         panel.offsets.clear();
         panel.offsets.reserve(panel.items.size() + 1);
         for (const auto &item : panel.items) {

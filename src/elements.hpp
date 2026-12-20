@@ -1339,7 +1339,9 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
     if (size <= 0) return;
     Rect box{x, y, size, size};
     bool on = checked || mixed;
-    Vec4 fill = on ? style.checkedColor.value_or(tc.accentBlue) : style.uncheckedColor.value_or(tc.borderedIdle);
+    Vec4 defaultUnchecked = ctx.darkMode ? Vec4::rgba(1, 1, 1, .12f) : Vec4::rgba(1, 1, 1, .78f);
+    Vec4 defaultBorder = ctx.darkMode ? Vec4::rgba(1, 1, 1, .26f) : Vec4::rgba(0, 0, 0, .22f);
+    Vec4 fill = on ? style.checkedColor.value_or(tc.accentBlue) : style.uncheckedColor.value_or(defaultUnchecked);
     Vec4 glyph = style.glyphColor.value_or(Vec4::hex(0xffffff));
     auto text = style.labelColor.value_or(tc.textPrimary);
     if (!state.enabled) { fill.w *= .5f; glyph.w *= .5f; text.w *= .42f; }
@@ -1348,7 +1350,7 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
     if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, box.inset(-2), radius + 2, {}, tc.focusRing, 2, {}, 0, 0, clip));
-    rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(tc.fieldBorder),
+    rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(defaultBorder),
                                on ? 0.f : 1.f, {}, 0, 0, clip));
     if (radio && on)
         rects.push_back(makeRectCmd(ctx, box.inset(size * 5 / 16), size * 3 / 16, glyph, {}, 0, {}, 0, 0, clip));

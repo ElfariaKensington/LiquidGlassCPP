@@ -358,5 +358,33 @@ int main() {
         for (int i = 0; i < 60; ++i) pm.tick(1.0f / 60.0f);
         pm.closeImmediately();
         assert(!pm.isOpen() && !pm.isAnimatingClose());
+
+        // Anchored popover style supports separate vertical padding, hairline separator inset/thickness, and selection insetY.
+        pm.style.animates = false;
+        pm.style.rowHeight = 26;
+        pm.style.separatorHeight = 8;
+        pm.style.popoverPadding = 6;
+        pm.style.popoverPaddingY = 10;
+        pm.style.separatorInset = 8;
+        pm.style.separatorThickness = 0.5f;
+        pm.style.selectionInsetY = 1;
+        pm.clear();
+        pm.addItem("Hide Distracting Items", 1);
+        pm.addSeparator();
+        pm.addItem("Website Settings", 2);
+        pm.open({250, 40}, 600, 400, 244);
+        Rect b = pm.bounds();
+        assert(std::abs(b.h - (10 + 26 + 8 + 26 + 10)) < 0.01f);
+        InputEvent mv{};
+        mv.type = InputEvent::MouseMove;
+        mv.x = b.center().x;
+        mv.y = b.y + 20;
+        pm.input(mv);
+        DrawList styled;
+        pm.draw({}, styled);
+        assert(styled.uiOverlayRects.size() == 2); // selection pill + separator
+        assert(std::abs(styled.uiOverlayRects[0].h - 24.0f) < 0.01f);
+        assert(std::abs(styled.uiOverlayRects[1].h - 0.5f) < 0.01f);
+        assert(std::abs(styled.uiOverlayRects[1].w - (244.0f - 28.0f)) < 0.01f);
     }
 }
