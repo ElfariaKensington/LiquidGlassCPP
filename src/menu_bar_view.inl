@@ -540,7 +540,7 @@ public:
             return isDropdownOpen();
         }
 
-        if (ev.type == InputEvent::ContextMenu) {
+        if (ev.type == InputEvent::ContextMenu || ev.type == InputEvent::MiddleMouseDown) {
             if (isDropdownOpen()) {
                 bool insidePanel = false;
                 for (const auto& lvl : levels_) {

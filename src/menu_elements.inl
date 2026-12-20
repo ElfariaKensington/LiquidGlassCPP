@@ -409,7 +409,8 @@ class ContextMenu {
             if (row < 0) return 0;
             return activate(level, row);
         }
-        case InputEvent::ContextMenu: {
+        case InputEvent::ContextMenu:
+        case InputEvent::MiddleMouseDown: {
             initialRelease_ = pressed_ = false;
             Vec2 pt{ev.x, ev.y};
             int level = panelAt(pt);
@@ -421,12 +422,15 @@ class ContextMenu {
             return 0;
         }
         case InputEvent::Scroll: {
-            int level = panelAt({ev.x, ev.y});
+            Vec2 pt{ev.x, ev.y};
+            int level = panelAt(pt);
             if (level >= 0) {
+                if (panels_.back().picker && level + 1 < int(panels_.size())) return 0;
                 panels_.resize(level + 1);
                 Panel &panel = panels_.back();
                 panel.scroll = clampf(panel.scroll - ev.dy, 0.0f, maxScroll(panel));
-                panel.selected = -1;
+                int row = rowAt(panel, pt);
+                panel.selected = (row >= 0 && selectable(panel.items[row])) ? row : -1;
             }
             return 0;
         }
@@ -719,15 +723,15 @@ class ContextMenu {
                 rect({r.x, cy - .5f * xf.scale, r.w, xf.scale}, 0, theme.separator);
                 continue;
             }
-            bool selected = panel.selected == i && selectable(item) && !item.picker;
-            if (selected)
+            bool highlighted = panel.selected == i && selectable(item);
+            if (highlighted && (!item.picker || !item.customContent))
                 rect(r, active_.selectionRadius.value_or(6.f),
                      active_.selectionColor.value_or(Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x0070f5)));
-            Vec4 fg = foreground(theme, item, selected, true);
+            Vec4 fg = foreground(theme, item, highlighted, true);
             if (item.customContent) {
                 auto token = watch();
                 auto copy = item;
-                copy.customContent({ctx, out, copy, row, xf, rowClip, fg, selected, item.checked});
+                copy.customContent({ctx, out, copy, row, xf, rowClip, fg, highlighted, item.checked});
                 if (token.expired()) return;
                 continue;
             }
@@ -755,10 +759,10 @@ class ContextMenu {
                 putTextCmd(ctx, out, item.picker ? "sf:chevron.up.chevron.down" : "sf:chevron.right",
                            r.right() - (item.picker ? 10.f : 8.f) * xf.scale, cy, 10,
                            item.picker ? FontWeight::Bold : FontWeight::Regular,
-                           xf.fade(selected || item.picker ? fg : theme.textDisabled), 1, 2, clip, xf.scale);
+                           xf.fade(highlighted || item.picker ? fg : theme.textDisabled), 1, 2, clip, xf.scale);
             if (!item.detail.empty()) {
                 end += (item.picker ? 4.5f : 1.f) * xf.scale;
-                label(item.detail, end, 13, selected || item.picker ? fg : theme.textDisabled, 2, clip);
+                label(item.detail, end, 13, highlighted || item.picker ? fg : theme.textDisabled, 2, clip);
                 end -= (item.detail.size() > 3 ? 42 : 27) * xf.scale;
             }
             drawTitle(ctx, out, renderer, item, start, end, cy, rowClip, fg, xf);
@@ -807,7 +811,7 @@ class ContextMenu {
     bool dispatchRowInput(const InputEvent &ev) {
         using E = InputEvent;
         if (capture_) {
-            if (ev.type == E::ContextMenu) return true;
+            if (ev.type == E::ContextMenu || ev.type == E::MiddleMouseDown || ev.type == E::MiddleMouseUp) return true;
             bool escape = ev.type == E::KeyDown && ev.keyCode == KeyCode::Escape;
             bool cancel = ev.type == E::FocusLost || ev.type == E::Cancel || escape;
             auto fn = capture_;

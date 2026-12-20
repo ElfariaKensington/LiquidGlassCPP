@@ -123,6 +123,15 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     glass.shadowBlur = 6;
     // Keep the center legible while the rim reacts to pointer movement.
     if (!c.custom || !c.custom->globalGlass.hoverRimBias) glass.hoverRimBias = .97f;
+    // Enable calibrated macOS resting bottom/top specular shine on active HDR displays
+    // when neither the host context nor global overrides opted out or customized it.
+    const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
+                                               c.custom->globalGlass.hdrRestingRimStrength);
+    if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
+        glass.hdrRestingExposure = 1.34f;
+        glass.hdrRestingRimStrength = c.darkMode ? .25f : .96f;
+        glass.hdrMaxHeadroom = std::max(glass.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.135f));
+    }
     applyGlassOverride(glass, glassStyle);
     if (!interactive) glass.hoverAmount = glass.pressAmount = 0;
     if (c.windowActive)
