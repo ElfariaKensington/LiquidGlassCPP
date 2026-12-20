@@ -228,14 +228,14 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     const bool black = dark && c.blackBackdrop;
     auto tab = makeGlassCmd(c, pill, 15, GlassVariant::ControlPill);
     tab.tabContact = contact;
-    tab.refractionAmount = 6 * c.optRefract;
-    tab.refractionHeight = 5 * c.optBevel;
-    tab.blurMix = clampf(.58f * c.optBlur, .05f, 1.f);
-    tab.bleedAmount = .07f;
-    tab.rimHighlightAmount = (dark ? .24f : .035f) * c.optRim;
+    tab.refractionAmount = (dark ? 6.f : 10.f) * c.optRefract;
+    tab.refractionHeight = (dark ? 5.f : 7.5f) * c.optBevel;
+    tab.blurMix = clampf((dark ? .58f : .46f) * c.optBlur, .05f, 1.f);
+    tab.bleedAmount = dark ? .08f : .18f;
+    tab.rimHighlightAmount = (dark ? .26f : .22f) * c.optRim;
     tab.faceWhite = dark ? .89f : 1.070f;
-    tab.faceBlack = dark ? .055f : .10f;
-    tab.fillColor = Vec4::hex(black ? 0x1f1f1f : dark ? 0x3a3a3d : 0xffffff, dark ? .80f : .66f);
+    tab.faceBlack = dark ? .055f : .08f;
+    tab.fillColor = Vec4::hex(black ? 0x1f1f1f : dark ? 0x3a3a3d : 0xffffff, dark ? .80f : .54f);
     // A neutral veil over a saturated backdrop otherwise turns the field gray.
     if (dark && !black) tab.fillColor.w -= .40f * clampf(c.backdropChroma * 3, 0, 1);
     tab.shadowAlpha = (dark ? .08f : .011f) * c.optShadow;
@@ -245,6 +245,14 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
         tab.shadowAlpha *= 3;
         tab.shadowBlur = 7;
         tab.blurMix = .84f;
+    }
+    const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
+                                               c.custom->globalGlass.hdrRestingRimStrength);
+    if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
+        tab.hdrRestingExposure = 1.34f;
+        tab.hdrRestingRimStrength = dark ? .28f : .92f;
+        tab.hdrRestingSheenOpacity = dark ? .015f : .10f;
+        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.135f));
     }
     if (c.custom) applyGlassOverride(tab, c.custom->globalGlass);
     return tab;
@@ -259,6 +267,11 @@ inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bo
 
     if (c.windowActive) {
         auto glass = makeTabGlassCmd(c, pill, compactHover ? .14f : 1.f);
+        if (editing) {
+            glass.hdrRestingExposure = 1.f;
+            glass.hdrRestingRimStrength = 0.f;
+            glass.hdrRestingSheenOpacity = 0.f;
+        }
         applyGlassOverride(glass, style);
         out.glassMain.push_back(glass);
     } else

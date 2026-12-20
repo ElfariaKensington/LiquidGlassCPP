@@ -405,7 +405,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         }
         if (selectedTab) {
             outsideCol.a *= max(0.0, nOut.y);
-            contactAlpha = (dark ? 0.94 * capWeight : 0.042 + 0.115 * capWeight) * cmd.tabContact;
+            contactAlpha = (dark ? 0.94 * capWeight : (0.014 * max(0.0, nOut.y) + 0.045 * capWeight)) * cmd.tabContact;
             contactWidth = 0.50;
         }
         if ((menu || popover) && contactAlpha > 0.001) {
@@ -783,13 +783,19 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         float strength = clamp(cmd.hdrRestingRimStrength, 0.0, 1.0);
         float botDir = max(0.0, n.y);
         float topDir = max(0.0, -n.y);
-        float rimMask = crispRim * (0.28 * topDir + 1.00 * botDir + 0.14 * (1.0 - abs(n.y)));
-        float botBevel = exp(-distIn / 3.2) * (botDir * botDir) * 0.32;
+        float rimMask = selectedTab
+            ? crispRim * (0.92 * topDir + 1.00 * botDir + 0.24 * (1.0 - abs(n.y)))
+            : crispRim * (0.28 * topDir + 1.00 * botDir + 0.14 * (1.0 - abs(n.y)));
+        float botBevel = selectedTab
+            ? exp(-distIn / 3.4) * (0.28 * topDir * topDir + 0.36 * botDir * botDir)
+            : exp(-distIn / 3.2) * (botDir * botDir) * 0.32;
         float lowerBody = 0.0;
         if (controlPill && !dark && cmd.shapeCount == 1u) {
             float h = max(1.0, cmd.shapes[0].hy * 2.0);
             float yNorm = clamp((pt.y - (cmd.shapes[0].cy - cmd.shapes[0].hy)) / h, 0.0, 1.0);
-            lowerBody = smoothstep(0.45, 0.85, yNorm) * (1.0 - n.x * n.x * 0.65) * 0.14;
+            lowerBody = selectedTab
+                ? smoothstep(0.10, 0.42, abs(yNorm - 0.5)) * (1.0 - n.x * n.x * 0.55) * 0.22
+                : smoothstep(0.45, 0.85, yNorm) * (1.0 - n.x * n.x * 0.65) * 0.14;
         }
         float emission = max(0.0, ceiling - 1.0) * (rimMask + botBevel + lowerBody) * strength;
         glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
