@@ -311,6 +311,9 @@ struct MetalRenderer::Impl {
     FBO2D sceneRT, midSceneRT, chromeSceneRT, finalRT;
     FBO2D blurHalfA, blurHalfB, blurQuarterA, blurQuarterB;
     FBO2D blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB;
+    FBO2D popupTargetRT, popupSourceRT;
+    FBO2D popupBlurHalfA, popupBlurHalfB, popupBlurQuarterA, popupBlurQuarterB;
+    FBO2D popupBlurEighthA, popupBlurEighthB, popupBlurSixteenthA, popupBlurSixteenthB;
 
     static constexpr int kAtlasSize = 2048;
     GLuint atlasTex = 0;
@@ -350,10 +353,38 @@ struct MetalRenderer::Impl {
         return r;
     }
 
+    void destroyPopupTargets() {
+        destroyFBO(popupTargetRT); destroyFBO(popupSourceRT);
+        destroyFBO(popupBlurHalfA); destroyFBO(popupBlurHalfB);
+        destroyFBO(popupBlurQuarterA); destroyFBO(popupBlurQuarterB);
+        destroyFBO(popupBlurEighthA); destroyFBO(popupBlurEighthB);
+        destroyFBO(popupBlurSixteenthA); destroyFBO(popupBlurSixteenthB);
+    }
+
     void destroyAllTargets() {
         destroyFBO(sceneRT); destroyFBO(midSceneRT); destroyFBO(chromeSceneRT); destroyFBO(finalRT);
         destroyFBO(blurHalfA); destroyFBO(blurHalfB); destroyFBO(blurQuarterA); destroyFBO(blurQuarterB);
         destroyFBO(blurEighthA); destroyFBO(blurEighthB); destroyFBO(blurSixteenthA); destroyFBO(blurSixteenthB);
+        destroyPopupTargets();
+    }
+
+    bool ensurePopupTargets(int pw, int ph) {
+        pw = std::max(2, pw);
+        ph = std::max(2, ph);
+        if (popupTargetRT.w != pw || popupTargetRT.h != ph || !popupTargetRT.fbo) {
+            destroyPopupTargets();
+            popupTargetRT       = makeFBO(pw, ph);
+            popupSourceRT       = makeFBO(pw, ph);
+            popupBlurHalfA      = makeFBO(pw / 2, ph / 2);
+            popupBlurHalfB      = makeFBO(pw / 2, ph / 2);
+            popupBlurQuarterA   = makeFBO(pw / 4, ph / 4);
+            popupBlurQuarterB   = makeFBO(pw / 4, ph / 4);
+            popupBlurEighthA    = makeFBO(pw / 8, ph / 8);
+            popupBlurEighthB    = makeFBO(pw / 8, ph / 8);
+            popupBlurSixteenthA = makeFBO(pw / 16, ph / 16);
+            popupBlurSixteenthB = makeFBO(pw / 16, ph / 16);
+        }
+        return popupTargetRT.fbo != 0 && popupSourceRT.fbo != 0;
     }
 
     void rebuildTargets(int pw, int ph) {
@@ -455,6 +486,30 @@ struct MetalRenderer::Impl {
         pass(progKawaseUp,   blurSixteenthA, blurEighthB,    1.25f);
         pass(progKawaseUp,   blurEighthB,    blurQuarterB,   1.25f);
         pass(progKawaseUp,   blurQuarterA,   blurHalfB,      1.0f);
+    }
+
+    void runPopupBlurPyramid(const FBO2D& src) {
+        auto pass = [&](GLuint prog, const FBO2D& inRT, const FBO2D& outRT, float offset) {
+            gl.BindFramebuffer(GL_FRAMEBUFFER, outRT.fbo);
+            glDisable(GL_BLEND);
+            bindFullViewport(outRT.w, outRT.h);
+            gl.UseProgram(prog);
+            BlurParamsUBO bp{1.0f / (float)inRT.w, 1.0f / (float)inRT.h, offset, 0.0f};
+            gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(bp), &bp);
+            gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboBlur);
+            gl.ActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, inRT.tex);
+            gl.BindVertexArray(vaoEmpty);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        };
+        pass(progKawaseDown, src,                 popupBlurHalfA,      1.0f);
+        pass(progKawaseDown, popupBlurHalfA,      popupBlurQuarterA,   1.0f);
+        pass(progKawaseDown, popupBlurQuarterA,   popupBlurEighthA,    1.25f);
+        pass(progKawaseDown, popupBlurEighthA,    popupBlurSixteenthA, 1.25f);
+        pass(progKawaseUp,   popupBlurSixteenthA, popupBlurEighthB,    1.25f);
+        pass(progKawaseUp,   popupBlurEighthB,    popupBlurQuarterB,   1.25f);
+        pass(progKawaseUp,   popupBlurQuarterA,   popupBlurHalfB,      1.0f);
     }
 
     bool setScissorBounds(float x0, float y0, float x1, float y1, const Vec4& clipRect) {
@@ -1038,6 +1093,170 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     else glFlush();
     if (onCompleted) onCompleted(true);
     return true;
+}
+
+void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
+    const Rect b = popup.popupFrame;
+    if (!handle || b.w <= 0.0f || b.h <= 0.0f || !impl_->sceneRT.fbo) return;
+    int pw = std::max(2, (int)std::round(b.w * impl_->scale));
+    int ph = std::max(2, (int)std::round(b.h * impl_->scale));
+    if (!impl_->ensurePopupTargets(pw, ph)) return;
+
+    auto& gl = impl_->gl;
+    int oldW = impl_->pixelW;
+    int oldH = impl_->pixelH;
+    impl_->pixelW = pw;
+    impl_->pixelH = ph;
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupTargetRT.fbo);
+    impl_->bindFullViewport(pw, ph);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    auto clip = [&](Vec4& r) {
+        if (r.z > 0.0f && r.w > 0.0f) { r.x -= b.x; r.y -= b.y; }
+    };
+    auto translateRects = [&](std::span<const UIRectCmdGPU> src) {
+        std::vector<UIRectCmdGPU> out(src.begin(), src.end());
+        for (auto& r : out) {
+            r.x -= b.x; r.y -= b.y;
+            r.viewportW = b.w; r.viewportH = b.h;
+            clip(r.clipRect);
+        }
+        return out;
+    };
+    auto translateImages = [&](std::span<const ImageCall> src) {
+        std::vector<ImageCall> out(src.begin(), src.end());
+        for (auto& img : out) {
+            img.frame.x -= b.x; img.frame.y -= b.y;
+            clip(img.style.clipRect);
+        }
+        return out;
+    };
+    auto translateTexts = [&](std::span<const DrawList::TextCall> src) {
+        std::vector<DrawList::TextCall> out(src.begin(), src.end());
+        for (auto& t : out) {
+            t.x -= b.x; t.y -= b.y;
+            clip(t.clipRect);
+        }
+        return out;
+    };
+
+    const int ox = (int)std::round(b.x * impl_->scale);
+    const int oy = (int)std::round(b.y * impl_->scale);
+    auto snapshot = [&]() {
+        const float neutral = popup.backdrop.darkMode > 0.5f ? 0.14f : 0.96f;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupSourceRT.fbo);
+        impl_->bindFullViewport(pw, ph);
+        glClearColor(neutral, neutral, neutral, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        int srcX0 = std::max(0, ox);
+        int srcY0 = std::max(0, oy);
+        int srcX1 = std::min(oldW, ox + pw);
+        int srcY1 = std::min(oldH, oy + ph);
+        if (srcX1 > srcX0 && srcY1 > srcY0) {
+            int cw = srcX1 - srcX0;
+            int ch = srcY1 - srcY0;
+            int srcGlY = oldH - srcY1;
+            int dstGlY = ph - (srcY1 - oy);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->sceneRT.fbo);
+            gl.ActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, impl_->popupSourceRT.tex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, srcX0 - ox, dstGlY, srcX0, srcGlY, cw, ch);
+        }
+        // Alpha-blend current popupTargetRT onto popupSourceRT for stacked glass passes.
+        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupSourceRT.fbo);
+        glEnable(GL_BLEND);
+        gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        impl_->bindFullViewport(pw, ph);
+        gl.UseProgram(impl_->progBlit);
+        gl.ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, impl_->popupTargetRT.tex);
+        gl.BindVertexArray(impl_->vaoEmpty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
+
+        impl_->runPopupBlurPyramid(impl_->popupSourceRT);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupTargetRT.fbo);
+        impl_->bindFullViewport(pw, ph);
+    };
+
+    auto drawGlassSpan = [&](std::span<const GlassCmdGPU> commands) {
+        if (commands.empty()) return;
+        for (auto& batch : splitIntoDepthLayers(commands)) {
+            snapshot();
+            for (auto& g : batch) {
+                g.viewportW = b.w; g.viewportH = b.h;
+                g.pointerX -= b.x; g.pointerY -= b.y;
+                clip(g.clipRect);
+                uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+                for (uint32_t j = 0; j < count; ++j) {
+                    g.shapes[j].cx -= b.x;
+                    g.shapes[j].cy -= b.y;
+                }
+            }
+            impl_->drawGlassCulled(batch, impl_->popupSourceRT, impl_->popupBlurHalfB, impl_->popupBlurQuarterB);
+        }
+    };
+
+    auto allImages = translateImages(popup.images);
+    auto allTexts = translateTexts(popup.texts);
+
+    gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupTargetRT.fbo);
+    impl_->bindFullViewport(pw, ph);
+
+    drawGlassSpan(popup.glassMain);
+    auto mainRects = translateRects(popup.uiMainRects);
+    if (!mainRects.empty() || !allImages.empty()) {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupTargetRT.fbo);
+        impl_->bindFullViewport(pw, ph);
+        impl_->drawLayer(mainRects, allImages, ImageLayer::Main, {0, 0, b.w, b.h});
+    }
+    impl_->encodeTexts(allTexts, 1, b.w, b.h);
+
+    auto passes = detail::overlayPasses(popup, splitIntoDepthLayers);
+    for (const auto& pass : passes) {
+        if (!pass.glass.empty()) {
+            snapshot();
+            std::vector<GlassCmdGPU> shifted = pass.glass;
+            for (auto& g : shifted) {
+                g.viewportW = b.w; g.viewportH = b.h;
+                g.pointerX -= b.x; g.pointerY -= b.y;
+                clip(g.clipRect);
+                uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+                for (uint32_t j = 0; j < count; ++j) {
+                    g.shapes[j].cx -= b.x;
+                    g.shapes[j].cy -= b.y;
+                }
+            }
+            impl_->drawGlassCulled(shifted, impl_->popupSourceRT, impl_->popupBlurHalfB, impl_->popupBlurQuarterB);
+        }
+        auto ovRects = translateRects(pass.rects);
+        auto ovImages = translateImages(pass.images);
+        auto ovTexts = translateTexts(pass.texts);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->popupTargetRT.fbo);
+        impl_->bindFullViewport(pw, ph);
+        if (!ovRects.empty() || !ovImages.empty())
+            impl_->drawLayer(ovRects, ovImages, ImageLayer::Overlay, {0, 0, b.w, b.h}, pass.rectOffset);
+        impl_->encodeTexts(ovTexts, 2, b.w, b.h);
+    }
+
+    // Blit popupTargetRT (including per-pixel alpha!) into the bound popup window framebuffer 0.
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_BLEND);
+    impl_->bindFullViewport(pw, ph);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    gl.UseProgram(impl_->progBlit);
+    gl.ActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, impl_->popupTargetRT.tex);
+    gl.BindVertexArray(impl_->vaoEmpty);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFlush();
+
+    impl_->pixelW = oldW;
+    impl_->pixelH = oldH;
 }
 
 } // namespace lg

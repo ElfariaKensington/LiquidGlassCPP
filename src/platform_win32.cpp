@@ -165,7 +165,185 @@ struct Win32Host {
         bool preserveTopEdge = true;
         LONG anchorY = 0;
     } resizeAnim;
+    HWND popupHwnd = nullptr;
+    bool popupIgnoresMouse = false;
+    float windowAlpha = 1.0f;
+    struct AlphaAnim {
+        bool active = false;
+        std::chrono::steady_clock::time_point startTime{};
+        float duration = 0.0f;
+        float startAlpha = 1.0f;
+        float targetAlpha = 1.0f;
+    } alphaAnim;
 };
+
+static void destroyWin32Popup(Win32Host& host) {
+    if (host.popupHwnd) {
+        HWND ph = std::exchange(host.popupHwnd, nullptr);
+        if (IsWindow(ph)) DestroyWindow(ph);
+    }
+    host.popupIgnoresMouse = false;
+}
+
+static void applyWin32WindowAlphaNow(Win32Host& host, float alpha) {
+    if (!host.hwnd || !IsWindow(host.hwnd)) return;
+    alpha = clampf(alpha, 0.0f, 1.0f);
+    host.windowAlpha = alpha;
+    LONG_PTR ex = GetWindowLongPtrW(host.hwnd, GWL_EXSTYLE);
+    if (!(ex & WS_EX_LAYERED)) {
+        SetWindowLongPtrW(host.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+    }
+    BYTE bAlpha = (BYTE)std::clamp((int)std::round(alpha * 255.0f), 0, 255);
+    SetLayeredWindowAttributes(host.hwnd, 0, bAlpha, LWA_ALPHA);
+}
+
+static bool setWin32WindowAlpha(Win32Host& host, float alpha, float durationSeconds) {
+    if (!host.hwnd || !host.app || !IsWindow(host.hwnd)) return false;
+    alpha = clampf(alpha, 0.0f, 1.0f);
+    bool shouldAnimate = durationSeconds > 0.001f && IsWindowVisible(host.hwnd) && !host.app->prefersReducedMotion();
+    if (!shouldAnimate || std::abs(alpha - host.windowAlpha) < 0.002f) {
+        host.alphaAnim.active = false;
+        applyWin32WindowAlphaNow(host, alpha);
+        return true;
+    }
+    host.alphaAnim.active = true;
+    host.alphaAnim.startTime = std::chrono::steady_clock::now();
+    host.alphaAnim.duration = durationSeconds;
+    host.alphaAnim.startAlpha = host.windowAlpha;
+    host.alphaAnim.targetAlpha = alpha;
+    return true;
+}
+
+static void stepAlphaAnimation(Win32Host& host, std::chrono::steady_clock::time_point now) {
+    auto& anim = host.alphaAnim;
+    if (!anim.active || !host.hwnd) return;
+    float elapsed = std::chrono::duration<float>(now - anim.startTime).count();
+    float t = anim.duration > 0.0001f ? std::clamp(elapsed / anim.duration, 0.0f, 1.0f) : 1.0f;
+    float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    applyWin32WindowAlphaNow(host, anim.startAlpha + (anim.targetAlpha - anim.startAlpha) * eased);
+    if (t >= 1.0f) anim.active = false;
+}
+
+static float computeWin32PopupRoom(const Win32Host& host) {
+    if (!host.hwnd || host.scale <= 0.0f) return 0.0f;
+    RECT wr{};
+    if (!GetWindowRect(host.hwnd, &wr)) return 0.0f;
+    HMONITOR mon = MonitorFromWindow(host.hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return 0.0f;
+    return std::max(0.0f, float(mi.rcWork.right - wr.right) / host.scale);
+}
+
+void fillMods(InputEvent& ie);
+
+static LRESULT CALLBACK glassPopupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Win32Host* host = reinterpret_cast<Win32Host*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        host = static_cast<Win32Host*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(host));
+        return TRUE;
+    }
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_NCHITTEST) {
+        return (!host || host->popupIgnoresMouse) ? HTTRANSPARENT : HTCLIENT;
+    }
+    if (!host || !host->app || !host->hwnd || host->popupIgnoresMouse) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto toOwnerLogical = [&](POINT ptClient, bool alreadyScreen = false) -> Vec2 {
+        POINT pt = ptClient;
+        if (!alreadyScreen) ClientToScreen(hwnd, &pt);
+        ScreenToClient(host->hwnd, &pt);
+        return {float(pt.x) / host->scale, float(pt.y) / host->scale};
+    };
+    switch (msg) {
+        case WM_MOUSEMOVE: {
+            Vec2 p = toOwnerLogical({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            InputEvent ie{};
+            ie.type = InputEvent::MouseMove;
+            ie.x = p.x; ie.y = p.y;
+            fillMods(ie);
+            host->app->onInput(ie);
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            Vec2 p = toOwnerLogical({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            InputEvent ie{};
+            ie.type = msg == WM_LBUTTONDOWN ? InputEvent::MouseDown
+                    : msg == WM_MBUTTONDOWN ? InputEvent::MiddleMouseDown
+                                            : InputEvent::ContextMenu;
+            ie.x = p.x; ie.y = p.y;
+            ie.clickCount = 1;
+            fillMods(ie);
+            host->app->onInput(ie);
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            Vec2 p = toOwnerLogical({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+            InputEvent ie{};
+            ie.type = msg == WM_MBUTTONUP ? InputEvent::MiddleMouseUp : InputEvent::MouseUp;
+            ie.x = p.x; ie.y = p.y;
+            fillMods(ie);
+            host->app->onInput(ie);
+            return 0;
+        }
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            Vec2 p = toOwnerLogical({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}, true);
+            InputEvent ie{};
+            ie.type = InputEvent::Scroll;
+            ie.x = p.x; ie.y = p.y;
+            if (msg == WM_MOUSEHWHEEL) ie.dx = -float(delta) / 120.0f * 24.0f;
+            else ie.dy = float(delta) / 120.0f * 24.0f;
+            fillMods(ie);
+            host->app->onInput(ie);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+static void syncWin32PopupAfterRender(Win32Host& host, MetalRenderer& renderer, const DrawList& popupList) {
+    const Rect b = popupList.popupFrame;
+    const bool ownerActive = host.hwnd && IsWindow(host.hwnd) &&
+                             (GetForegroundWindow() == host.hwnd || GetCapture() == host.hwnd);
+    if (b.w <= 0.0f || b.h <= 0.0f || !ownerActive) {
+        if (host.popupHwnd && IsWindowVisible(host.popupHwnd)) {
+            ShowWindow(host.popupHwnd, SW_HIDE);
+        }
+        return;
+    }
+    POINT origin{(LONG)std::round(b.x * host.scale), (LONG)std::round(b.y * host.scale)};
+    ClientToScreen(host.hwnd, &origin);
+    int pw = std::max(2, (int)std::round(b.w * host.scale));
+    int ph = std::max(2, (int)std::round(b.h * host.scale));
+    if (!host.popupHwnd || !IsWindow(host.popupHwnd)) {
+        DWORD ex = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        if (popupList.popupIgnoresMouse) ex |= WS_EX_TRANSPARENT;
+        host.popupHwnd = CreateWindowExW(ex, L"LiquidGlassCPPPopupClass", L"", WS_POPUP,
+                                         origin.x, origin.y, pw, ph, host.hwnd, nullptr,
+                                         GetModuleHandleW(nullptr), &host);
+        host.popupIgnoresMouse = popupList.popupIgnoresMouse;
+        if (!host.popupHwnd) return;
+    } else if (host.popupIgnoresMouse != popupList.popupIgnoresMouse) {
+        host.popupIgnoresMouse = popupList.popupIgnoresMouse;
+        LONG_PTR ex = GetWindowLongPtrW(host.popupHwnd, GWL_EXSTYLE);
+        if (host.popupIgnoresMouse) ex |= WS_EX_TRANSPARENT;
+        else ex &= ~WS_EX_TRANSPARENT;
+        SetWindowLongPtrW(host.popupHwnd, GWL_EXSTYLE, ex);
+    }
+    SetWindowPos(host.popupHwnd, HWND_TOPMOST, origin.x, origin.y, pw, ph,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    renderer.renderPopup(host.popupHwnd, popupList);
+}
 
 static bool applyWindowContentSize(Win32Host& host, float widthPt, float heightPt, WindowResizeOptions options) {
     if (!host.hwnd || !host.app) return false;
@@ -818,6 +996,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            destroyWin32Popup(*host);
             unregisterWin32SessionWindow(*host, hwnd);
             detail::WindowAccess::detachDialogs(*host->app);
             detail::WindowAccess::detachDeviceAuth(*host->app);
@@ -1504,6 +1683,10 @@ DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
 }
 }
 
+PopupCanvasCapabilities queryPopupCanvasCapabilities() {
+    return {true, true, true};
+}
+
 ShareCapabilities queryShareCapabilities() {
     // Classic Win32 desktop windows without an AppContainer/WinRT Share source
     // do not expose a native anchored share picker equivalent to NSSharingServicePicker.
@@ -1573,11 +1756,20 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     wcex.lpszClassName = L"LiquidGlassCPPWindowClass";
     RegisterClassExW(&wcex);
 
+    WNDCLASSEXW popupWc{};
+    popupWc.cbSize = sizeof(popupWc);
+    popupWc.lpfnWndProc = glassPopupWndProc;
+    popupWc.hInstance = hInst;
+    popupWc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    popupWc.lpszClassName = L"LiquidGlassCPPPopupClass";
+    RegisterClassExW(&popupWc);
+
     struct Window {
         std::shared_ptr<PlatformApp> retained;
         Win32Host host{};
         MetalRenderer renderer;
         DrawList list;
+        DrawList popupList;
         std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
     };
     std::list<std::unique_ptr<Window>> windows;
@@ -1665,6 +1857,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                     SetForegroundWindow(host.hwnd);
                     SetActiveWindow(host.hwnd);
                 }
+            });
+        detail::WindowAccess::attachWindowAlpha(app,
+            [&host](float alpha, float durationSeconds) -> bool {
+                return setWin32WindowAlpha(host, alpha, durationSeconds);
             });
         detail::WindowAccess::attachDialogs(app,
             [&host](FileDialogOptions options, FileDialogCompletion completion) {
@@ -1853,6 +2049,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 }
                 auto& r = winPtr->renderer;
                 auto& dl = winPtr->list;
+                auto& pl = winPtr->popupList;
                 auto& a = *h.app;
                 detail::WindowAccess::updateDisplayHeadroom(a, r.refreshDisplayHeadroom());
                 if (!h.hwnd) {
@@ -1863,6 +2060,9 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                     return res;
                 }
                 syncWin32MenuBar(h, h.menuRevealRevision);
+                pl.clear();
+                dl.popupTarget = &pl;
+                dl.popupRoom = computeWin32PopupRoom(h);
                 a.buildDrawList(dl, r);
                 if (!h.hwnd) {
                     FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
@@ -1886,6 +2086,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                         SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(h.textCursor ? 32513 : 32512)));
                 }
                 bool ok = r.renderImmediate(dl, options.waitForCompletion, {});
+                if (ok) syncWin32PopupAfterRender(h, r, pl);
                 FrameSubmissionResult res;
                 if (!ok) {
                     res = {hidden ? FrameSubmissionStatus::WindowHidden : FrameSubmissionStatus::Failed,
@@ -1967,11 +2168,15 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             lastTime = now;
             detail::WindowAccess::FrameScope frameScope(&app);
             stepResizeAnimation(host, now);
+            stepAlphaAnimation(host, now);
             syncWin32MenuBar(host, host.menuRevealRevision);
             host.menuBarView.tick(dt, app.prefersReducedMotion());
             detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
             if (!host.hwnd) continue;
             app.tick(dt);
+            window.popupList.clear();
+            drawList.popupTarget = &window.popupList;
+            drawList.popupRoom = computeWin32PopupRoom(host);
             app.buildDrawList(drawList, renderer);
             if (host.menuBarView.hasMenus()) {
                 RECT cr{};
@@ -1990,6 +2195,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                     SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(host.textCursor ? 32513 : 32512)));
             }
             renderer.render(drawList);
+            syncWin32PopupAfterRender(host, renderer, window.popupList);
         }
         if (appHost.lifecycle.onBackgroundTick && running && !appHost.quitRequested) {
             auto nowBg = std::chrono::steady_clock::now();
@@ -2009,6 +2215,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         appHost.terminated = true;
         appHost.running = false;
         for (auto& w : windows) {
+            destroyWin32Popup(w->host);
             if (w->host.hwnd) DestroyWindow(w->host.hwnd);
             detail::WindowAccess::detach(*w->host.app);
         }

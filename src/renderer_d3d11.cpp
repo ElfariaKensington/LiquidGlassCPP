@@ -375,6 +375,22 @@ struct MetalRenderer::Impl {
     RenderTarget2D sceneTex, midSceneTex, chromeSceneTex, finalTex;
     RenderTarget2D blurHalfA, blurHalfB, blurQuarterA, blurQuarterB;
     RenderTarget2D blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB;
+    RenderTarget2D popupTarget, popupSource;
+    RenderTarget2D popupBlurHalfA, popupBlurHalfB, popupBlurQuarterA, popupBlurQuarterB;
+    RenderTarget2D popupBlurEighthA, popupBlurEighthB, popupBlurSixteenthA, popupBlurSixteenthB;
+    ComPtr<ID3D11Texture2D> popupStaging;
+    int popupStagingW = 0, popupStagingH = 0;
+    HDC popupMemDC = nullptr;
+    HBITMAP popupDib = nullptr;
+    HBITMAP popupOldBmp = nullptr;
+    void* popupDibBits = nullptr;
+    int popupDibW = 0, popupDibH = 0;
+
+    ~Impl() {
+        if (popupMemDC && popupOldBmp) SelectObject(popupMemDC, popupOldBmp);
+        if (popupDib) DeleteObject(popupDib);
+        if (popupMemDC) DeleteDC(popupMemDC);
+    }
 
     static constexpr int kAtlasSize = 2048;
     ComPtr<ID3D11Texture2D>          atlasTex;
@@ -536,6 +552,87 @@ struct MetalRenderer::Impl {
         pass(psKawaseUp.Get(),   blurSixteenthA, blurEighthB,    1.25f);
         pass(psKawaseUp.Get(),   blurEighthB,    blurQuarterB,   1.25f);
         pass(psKawaseUp.Get(),   blurQuarterA,   blurHalfB,      1.0f);
+    }
+
+    void runPopupBlurPyramid(const RenderTarget2D& src) {
+        auto pass = [&](ID3D11PixelShader* ps, const RenderTarget2D& inRT, const RenderTarget2D& outRT, float offset) {
+            unbindSRVs();
+            ID3D11RenderTargetView* rtv = outRT.rtv.Get();
+            ctx->OMSetRenderTargets(1, &rtv, nullptr);
+            ctx->OMSetBlendState(blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+            bindFullViewport(outRT.w, outRT.h);
+            BlurParamsCB bp{1.0f / (float)inRT.w, 1.0f / (float)inRT.h, offset, 0.0f};
+            updateCB(cbBlur.Get(), &bp, sizeof(bp));
+            ctx->IASetInputLayout(nullptr);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+            ctx->PSSetShader(ps, nullptr, 0);
+            ctx->PSSetConstantBuffers(0, 1, cbBlur.GetAddressOf());
+            ID3D11ShaderResourceView* srv = inRT.srv.Get();
+            ctx->PSSetShaderResources(0, 1, &srv);
+            ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+            ctx->Draw(3, 0);
+            unbindSRVs();
+        };
+        pass(psKawaseDown.Get(), src,                 popupBlurHalfA,      1.0f);
+        pass(psKawaseDown.Get(), popupBlurHalfA,      popupBlurQuarterA,   1.0f);
+        pass(psKawaseDown.Get(), popupBlurQuarterA,   popupBlurEighthA,    1.25f);
+        pass(psKawaseDown.Get(), popupBlurEighthA,    popupBlurSixteenthA, 1.25f);
+        pass(psKawaseUp.Get(),   popupBlurSixteenthA, popupBlurEighthB,    1.25f);
+        pass(psKawaseUp.Get(),   popupBlurEighthB,    popupBlurQuarterB,   1.25f);
+        pass(psKawaseUp.Get(),   popupBlurQuarterA,   popupBlurHalfB,      1.0f);
+    }
+
+    bool ensurePopupTargets(int pw, int ph) {
+        pw = std::max(2, pw);
+        ph = std::max(2, ph);
+        if (popupTarget.w != pw || popupTarget.h != ph || !popupTarget.tex) {
+            popupTarget         = makeRT(pw, ph);
+            popupSource         = makeRT(pw, ph);
+            popupBlurHalfA      = makeRT(pw / 2, ph / 2);
+            popupBlurHalfB      = makeRT(pw / 2, ph / 2);
+            popupBlurQuarterA   = makeRT(pw / 4, ph / 4);
+            popupBlurQuarterB   = makeRT(pw / 4, ph / 4);
+            popupBlurEighthA    = makeRT(pw / 8, ph / 8);
+            popupBlurEighthB    = makeRT(pw / 8, ph / 8);
+            popupBlurSixteenthA = makeRT(pw / 16, ph / 16);
+            popupBlurSixteenthB = makeRT(pw / 16, ph / 16);
+        }
+        if (popupStagingW != pw || popupStagingH != ph || !popupStaging) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = (UINT)pw;
+            td.Height = (UINT)ph;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_STAGING;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            popupStaging.Reset();
+            if (FAILED(device->CreateTexture2D(&td, nullptr, &popupStaging))) return false;
+            popupStagingW = pw;
+            popupStagingH = ph;
+        }
+        if (popupDibW != pw || popupDibH != ph || !popupDib || !popupDibBits) {
+            if (!popupMemDC) popupMemDC = CreateCompatibleDC(nullptr);
+            if (!popupMemDC) return false;
+            if (popupOldBmp) { SelectObject(popupMemDC, popupOldBmp); popupOldBmp = nullptr; }
+            if (popupDib) { DeleteObject(popupDib); popupDib = nullptr; }
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = pw;
+            bmi.bmiHeader.biHeight = -ph; // top-down DIB
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            popupDibBits = nullptr;
+            popupDib = CreateDIBSection(popupMemDC, &bmi, DIB_RGB_COLORS, &popupDibBits, nullptr, 0);
+            if (!popupDib || !popupDibBits) return false;
+            popupOldBmp = (HBITMAP)SelectObject(popupMemDC, popupDib);
+            popupDibW = pw;
+            popupDibH = ph;
+        }
+        return popupTarget.tex && popupSource.tex && popupStaging && popupDib && popupDibBits;
     }
 
     bool setScissorBounds(float x0, float y0, float x1, float y1, const Vec4& clipRect) {
@@ -1263,6 +1360,198 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     }
     if (onCompleted) onCompleted(true);
     return true;
+}
+
+void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
+    HWND popupHwnd = static_cast<HWND>(handle);
+    const Rect b = popup.popupFrame;
+    if (!popupHwnd || !impl_->device || !impl_->ctx || b.w <= 0.0f || b.h <= 0.0f || !impl_->sceneTex.tex) return;
+    int pw = std::max(2, (int)std::round(b.w * impl_->scale));
+    int ph = std::max(2, (int)std::round(b.h * impl_->scale));
+    if (!impl_->ensurePopupTargets(pw, ph)) return;
+
+    int oldW = impl_->pixelW;
+    int oldH = impl_->pixelH;
+    impl_->pixelW = pw;
+    impl_->pixelH = ph;
+    impl_->ctx->RSSetState(impl_->rastScissor.Get());
+
+    const float clearTransparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->unbindSRVs();
+    impl_->ctx->ClearRenderTargetView(impl_->popupTarget.rtv.Get(), clearTransparent);
+
+    auto clip = [&](Vec4& r) {
+        if (r.z > 0.0f && r.w > 0.0f) { r.x -= b.x; r.y -= b.y; }
+    };
+    auto translateRects = [&](std::span<const UIRectCmdGPU> src) {
+        std::vector<UIRectCmdGPU> out(src.begin(), src.end());
+        for (auto& r : out) {
+            r.x -= b.x; r.y -= b.y;
+            r.viewportW = b.w; r.viewportH = b.h;
+            clip(r.clipRect);
+        }
+        return out;
+    };
+    auto translateImages = [&](std::span<const ImageCall> src) {
+        std::vector<ImageCall> out(src.begin(), src.end());
+        for (auto& img : out) {
+            img.frame.x -= b.x; img.frame.y -= b.y;
+            clip(img.style.clipRect);
+        }
+        return out;
+    };
+    auto translateTexts = [&](std::span<const DrawList::TextCall> src) {
+        std::vector<DrawList::TextCall> out(src.begin(), src.end());
+        for (auto& t : out) {
+            t.x -= b.x; t.y -= b.y;
+            clip(t.clipRect);
+        }
+        return out;
+    };
+
+    const int ox = (int)std::round(b.x * impl_->scale);
+    const int oy = (int)std::round(b.y * impl_->scale);
+    auto snapshot = [&]() {
+        const float neutral = popup.backdrop.darkMode > 0.5f ? 0.14f : 0.96f;
+        const float baseColor[4] = {neutral, neutral, neutral, 1.0f};
+        impl_->unbindSRVs();
+        impl_->ctx->ClearRenderTargetView(impl_->popupSource.rtv.Get(), baseColor);
+        // Copy overlapping region from main sceneTex for live refraction/blur.
+        int srcX0 = std::max(0, ox);
+        int srcY0 = std::max(0, oy);
+        int srcX1 = std::min(oldW, ox + pw);
+        int srcY1 = std::min(oldH, oy + ph);
+        if (srcX1 > srcX0 && srcY1 > srcY0) {
+            D3D11_BOX box{};
+            box.left = (UINT)srcX0;
+            box.top = (UINT)srcY0;
+            box.right = (UINT)srcX1;
+            box.bottom = (UINT)srcY1;
+            box.front = 0;
+            box.back = 1;
+            impl_->ctx->CopySubresourceRegion(impl_->popupSource.tex.Get(), 0,
+                                              (UINT)(srcX0 - ox), (UINT)(srcY0 - oy), 0,
+                                              impl_->sceneTex.tex.Get(), 0, &box);
+        }
+        // Alpha-blend current popupTarget content onto popupSource for stacked glass layers.
+        ID3D11RenderTargetView* srcRtv = impl_->popupSource.rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &srcRtv, nullptr);
+        impl_->ctx->OMSetBlendState(impl_->blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
+        impl_->bindFullViewport(pw, ph);
+        impl_->ctx->IASetInputLayout(nullptr);
+        impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
+        impl_->ctx->PSSetShader(impl_->psBlit.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* targetSrv = impl_->popupTarget.srv.Get();
+        impl_->ctx->PSSetShaderResources(0, 1, &targetSrv);
+        impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
+        impl_->ctx->Draw(3, 0);
+        impl_->unbindSRVs();
+        impl_->runPopupBlurPyramid(impl_->popupSource);
+        ID3D11RenderTargetView* dstRtv = impl_->popupTarget.rtv.Get();
+        impl_->ctx->OMSetRenderTargets(1, &dstRtv, nullptr);
+        impl_->bindFullViewport(pw, ph);
+    };
+
+    auto drawGlassSpan = [&](std::span<const GlassCmdGPU> commands) {
+        if (commands.empty()) return;
+        for (auto& batch : splitIntoDepthLayers(commands)) {
+            snapshot();
+            for (auto& g : batch) {
+                g.viewportW = b.w; g.viewportH = b.h;
+                g.pointerX -= b.x; g.pointerY -= b.y;
+                clip(g.clipRect);
+                uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+                for (uint32_t j = 0; j < count; ++j) {
+                    g.shapes[j].cx -= b.x;
+                    g.shapes[j].cy -= b.y;
+                }
+            }
+            impl_->drawGlassCulled(batch, impl_->popupSource, impl_->popupBlurHalfB, impl_->popupBlurQuarterB);
+        }
+    };
+
+    auto allImages = translateImages(popup.images);
+    auto allTexts = translateTexts(popup.texts);
+
+    ID3D11RenderTargetView* targetRtv = impl_->popupTarget.rtv.Get();
+    impl_->ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
+    impl_->bindFullViewport(pw, ph);
+
+    drawGlassSpan(popup.glassMain);
+    auto mainRects = translateRects(popup.uiMainRects);
+    if (!mainRects.empty() || !allImages.empty()) {
+        impl_->ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
+        impl_->bindFullViewport(pw, ph);
+        impl_->drawLayer(mainRects, allImages, ImageLayer::Main, {0, 0, b.w, b.h});
+    }
+    impl_->encodeTexts(allTexts, 1, b.w, b.h);
+
+    auto passes = detail::overlayPasses(popup, splitIntoDepthLayers);
+    for (const auto& pass : passes) {
+        if (!pass.glass.empty()) {
+            snapshot();
+            std::vector<GlassCmdGPU> shifted = pass.glass;
+            for (auto& g : shifted) {
+                g.viewportW = b.w; g.viewportH = b.h;
+                g.pointerX -= b.x; g.pointerY -= b.y;
+                clip(g.clipRect);
+                uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+                for (uint32_t j = 0; j < count; ++j) {
+                    g.shapes[j].cx -= b.x;
+                    g.shapes[j].cy -= b.y;
+                }
+            }
+            impl_->drawGlassCulled(shifted, impl_->popupSource, impl_->popupBlurHalfB, impl_->popupBlurQuarterB);
+        }
+        auto ovRects = translateRects(pass.rects);
+        auto ovImages = translateImages(pass.images);
+        auto ovTexts = translateTexts(pass.texts);
+        impl_->ctx->OMSetRenderTargets(1, &targetRtv, nullptr);
+        impl_->bindFullViewport(pw, ph);
+        if (!ovRects.empty() || !ovImages.empty())
+            impl_->drawLayer(ovRects, ovImages, ImageLayer::Overlay, {0, 0, b.w, b.h}, pass.rectOffset);
+        impl_->encodeTexts(ovTexts, 2, b.w, b.h);
+    }
+
+    impl_->unbindSRVs();
+    impl_->ctx->CopyResource(impl_->popupStaging.Get(), impl_->popupTarget.tex.Get());
+    D3D11_MAPPED_SUBRESOURCE ms{};
+    if (SUCCEEDED(impl_->ctx->Map(impl_->popupStaging.Get(), 0, D3D11_MAP_READ, 0, &ms))) {
+        uint8_t* dstBase = static_cast<uint8_t*>(impl_->popupDibBits);
+        for (int y = 0; y < ph; ++y) {
+            const uint16_t* srcRow = (const uint16_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
+            uint8_t* dstRow = dstBase + (size_t)y * pw * 4;
+            for (int x = 0; x < pw; ++x) {
+                float r = std::clamp(halfToFloat(srcRow[x * 4 + 0]), 0.0f, 1.0f);
+                float g = std::clamp(halfToFloat(srcRow[x * 4 + 1]), 0.0f, 1.0f);
+                float bl = std::clamp(halfToFloat(srcRow[x * 4 + 2]), 0.0f, 1.0f);
+                float a = std::clamp(halfToFloat(srcRow[x * 4 + 3]), 0.0f, 1.0f);
+                // UpdateLayeredWindow requires premultiplied BGRA8.
+                dstRow[x * 4 + 0] = (uint8_t)std::clamp(bl * a * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 1] = (uint8_t)std::clamp(g  * a * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 2] = (uint8_t)std::clamp(r  * a * 255.0f + 0.5f, 0.0f, 255.0f);
+                dstRow[x * 4 + 3] = (uint8_t)std::clamp(a * 255.0f + 0.5f, 0.0f, 255.0f);
+            }
+        }
+        impl_->ctx->Unmap(impl_->popupStaging.Get(), 0);
+
+        RECT wr{};
+        GetWindowRect(popupHwnd, &wr);
+        POINT ptDst{wr.left, wr.top};
+        SIZE sz{pw, ph};
+        POINT ptSrc{0, 0};
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        HDC screenDC = GetDC(nullptr);
+        UpdateLayeredWindow(popupHwnd, screenDC, &ptDst, &sz, impl_->popupMemDC, &ptSrc, 0, &blend, ULW_ALPHA);
+        if (screenDC) ReleaseDC(nullptr, screenDC);
+    }
+
+    impl_->pixelW = oldW;
+    impl_->pixelH = oldH;
 }
 
 } // namespace lg

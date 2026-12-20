@@ -148,6 +148,41 @@ GLXContext createCoreContext(Display* dpy, GLXFBConfig fbc) {
     return glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, nullptr, True);
 }
 
+struct XShapeProcs {
+    using CombineRectsFn = void(*)(Display*, Window, int, int, int, XRectangle*, int, int, int);
+    using CombineMaskFn  = void(*)(Display*, Window, int, int, int, Pixmap, int);
+    CombineRectsFn combineRects = nullptr;
+    CombineMaskFn  combineMask  = nullptr;
+    bool loaded = false;
+
+    static XShapeProcs& get() {
+        static XShapeProcs p;
+        if (!p.loaded) {
+            p.loaded = true;
+            void* lib = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+            if (!lib) lib = dlopen("libXext.so", RTLD_LAZY | RTLD_LOCAL);
+            if (lib) {
+                p.combineRects = reinterpret_cast<CombineRectsFn>(dlsym(lib, "XShapeCombineRectangles"));
+                p.combineMask  = reinterpret_cast<CombineMaskFn>(dlsym(lib, "XShapeCombineMask"));
+            }
+        }
+        return p;
+    }
+};
+
+void setX11PopupPointerTransparent(Display* dpy, Window w, bool transparent) {
+    if (!dpy || !w) return;
+    auto& shape = XShapeProcs::get();
+    constexpr int kShapeInput = 2;
+    constexpr int kShapeSet   = 0;
+    constexpr int kYXBanded   = 3;
+    if (transparent) {
+        if (shape.combineRects) shape.combineRects(dpy, w, kShapeInput, 0, 0, nullptr, 0, kShapeSet, kYXBanded);
+    } else {
+        if (shape.combineMask) shape.combineMask(dpy, w, kShapeInput, 0, 0, None, kShapeSet);
+    }
+}
+
 } // namespace
 
 std::string getClipboardText() {
@@ -241,6 +276,214 @@ struct LinuxWindow {
         int anchorBottomY = 0;
         int anchorX = 0;
     } resizeAnim;
+    GLXFBConfig fbc_ = nullptr;
+    DrawList popupList;
+    Window popupWin = 0;
+    Colormap popupColormap = 0;
+    bool popupMapped = false;
+    bool popupIgnoresMouse = false;
+    int popupX = 0, popupY = 0, popupW = 0, popupH = 0;
+    float windowAlpha = 1.0f;
+    struct AlphaAnim {
+        bool active = false;
+        std::chrono::steady_clock::time_point startTime{};
+        float duration = 0.0f;
+        float startAlpha = 1.0f;
+        float targetAlpha = 1.0f;
+    } alphaAnim;
+
+    void applyAlphaNow(float alpha) {
+        if (!dpy || !win) return;
+        alpha = clampf(alpha, 0.0f, 1.0f);
+        windowAlpha = alpha;
+        Atom aOpacity = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
+        if (aOpacity == None) return;
+        if (alpha >= 0.999f) {
+            XDeleteProperty(dpy, win, aOpacity);
+        } else {
+            uint32_t cardinal = static_cast<uint32_t>(std::round(alpha * 4294967295.0));
+            unsigned long val = static_cast<unsigned long>(cardinal);
+            XChangeProperty(dpy, win, aOpacity, XA_CARDINAL, 32, PropModeReplace,
+                            reinterpret_cast<unsigned char*>(&val), 1);
+        }
+        XFlush(dpy);
+    }
+
+    bool setWindowAlpha(float alpha, float durationSeconds) {
+        if (!running || !dpy || !win) return false;
+        alpha = clampf(alpha, 0.0f, 1.0f);
+        bool shouldAnimate = durationSeconds > 0.001f && !app.prefersReducedMotion();
+        if (!shouldAnimate || std::abs(alpha - windowAlpha) < 0.002f) {
+            alphaAnim.active = false;
+            applyAlphaNow(alpha);
+            return true;
+        }
+        alphaAnim.active = true;
+        alphaAnim.startTime = std::chrono::steady_clock::now();
+        alphaAnim.duration = durationSeconds;
+        alphaAnim.startAlpha = windowAlpha;
+        alphaAnim.targetAlpha = alpha;
+        return true;
+    }
+
+    void stepAlphaAnimation(std::chrono::steady_clock::time_point now) {
+        if (!alphaAnim.active || !running) return;
+        float elapsed = std::chrono::duration<float>(now - alphaAnim.startTime).count();
+        float t = alphaAnim.duration > 0.0001f ? std::clamp(elapsed / alphaAnim.duration, 0.0f, 1.0f) : 1.0f;
+        float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        applyAlphaNow(alphaAnim.startAlpha + (alphaAnim.targetAlpha - alphaAnim.startAlpha) * eased);
+        if (t >= 1.0f) alphaAnim.active = false;
+    }
+
+    float computePopupRoom() const {
+        if (!dpy || !win || scale <= 0.0f) return 0.0f;
+        int rx = 0, ry = 0;
+        Window child = 0;
+        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
+        int dispW = DisplayWidth(dpy, screen);
+        return std::max(0.0f, float(dispW - (rx + winW)) / scale);
+    }
+
+    void destroyPopupWindow() {
+        if (popupWin) {
+            if (popupMapped) { XUnmapWindow(dpy, popupWin); popupMapped = false; }
+            XDestroyWindow(dpy, popupWin);
+            popupWin = 0;
+        }
+        if (popupColormap) {
+            XFreeColormap(dpy, popupColormap);
+            popupColormap = 0;
+        }
+        popupW = popupH = 0;
+        popupIgnoresMouse = false;
+    }
+
+    void syncPopupAfterRender() {
+        const Rect b = popupList.popupFrame;
+        const bool ownerActive = running && (focused || trackedButton != 0);
+        if (b.w <= 0.0f || b.h <= 0.0f || !ownerActive || !fbc_ || !renderer || !glCtx) {
+            if (popupWin && popupMapped) {
+                XUnmapWindow(dpy, popupWin);
+                popupMapped = false;
+                XFlush(dpy);
+            }
+            return;
+        }
+        int rx = 0, ry = 0;
+        Window child = 0;
+        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
+        int sx = rx + (int)std::round(b.x * scale);
+        int sy = ry + (int)std::round(b.y * scale);
+        int pw = std::max(2, (int)std::round(b.w * scale));
+        int ph = std::max(2, (int)std::round(b.h * scale));
+        if (!popupWin) {
+            XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbc_);
+            if (!vi) return;
+            XSetWindowAttributes swa{};
+            swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
+            swa.border_pixel = 0;
+            swa.background_pixel = 0;
+            swa.override_redirect = True;
+            swa.event_mask = ButtonPressMask | ButtonReleaseMask | PointerMotionMask | LeaveWindowMask;
+            popupWin = XCreateWindow(dpy, RootWindow(dpy, vi->screen), sx, sy,
+                                     (unsigned int)pw, (unsigned int)ph, 0, vi->depth,
+                                     InputOutput, vi->visual,
+                                     CWColormap | CWBorderPixel | CWBackPixel | CWOverrideRedirect | CWEventMask,
+                                     &swa);
+            XFree(vi);
+            popupColormap = swa.colormap;
+            if (!popupWin) return;
+            if (XWMHints* hints = XAllocWMHints()) {
+                hints->flags = InputHint;
+                hints->input = False;
+                XSetWMHints(dpy, popupWin, hints);
+                XFree(hints);
+            }
+            Atom aType = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+            Atom aPopup = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+            if (aType != None && aPopup != None) {
+                XChangeProperty(dpy, popupWin, aType, XA_ATOM, 32, PropModeReplace,
+                                reinterpret_cast<unsigned char*>(&aPopup), 1);
+            }
+            popupIgnoresMouse = popupList.popupIgnoresMouse;
+            setX11PopupPointerTransparent(dpy, popupWin, popupIgnoresMouse);
+            popupX = sx; popupY = sy; popupW = pw; popupH = ph;
+        } else {
+            if (popupIgnoresMouse != popupList.popupIgnoresMouse) {
+                popupIgnoresMouse = popupList.popupIgnoresMouse;
+                setX11PopupPointerTransparent(dpy, popupWin, popupIgnoresMouse);
+            }
+            if (sx != popupX || sy != popupY || pw != popupW || ph != popupH) {
+                XMoveResizeWindow(dpy, popupWin, sx, sy, (unsigned int)pw, (unsigned int)ph);
+                popupX = sx; popupY = sy; popupW = pw; popupH = ph;
+            }
+        }
+        if (!popupMapped) {
+            XMapRaised(dpy, popupWin);
+            popupMapped = true;
+        } else {
+            XRaiseWindow(dpy, popupWin);
+        }
+        if (glXMakeCurrent(dpy, popupWin, glCtx)) {
+            renderer->renderPopup((void*)1, popupList);
+            glXSwapBuffers(dpy, popupWin);
+            glXMakeCurrent(dpy, win, glCtx);
+        }
+    }
+
+    void handlePopupEvent(XEvent& ev) {
+        if (!running || popupIgnoresMouse) return;
+        int ox = 0, oy = 0;
+        Window child = 0;
+        auto toOwner = [&](int px, int py) -> Vec2 {
+            XTranslateCoordinates(dpy, popupWin, win, px, py, &ox, &oy, &child);
+            return {float(ox) / scale, float(oy) / scale};
+        };
+        auto fillMods = [](InputEvent& ie, unsigned int st) {
+            ie.shift = (st & ShiftMask) != 0;
+            ie.ctrl  = (st & ControlMask) != 0;
+            ie.alt   = (st & Mod1Mask) != 0;
+            ie.cmd   = (st & Mod4Mask) != 0;
+        };
+        if (ev.type == MotionNotify) {
+            Vec2 p = toOwner(ev.xmotion.x, ev.xmotion.y);
+            InputEvent ie{};
+            ie.type = InputEvent::MouseMove;
+            ie.x = p.x; ie.y = p.y;
+            fillMods(ie, ev.xmotion.state);
+            app.onInput(ie);
+        } else if (ev.type == ButtonPress) {
+            unsigned int btn = ev.xbutton.button;
+            Vec2 p = toOwner(ev.xbutton.x, ev.xbutton.y);
+            InputEvent ie{};
+            ie.x = p.x; ie.y = p.y;
+            fillMods(ie, ev.xbutton.state);
+            if (btn == 4 || btn == 5 || btn == 6 || btn == 7) {
+                ie.type = InputEvent::Scroll;
+                if (btn == 4) ie.dy = 24.0f;
+                else if (btn == 5) ie.dy = -24.0f;
+                else if (btn == 6) ie.dx = 24.0f;
+                else ie.dx = -24.0f;
+                app.onInput(ie);
+            } else if (btn == Button1 || btn == Button2 || btn == Button3) {
+                ie.type = btn == Button1 ? InputEvent::MouseDown
+                        : btn == Button2 ? InputEvent::MiddleMouseDown
+                                         : InputEvent::ContextMenu;
+                ie.clickCount = 1;
+                app.onInput(ie);
+            }
+        } else if (ev.type == ButtonRelease) {
+            unsigned int btn = ev.xbutton.button;
+            if (btn == Button1 || btn == Button2 || btn == Button3) {
+                Vec2 p = toOwner(ev.xbutton.x, ev.xbutton.y);
+                InputEvent ie{};
+                ie.type = btn == Button2 ? InputEvent::MiddleMouseUp : InputEvent::MouseUp;
+                ie.x = p.x; ie.y = p.y;
+                fillMods(ie, ev.xbutton.state);
+                app.onInput(ie);
+            }
+        }
+    }
 
     void applySizeHints(int minW, int minH, int maxW, int maxH) {
         if (XSizeHints* sh = XAllocSizeHints()) {
@@ -400,6 +643,7 @@ struct LinuxWindow {
     }
 #endif
     bool init(GLXFBConfig fbc) {
+        fbc_ = fbc;
         XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbc);
         if (!vi) return false;
 
@@ -409,12 +653,15 @@ struct LinuxWindow {
 
         XSetWindowAttributes swa{};
         swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
+        swa.border_pixel = 0;
+        swa.background_pixel = 0;
         swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
                          ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
                          LeaveWindowMask | FocusChangeMask;
 
         win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 120, 100, (unsigned int)winW, (unsigned int)winH,
-                                   0, vi->depth, InputOutput, vi->visual, CWColormap | CWEventMask, &swa);
+                                   0, vi->depth, InputOutput, vi->visual,
+                                   CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
         XFree(vi);
         colormap = swa.colormap;
         XStoreName(dpy, win, wc.title.c_str());
@@ -452,6 +699,7 @@ struct LinuxWindow {
         return true;
     }
     ~LinuxWindow() {
+        destroyPopupWindow();
         if (renderer) {
             glXMakeCurrent(dpy,win,glCtx);
             renderer.reset();
@@ -684,9 +932,13 @@ struct LinuxWindow {
         float dt = std::chrono::duration<float>(now - lastFrame).count();
         lastFrame = now;
         stepResizeAnimation(now);
+        stepAlphaAnimation(now);
         syncMenuBar();
         menuBarView.tick(dt, app.prefersReducedMotion());
         app.tick(dt);
+        popupList.clear();
+        drawList.popupTarget = &popupList;
+        drawList.popupRoom = computePopupRoom();
         app.buildDrawList(drawList, *renderer);
         if (menuBarView.hasMenus()) {
             ElementContext mctx;
@@ -703,6 +955,7 @@ struct LinuxWindow {
         }
         renderer->render(drawList);
         glXSwapBuffers(dpy, win);
+        syncPopupAfterRender();
     }
     FrameSubmissionResult drawImmediate(FrameSubmissionOptions options, FrameSubmissionCompletion completion) {
         if (!running || !dpy || !win || !renderer || !glCtx) {
@@ -730,6 +983,9 @@ struct LinuxWindow {
             return res;
         }
         syncMenuBar();
+        popupList.clear();
+        drawList.popupTarget = &popupList;
+        drawList.popupRoom = computePopupRoom();
         app.buildDrawList(drawList, *renderer);
         if (!running) {
             FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
@@ -760,6 +1016,7 @@ struct LinuxWindow {
             return res;
         }
         glXSwapBuffers(dpy, win);
+        syncPopupAfterRender();
         if (options.waitForCompletion) {
             glFinish();
             XSync(dpy, False);
@@ -933,6 +1190,10 @@ DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
 }
 }
 
+PopupCanvasCapabilities queryPopupCanvasCapabilities() {
+    return {true, true, true};
+}
+
 ShareCapabilities queryShareCapabilities() {
     return {false, false, false};
 }
@@ -1011,6 +1272,13 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         return 1;
     }
     GLXFBConfig fbc = fbcs[0];
+    for (int i = 0; i < fbCount; ++i) {
+        if (XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbcs[i])) {
+            bool isArgb32 = (vi->depth == 32);
+            XFree(vi);
+            if (isArgb32) { fbc = fbcs[i]; break; }
+        }
+    }
     XFree(fbcs);
 #ifdef XI_GesturePinchBegin
     int xi = 0, baseEvent = 0, baseError = 0, major = 2, minor = 4;
@@ -1072,6 +1340,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             },
             [w](bool bringAppToFront) {
                 if (w->running) w->activate(bringAppToFront);
+            });
+        detail::WindowAccess::attachWindowAlpha(target,
+            [w](float alpha, float durationSeconds) -> bool {
+                return w->setWindowAlpha(alpha, durationSeconds);
             });
         detail::WindowAccess::attachDialogs(target,
             [&,w](FileDialogOptions options, FileDialogCompletion completion) {
@@ -1201,6 +1473,14 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 auto& w = *it->second;
                 glXMakeCurrent(dpy,w.win,w.glCtx);
                 w.handle(ev);
+            } else {
+                for (auto& [wid, wp] : windows) {
+                    if (wp && wp->running && wp->popupWin && wp->popupWin == ev.xany.window) {
+                        glXMakeCurrent(dpy, wp->win, wp->glCtx);
+                        wp->handlePopupEvent(ev);
+                        break;
+                    }
+                }
             }
         }
         for (auto it = windows.begin(); it != windows.end();) {
@@ -1275,6 +1555,13 @@ int runHeadlessSession(PlatformApp& app, float scaleFactor,
         return 1;
     }
     GLXFBConfig fbc = fbcs[0];
+    for (int i = 0; i < fbCount; ++i) {
+        if (XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbcs[i])) {
+            bool isArgb32 = (vi->depth == 32);
+            XFree(vi);
+            if (isArgb32) { fbc = fbcs[i]; break; }
+        }
+    }
     XFree(fbcs);
 
     const int pbAttrs[] = {GLX_PBUFFER_WIDTH, 16, GLX_PBUFFER_HEIGHT, 16, None};
