@@ -1,4 +1,7 @@
 #pragma once
+#ifdef small
+#undef small
+#endif
 #include "timeline.hpp"
 #include "selection.hpp"
 #include "renderer.hpp"
