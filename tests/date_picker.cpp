@@ -102,15 +102,31 @@ int main() {
     DrawList dl;
     ElementContext ctx;
     timePicker.draw(ctx, dl, r, {16, 20, intrinsic.x, intrinsic.y});
-    // Focused segment draws highlight rect; no background/border/focus ring rects
-    assert(dl.uiMainRects.size() == 1);
+    // Focused segment draws highlight rect in main layer (tier 1); no overlay commands
+    assert(dl.uiMainRects.size() == 1 && dl.uiOverlayRects.empty());
     assert(dl.texts.size() >= 4); // "09", ":", "30", " ", "AM"
+    for (const auto& t : dl.texts) assert(t.tier == 1);
+
+    // Overlay mode (for modal sheets / popovers) writes rects to uiOverlayRects and text to tier 2
+    dl.clear();
+    timePicker.overlay = true;
+    timePicker.draw(ctx, dl, r, {16, 20, intrinsic.x, intrinsic.y});
+    assert(dl.uiMainRects.empty() && dl.uiOverlayRects.size() == 1);
+    assert(dl.texts.size() >= 4);
+    for (const auto& t : dl.texts) assert(t.tier == 2);
+
+    // Explicit per-call overlay override can still target main layer
+    dl.clear();
+    timePicker.draw(ctx, dl, r, {16, 20, intrinsic.x, intrinsic.y}, false);
+    assert(dl.uiMainRects.size() == 1 && dl.uiOverlayRects.empty());
+    for (const auto& t : dl.texts) assert(t.tier == 1);
+    timePicker.overlay = false;
 
     // Unfocused borderless pill draws 0 rects, only text
     timePicker.setFocused(false);
     dl.clear();
     timePicker.draw(ctx, dl, r, {16, 20, intrinsic.x, intrinsic.y});
-    assert(dl.uiMainRects.empty());
+    assert(dl.uiMainRects.empty() && dl.uiOverlayRects.empty());
     assert(dl.texts.size() >= 4);
 
     // Clicking a segment focuses and selects it

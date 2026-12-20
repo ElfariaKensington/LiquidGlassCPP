@@ -703,6 +703,15 @@ struct LinuxWindow {
 };
 }
 
+FileDialogCapabilities queryFileDialogCapabilities() {
+    GError* err = nullptr;
+    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (err) g_error_free(err);
+    bool hasPortal = bus && linuxBusHasOwner(bus, "org.freedesktop.portal.Desktop");
+    if (bus) g_object_unref(bus);
+    return {hasPortal, hasPortal, false, hasPortal};
+}
+
 SystemPreferences querySystemPreferences() {
     LinuxDesktopSettings desktop;
     return desktop.preferences();
@@ -813,8 +822,8 @@ void removeDesktopNotification(const std::string& id) {
 }
 
 DeviceAuthCapabilities queryDeviceAuthCapabilities() {
-    bool hasSysBus = linuxSystemBus() != nullptr;
-    return {false, hasSysBus, false, ""};
+    bool hasPolkit = linuxBusHasOwner(linuxSystemBus(), "org.freedesktop.PolicyKit1");
+    return {false, hasPolkit, false, ""};
 }
 
 ShareCapabilities queryShareCapabilities() {

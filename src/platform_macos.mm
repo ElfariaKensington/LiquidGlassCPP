@@ -935,8 +935,10 @@ static MacLifecycleState& macLifecycle() {
         if (!options.suggestedName.empty()) panel.nameFieldStringValue = string(options.suggestedName) ?: @"";
     } else {
         NSOpenPanel* open = [NSOpenPanel openPanel];
-        open.canChooseFiles = options.mode == lg::FileDialogMode::OpenFiles;
-        open.canChooseDirectories = options.mode == lg::FileDialogMode::OpenFolders;
+        open.canChooseFiles = options.mode == lg::FileDialogMode::OpenFiles ||
+                              options.mode == lg::FileDialogMode::OpenFilesAndFolders;
+        open.canChooseDirectories = options.mode == lg::FileDialogMode::OpenFolders ||
+                                    options.mode == lg::FileDialogMode::OpenFilesAndFolders;
         open.allowsMultipleSelection = options.multiple;
         panel = open;
     }
@@ -955,6 +957,15 @@ static MacLifecycleState& macLifecycle() {
             if (type && ![types containsObject:type]) [types addObject:type];
         }
         if (types.count) panel.allowedContentTypes = types;
+    }
+    if ([panel isKindOfClass:NSOpenPanel.class]) {
+        NSOpenPanel* open = (NSOpenPanel*)panel;
+        // Set after allowedContentTypes because AppKit can reset canChooseDirectories when content types change.
+        open.canChooseFiles = options.mode == lg::FileDialogMode::OpenFiles ||
+                              options.mode == lg::FileDialogMode::OpenFilesAndFolders;
+        open.canChooseDirectories = options.mode == lg::FileDialogMode::OpenFolders ||
+                                    options.mode == lg::FileDialogMode::OpenFilesAndFolders;
+        open.allowsMultipleSelection = options.multiple;
     }
     self.filePanel = panel;
     __weak LiquidGlassHostDelegate* weakSelf = self;
@@ -1516,6 +1527,10 @@ void setClipboardText(const std::string& text) {
         NSString* s = [NSString stringWithUTF8String:text.c_str()];
         if (s) [pb setString:s forType:NSPasteboardTypeString];
     }
+}
+
+FileDialogCapabilities queryFileDialogCapabilities() {
+    return {true, true, true, true};
 }
 
 SystemPreferences querySystemPreferences() {

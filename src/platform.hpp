@@ -85,8 +85,15 @@ std::string getClipboardText();
 void setClipboardText(const std::string& text);
 
 // Native desktop services. Paths are full local filesystem paths in UTF-8.
-enum class FileDialogMode { OpenFiles, OpenFolders, SaveFile };
+enum class FileDialogMode { OpenFiles, OpenFolders, OpenFilesAndFolders, SaveFile };
 enum class FileDialogStatus { Accepted, Cancelled, Unavailable, Failed };
+struct FileDialogCapabilities {
+    bool openFiles = false;
+    bool openFolders = false;
+    bool openFilesAndFolders = false;
+    bool saveFile = false;
+};
+FileDialogCapabilities queryFileDialogCapabilities();
 struct FileTypeFilter {
     std::string label;
     std::vector<std::string> extensions; // e.g. "html", "png" (without leading dot)
