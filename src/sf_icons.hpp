@@ -152,8 +152,8 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
     }
     if (name == "gearshape.2") {
         float big = .65f * evalSymbolSDF("gearshape", (x+.24f)/.65f, (y+.22f)/.65f);
-        float small = .48f * evalSymbolSDF("gearshape", (x-.37f)/.48f, (y-.34f)/.48f);
-        return std::min(big, small);
+        float minorGear = .48f * evalSymbolSDF("gearshape", (x-.37f)/.48f, (y-.34f)/.48f);
+        return std::min(big, minorGear);
     }
     if (name == "lock") {
         float body = std::fabs(sdBox(x,y,0,.23f,.56f,.43f,.13f))-.065f;
