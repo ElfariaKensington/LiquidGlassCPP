@@ -128,9 +128,9 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
                                                c.custom->globalGlass.hdrRestingRimStrength);
     if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
-        glass.hdrRestingExposure = 1.34f;
-        glass.hdrRestingRimStrength = c.darkMode ? .25f : .96f;
-        glass.hdrMaxHeadroom = std::max(glass.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.135f));
+        glass.hdrRestingExposure = 1.24f;
+        glass.hdrRestingRimStrength = c.darkMode ? .16f : .68f;
+        glass.hdrMaxHeadroom = std::max(glass.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.095f));
     }
     applyGlassOverride(glass, glassStyle);
     if (!interactive) glass.hoverAmount = glass.pressAmount = 0;

@@ -655,18 +655,18 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         float botDir = max(0.0, n.y);
         float topDir = max(0.0, -n.y);
         float rimMask = selectedTab
-            ? crispRim * (0.92 * topDir + 1.00 * botDir + 0.24 * (1.0 - abs(n.y)))
-            : crispRim * (0.28 * topDir + 1.00 * botDir + 0.14 * (1.0 - abs(n.y)));
+            ? crispRim * (0.62 * topDir + 0.85 * botDir)
+            : crispRim * (0.14 * topDir + 0.85 * botDir);
         float botBevel = selectedTab
-            ? exp(-distIn / 3.4) * (0.28 * topDir * topDir + 0.36 * botDir * botDir)
-            : exp(-distIn / 3.2) * (botDir * botDir) * 0.32;
+            ? exp(-distIn / 2.4) * (0.16 * topDir * topDir + 0.24 * botDir * botDir)
+            : exp(-distIn / 2.2) * (botDir * botDir) * 0.22;
         float lowerBody = 0.0;
         if (controlPill && !dark && shapeCount == 1u) {
             float h = max(1.0, shapes[0].hy * 2.0);
             float yNorm = clamp((pt.y - (shapes[0].cy - shapes[0].hy)) / h, 0.0, 1.0);
             lowerBody = selectedTab
-                ? smoothstep(0.10, 0.42, abs(yNorm - 0.5)) * (1.0 - n.x * n.x * 0.55) * 0.22
-                : smoothstep(0.45, 0.85, yNorm) * (1.0 - n.x * n.x * 0.65) * 0.14;
+                ? smoothstep(0.24, 0.46, abs(yNorm - 0.5)) * (1.0 - n.x * n.x * 0.75) * 0.10
+                : smoothstep(0.72, 0.96, yNorm) * (1.0 - n.x * n.x * 0.80) * 0.08;
         }
         float emission = max(0.0, ceiling - 1.0) * (rimMask + botBevel + lowerBody) * strength;
         glassCol += min(emission.xxx, max(float3(0.0,0.0,0.0), ceiling.xxx - glassCol));

@@ -249,10 +249,10 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
                                                c.custom->globalGlass.hdrRestingRimStrength);
     if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
-        tab.hdrRestingExposure = 1.34f;
-        tab.hdrRestingRimStrength = dark ? .28f : .92f;
-        tab.hdrRestingSheenOpacity = dark ? .015f : .10f;
-        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.135f));
+        tab.hdrRestingExposure = 1.24f;
+        tab.hdrRestingRimStrength = dark ? .18f : .72f;
+        tab.hdrRestingSheenOpacity = dark ? .01f : .025f;
+        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.105f));
     }
     if (c.custom) applyGlassOverride(tab, c.custom->globalGlass);
     return tab;
