@@ -580,7 +580,7 @@ public:
                                         config.bordered ? 1.0f : 0.0f));
         }
 
-        if (config.showFocusRing && state_.focused && state_.enabled) {
+        if (ctx.showButtonFocusRings && config.showFocusRing && state_.focused && state_.enabled) {
             Rect ringRect{frame.x - 1.5f, frame.y - 1.5f, frame.w + 3.0f, frame.h + 3.0f};
             Vec4 ringCol = config.focusRingColor.value_or(Vec4{0.0f, 0.48f, 1.0f, 0.65f});
             rects.push_back(makeRectCmd(ctx, ringRect, config.cornerRadius + 1.5f,

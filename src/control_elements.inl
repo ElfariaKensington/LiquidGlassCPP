@@ -311,6 +311,7 @@ class GlassButton {
         if (transparent || r.w <= 0 || r.h <= 0) return;
         auto state = state_;
         if (!ctx.windowActive) state.focused = state.pressed = false;
+        state.focused &= ctx.showButtonFocusRings;
         bool active = state.enabled && ctx.windowActive;
         Vec2 offset = interaction_.effectiveOffset(active, interactiveMotion);
         float scale = interaction_.effectiveScale(active, interactiveMotion);

@@ -66,7 +66,8 @@ template<class D, class T, class Config> class ValueControl {
     }
     void finish(const ElementContext& c, DrawList& out, Rect r) const {
         if (drawLabel) drawLabel(c, out, r, state());
-        if (showsFocusRing && state_.focused && c.windowActive) drawFocusRing(c, out, r.inset(-2));
+        if (c.showButtonFocusRings && showsFocusRing && state_.focused && c.windowActive)
+            drawFocusRing(c, out, r.inset(-2));
     }
     void knob(const ElementContext& c, DrawList& out, Rect track, float x, float w, float h,
               Vec4 color, bool wobble, bool vertical = false) const {
@@ -84,7 +85,7 @@ template<class D, class T, class Config> class ValueControl {
             float sy = 1 / std::sqrt(sx);
             if (vertical) std::swap(sx, sy);
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
-                                    state_.focused, 1, sx, sy);
+                                    c.showButtonFocusRings && state_.focused, 1, sx, sy);
             applyGlassOverride(cmd, style, variant == GlassVariant::LensKnob && c.windowActive);
             cmd.refractionAmount *= t;
             cmd.dispersion *= t;
@@ -454,6 +455,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     }
     void paintThumb(const ElementContext& c, DrawList& out, Rect slot, ControlState s) const {
         if (slot.w <= 0) return;
+        s.focused &= c.showButtonFocusRings;
         Rect thumb = scaled(slot.inset(std::min({2.f, slot.w / 4, slot.h / 4})));
         if (drawThumb) drawThumb(c, out, thumb, s);
         else if (config.useGlassThumb) {
@@ -547,7 +549,8 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
             s.focused &= i == value();
             if (trackingMode != TrackingMode::SelectOne) {
                 if (s.selected) paintThumb(c, out, slot, s);
-                if (showsFocusRing && s.focused && c.windowActive) drawFocusRing(c, out, slot.inset(1));
+                if (c.showButtonFocusRings && showsFocusRing && s.focused && c.windowActive)
+                    drawFocusRing(c, out, slot.inset(1));
             }
             if (drawSegment) drawSegment(c, out, slot, s, i);
             else {

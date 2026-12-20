@@ -43,6 +43,7 @@ struct ElementContext {
     float hdrRestingRimStrength = .14f;
     float hdrRestingSheenOpacity = 0.0f;
     bool pointerDown = false;
+    bool showButtonFocusRings = true;
     const AppCustomization* custom = nullptr;
     bool blackBackdrop = false; // Dark toolbar over black content instead of the window gray.
 
@@ -332,7 +333,7 @@ inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect&
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
     rects.push_back(makeRectCmd(ctx, r, cornerRadius, bg, cfg ? cfg->borderColor.value_or(Vec4{}) : Vec4{},
                                 cfg ? std::max(0.f, cfg->borderWidth) : 0.f, {}, 0, 0, clip));
-    if (state.enabled && state.focused)
+    if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, r.inset(-2), cornerRadius + 2, {}, themeFor(ctx).focusRing,
                                     2, {}, 0, 0, clip));
     if (!label.empty())
@@ -1345,7 +1346,7 @@ inline void drawChoice(const ElementContext& ctx, DrawList& out, const ThemeColo
     else if (state.pressed) fill = lerp4(fill, on ? tc.accentBlueClicked : tc.borderedClicked, .45f);
     float radius = radio ? size * .5f : resolveCornerRadius(style.checkboxRadius, size);
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
-    if (state.enabled && state.focused)
+    if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, box.inset(-2), radius + 2, {}, tc.focusRing, 2, {}, 0, 0, clip));
     rects.push_back(makeRectCmd(ctx, box, radius, fill, on ? Vec4{} : style.borderColor.value_or(tc.fieldBorder),
                                on ? 0.f : 1.f, {}, 0, 0, clip));
