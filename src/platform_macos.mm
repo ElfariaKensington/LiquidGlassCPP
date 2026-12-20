@@ -4,6 +4,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <LocalAuthenticationEmbeddedUI/LocalAuthenticationEmbeddedUI.h>
+#import <OpenDirectory/OpenDirectory.h>
 
 #include "platform_macos.hpp"
 #include <algorithm>
@@ -861,8 +862,100 @@ static MacLifecycleState& macLifecycle() {
 @property (nonatomic) lg::PlatformApp* app;
 @end
 
+struct MacPasswordVerifyJob {
+    std::atomic<bool> cancelled{false};
+    lg::DeviceAuthCompletion completion;
+};
+
+static std::string macCurrentUserDisplayName() {
+    @autoreleasepool {
+        NSString* full = [NSFullUserName() stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (full && full.length > 0 && full.UTF8String) return std::string(full.UTF8String);
+        NSString* shortName = NSUserName();
+        return (shortName && shortName.UTF8String) ? std::string(shortName.UTF8String) : std::string{};
+    }
+}
+
+static bool macCanVerifyCurrentUserPassword() {
+    @autoreleasepool {
+        NSString* userName = NSUserName();
+        if (!userName || userName.length == 0) return false;
+        NSError* err = nil;
+        ODNode* node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:&err];
+        if (!node || err) return false;
+        ODRecord* record = [node recordWithRecordType:kODRecordTypeUsers name:userName attributes:nil error:&err];
+        return record != nil && err == nil;
+    }
+}
+
+static lg::DeviceAuthResult macVerifyCurrentUserPasswordSync(std::string& password) {
+    if (password.empty()) {
+        return {lg::DeviceAuthStatus::Failed, "Password is empty"};
+    }
+    @autoreleasepool {
+        NSString* pw = [[NSString alloc] initWithBytes:password.data()
+                                                length:password.size()
+                                              encoding:NSUTF8StringEncoding];
+        lg::detail::secureZeroString(password);
+        if (!pw || pw.length == 0) {
+            return {lg::DeviceAuthStatus::Failed, "Invalid password encoding"};
+        }
+        NSString* userName = NSUserName();
+        if (!userName || userName.length == 0) {
+            return {lg::DeviceAuthStatus::Unavailable, "Current user identity unavailable"};
+        }
+        NSError* err = nil;
+        ODNode* node = [ODNode nodeWithSession:[ODSession defaultSession] type:kODNodeTypeLocalNodes error:&err];
+        if (!node || err) {
+            std::string msg = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+                                  ? std::string(err.localizedDescription.UTF8String)
+                                  : "OpenDirectory local node unavailable";
+            return {lg::DeviceAuthStatus::Unavailable, std::move(msg)};
+        }
+        ODRecord* record = [node recordWithRecordType:kODRecordTypeUsers name:userName attributes:nil error:&err];
+        if (!record || err) {
+            std::string msg = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+                                  ? std::string(err.localizedDescription.UTF8String)
+                                  : "Current user directory record unavailable";
+            return {lg::DeviceAuthStatus::Unavailable, std::move(msg)};
+        }
+        BOOL ok = [record verifyPassword:pw error:&err];
+        if (ok && !err) {
+            return {lg::DeviceAuthStatus::Matched, {}};
+        }
+        std::string msg = (err && err.localizedDescription && err.localizedDescription.UTF8String)
+                              ? std::string(err.localizedDescription.UTF8String)
+                              : "Incorrect password";
+        return {lg::DeviceAuthStatus::Failed, std::move(msg)};
+    }
+}
+
+static void ensureMacSystemSessionObservers() {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter* ws = NSWorkspace.sharedWorkspace.notificationCenter;
+        NSDistributedNotificationCenter* dist = NSDistributedNotificationCenter.defaultCenter;
+        auto observe = [](NSNotificationCenter* center, NSNotificationName name, lg::SystemSessionEvent ev) {
+            [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification*) {
+                lg::detail::WindowAccess::dispatchSystemSessionEvent(ev);
+            }];
+        };
+        observe(ws, NSWorkspaceWillSleepNotification, lg::SystemSessionEvent::WillSleep);
+        observe(ws, NSWorkspaceDidWakeNotification, lg::SystemSessionEvent::DidWake);
+        observe(ws, NSWorkspaceScreensDidSleepNotification, lg::SystemSessionEvent::DisplaysDidSleep);
+        observe(ws, NSWorkspaceScreensDidWakeNotification, lg::SystemSessionEvent::DisplaysDidWake);
+        observe(ws, NSWorkspaceSessionDidResignActiveNotification, lg::SystemSessionEvent::SessionResigned);
+        observe(ws, NSWorkspaceSessionDidBecomeActiveNotification, lg::SystemSessionEvent::SessionActivated);
+        observe(dist, @"com.apple.screenIsLocked", lg::SystemSessionEvent::ScreenLocked);
+        observe(dist, @"com.apple.screenIsUnlocked", lg::SystemSessionEvent::ScreenUnlocked);
+        observe(dist, @"com.apple.screensaver.didstart", lg::SystemSessionEvent::ScreenSaverStarted);
+        observe(dist, @"com.apple.screensaver.didstop", lg::SystemSessionEvent::ScreenSaverStopped);
+    });
+}
+
 @implementation LiquidGlassHostDelegate {
     std::shared_ptr<lg::PlatformApp> _retainedApp;
+    std::shared_ptr<MacPasswordVerifyJob> _passwordJob;
     lg::MetalRenderer _renderer;
     lg::DrawList _drawList, _popupList;
     std::chrono::steady_clock::time_point _lastTime;
@@ -1122,13 +1215,16 @@ static MacLifecycleState& macLifecycle() {
                     [host.activeAuthContext invalidate];
                 }
                 ctx = [[LAContext alloc] init];
+                ctx.touchIDAuthenticationAllowableReuseDuration = 0;
                 if (!req.cancelTitle.empty()) ctx.localizedCancelTitle = nsStringUtf8(req.cancelTitle);
                 host.activeAuthContext = ctx;
             } else {
                 if (!host.embeddedAuthContext) {
                     host.embeddedAuthContext = [[LAContext alloc] init];
+                    host.embeddedAuthContext.touchIDAuthenticationAllowableReuseDuration = 0;
                 }
                 ctx = host.embeddedAuthContext;
+                ctx.touchIDAuthenticationAllowableReuseDuration = 0;
                 if (!req.fallbackTitle.empty()) ctx.localizedFallbackTitle = nsStringUtf8(req.fallbackTitle);
                 if (!req.cancelTitle.empty()) ctx.localizedCancelTitle = nsStringUtf8(req.cancelTitle);
                 host.activeAuthContext = ctx;
@@ -1228,6 +1324,7 @@ static MacLifecycleState& macLifecycle() {
             if (!lg::queryDeviceAuthCapabilities().biometricsOrCompanion) return false;
             if (!host.embeddedAuthContext || !host.embeddedAuthView) {
                 LAContext* ctx = [[LAContext alloc] init];
+                ctx.touchIDAuthenticationAllowableReuseDuration = 0;
                 ctx.localizedFallbackTitle = @"Use Password…";
                 LAAuthenticationView* authView = [[LAAuthenticationView alloc] initWithContext:ctx controlSize:NSControlSizeRegular];
                 host.embeddedAuthContext = ctx;
@@ -1236,6 +1333,52 @@ static MacLifecycleState& macLifecycle() {
             }
             host.embeddedAuthView.frame = NSMakeRect(boundsPt->x, boundsPt->y, boundsPt->w, boundsPt->h);
             return true;
+        });
+    ensureMacSystemSessionObservers();
+    lg::detail::WindowAccess::registerSessionApp(self.app);
+    lg::detail::WindowAccess::attachPasswordVerification(*self.app,
+        [weakHost](std::string password, lg::DeviceAuthCompletion completion) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.window) {
+                lg::detail::secureZeroString(password);
+                return false;
+            }
+            if (host->_passwordJob) {
+                host->_passwordJob->cancelled.store(true);
+                host->_passwordJob.reset();
+            }
+            auto job = std::make_shared<MacPasswordVerifyJob>();
+            job->completion = std::move(completion);
+            host->_passwordJob = job;
+            auto pwBuf = std::make_shared<std::string>(std::move(password));
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                lg::DeviceAuthResult res;
+                if (job->cancelled.load()) {
+                    lg::detail::secureZeroString(*pwBuf);
+                    return;
+                }
+                res = macVerifyCurrentUserPasswordSync(*pwBuf);
+                lg::detail::secureZeroString(*pwBuf);
+                if (job->cancelled.load()) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (job->cancelled.load()) return;
+                    LiquidGlassHostDelegate* strongHost = weakHost;
+                    if (strongHost && strongHost->_passwordJob == job) {
+                        strongHost->_passwordJob.reset();
+                    }
+                    auto done = std::exchange(job->completion, {});
+                    if (done) done(std::move(res));
+                });
+            });
+            return true;
+        },
+        [weakHost] {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host->_passwordJob) return;
+            auto job = std::exchange(host->_passwordJob, {});
+            job->cancelled.store(true);
+            auto done = std::exchange(job->completion, {});
+            if (done) done({lg::DeviceAuthStatus::Cancelled, "Password verification cancelled"});
         });
     lg::detail::WindowAccess::attachSharing(*self.app,
         [weakHost](lg::ShareRequest req, lg::ShareCompletion completion) -> bool {
@@ -1749,8 +1892,29 @@ DeviceAuthCapabilities queryDeviceAuthCapabilities() {
         LAContext* ownerCtx = [[LAContext alloc] init];
         err = nil;
         caps.deviceOwnerAuth = [ownerCtx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err] ? true : false;
+        caps.inlinePasswordVerification = macCanVerifyCurrentUserPassword();
+        caps.currentUserDisplayName = macCurrentUserDisplayName();
         return caps;
     }
+}
+
+SystemSessionCapabilities querySystemSessionCapabilities() {
+    return {true, true, true};
+}
+
+uint64_t addSystemSessionListener(SystemSessionHandler handler) {
+    ensureMacSystemSessionObservers();
+    return detail::WindowAccess::addSystemSessionListenerInternal(std::move(handler));
+}
+
+void removeSystemSessionListener(uint64_t listenerId) {
+    detail::WindowAccess::removeSystemSessionListenerInternal(listenerId);
+}
+
+namespace detail {
+DeviceAuthResult verifyCurrentUserPasswordDirect(std::string password) {
+    return macVerifyCurrentUserPasswordSync(password);
+}
 }
 
 ShareCapabilities queryShareCapabilities() {

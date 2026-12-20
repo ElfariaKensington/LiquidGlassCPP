@@ -38,6 +38,7 @@ if(APPLE)
         "-framework UserNotifications"
         "-framework LocalAuthentication"
         "-framework LocalAuthenticationEmbeddedUI"
+        "-framework OpenDirectory"
     )
 elseif(WIN32)
     if(MSVC)
@@ -46,7 +47,7 @@ elseif(WIN32)
     else()
         target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     endif()
-    target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32 shell32 uuid)
+    target_link_libraries(LiquidGlass PUBLIC d3d11 dxgi d3dcompiler dwrite dwmapi gdi32 user32 windowscodecs ole32 shell32 uuid advapi32)
 elseif(UNIX)
     find_package(X11 REQUIRED)
     if(TARGET X11::Xi)

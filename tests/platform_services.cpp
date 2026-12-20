@@ -1,10 +1,17 @@
 #include "elements.hpp"
 #include <cassert>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 using namespace lg;
 
 struct Host : PlatformApp {
     WindowConfig config;
     int changes = 0, closes = 0, headroomChanges = 0;
+    std::vector<SystemSessionEvent> sessionEvents;
     const WindowConfig& windowConfig() const override { return config; }
     void setViewport(float,float) override {}
     void setWindowActionCallback(std::function<void(int)>) override {}
@@ -17,6 +24,7 @@ struct Host : PlatformApp {
         ++changes;
     }
     void onDisplayHeadroomChanged(float value) override { assert(value == displayHeadroom()); ++headroomChanges; }
+    void onSystemSessionEvent(SystemSessionEvent ev) override { sessionEvents.push_back(ev); }
     void onWindowClosed() override { ++closes; }
 };
 
@@ -224,10 +232,46 @@ int main() {
     assert(!notifCaps.supported);
 #endif
 
-    // Device-owner authentication lifecycle & cancellation
+    // Device-owner authentication contract, lifecycle, and cancellation
     auto authCaps = queryDeviceAuthCapabilities();
-    (void)authCaps;
+#ifdef __linux__
+    // PolicyKit must never be advertised as fresh device-owner authentication.
+    assert(!authCaps.biometricsOrCompanion && !authCaps.deviceOwnerAuth && !authCaps.embeddedViewSupported);
+#elif defined(__APPLE__) || defined(_WIN32)
+    assert(!authCaps.currentUserDisplayName.empty());
+#endif
+    // Real OS-backed current-user password verification must never match empty or bogus passwords.
+    auto emptyPwRes = detail::verifyCurrentUserPasswordDirect("");
+    assert(emptyPwRes.status == DeviceAuthStatus::Failed);
+    auto bogusPwRes = detail::verifyCurrentUserPasswordDirect("lg-invalid-password-9f7e3c21-never-match");
+    assert(bogusPwRes.status == DeviceAuthStatus::Failed || bogusPwRes.status == DeviceAuthStatus::Unavailable);
+#ifdef _WIN32
+    // Verify Windows wrong-user SID gate rejects non-current SIDs and accepts only the current process user SID.
+    {
+        BYTE worldSid[SECURITY_MAX_SID_SIZE]{};
+        DWORD sidSize = sizeof(worldSid);
+        assert(CreateWellKnownSid(WinWorldSid, nullptr, worldSid, &sidSize));
+        assert(!detail::verifyWindowsSidMatchesCurrentUser(worldSid));
+        assert(!detail::verifyWindowsSidMatchesCurrentUser(nullptr));
+        HANDLE tok = nullptr;
+        assert(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
+        DWORD needed = 0;
+        GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+        std::vector<BYTE> tokBuf(needed);
+        assert(GetTokenInformation(tok, TokenUser, tokBuf.data(), needed, &needed));
+        auto* tu = reinterpret_cast<TOKEN_USER*>(tokBuf.data());
+        assert(detail::verifyWindowsSidMatchesCurrentUser(tu->User.Sid));
+        CloseHandle(tok);
+    }
+#endif
+    {
+        std::string secret = "temporary-secret";
+        detail::secureZeroString(secret);
+        assert(secret.empty());
+    }
+
     assert(!app.requestDeviceAuth({"Unlock"}, [](DeviceAuthResult) {}));
+    assert(!app.verifyCurrentUserPassword("unattached", [](DeviceAuthResult) {}));
     DeviceAuthCompletion authNative;
     int authCancels = 0, authCompleted = 0, embeddedCalls = 0;
     DeviceAuthStatus lastAuthStatus = DeviceAuthStatus::Unavailable;
@@ -240,6 +284,16 @@ int main() {
         },
         [&] { ++authCancels; if (authNative) authNative({DeviceAuthStatus::Cancelled, {}}); },
         [&](std::optional<Rect> r) { ++embeddedCalls; lastEmbeddedRect = r; return true; });
+    DeviceAuthCompletion pwNative;
+    int pwCancels = 0, pwCompleted = 0;
+    DeviceAuthStatus lastPwStatus = DeviceAuthStatus::Unavailable;
+    detail::WindowAccess::attachPasswordVerification(app,
+        [&](std::string pw, DeviceAuthCompletion cb) {
+            detail::secureZeroString(pw);
+            pwNative = std::move(cb);
+            return true;
+        },
+        [&] { ++pwCancels; if (pwNative) pwNative({DeviceAuthStatus::Cancelled, {}}); });
     assert(app.setEmbeddedAuthView(Rect{20, 30, 48, 48}) && embeddedCalls == 1 && lastEmbeddedRect && lastEmbeddedRect->w == 48);
     assert(app.requestDeviceAuth({"Unlock Private Browsing", false, "Use Password…", "Cancel"},
         [&](DeviceAuthResult r) { ++authCompleted; lastAuthStatus = r.status; }));
@@ -252,6 +306,47 @@ int main() {
         [&](DeviceAuthResult r) { ++authCompleted; lastAuthStatus = r.status; }));
     assert(app.cancelDeviceAuth() && authCancels == 1 && authCompleted == 2 && lastAuthStatus == DeviceAuthStatus::Cancelled);
     assert(app.requestDeviceAuth({"Unlock Private Browsing"}, [&](DeviceAuthResult) { ++authCompleted; }));
+
+    // Inline current-user password verification lifecycle, overlap, and cancellation
+    assert(app.verifyCurrentUserPassword("wrong-attempt", [&](DeviceAuthResult r) { ++pwCompleted; lastPwStatus = r.status; }));
+    assert(app.passwordVerificationPending());
+    assert(!app.verifyCurrentUserPassword("overlap", [](DeviceAuthResult) {}));
+    pwNative({DeviceAuthStatus::Failed, "Incorrect password"});
+    pwNative({DeviceAuthStatus::Matched, {}}); // duplicate ignored
+    assert(pwCompleted == 1 && lastPwStatus == DeviceAuthStatus::Failed && !app.passwordVerificationPending());
+    assert(app.verifyCurrentUserPassword("cancel-me", [&](DeviceAuthResult r) { ++pwCompleted; lastPwStatus = r.status; }));
+    assert(app.cancelPasswordVerification() && pwCancels == 1 && pwCompleted == 2 && lastPwStatus == DeviceAuthStatus::Cancelled);
+    assert(app.verifyCurrentUserPassword("detach-me", [&](DeviceAuthResult) { ++pwCompleted; }));
+
+    // Platform session lock, sleep, and resume notifications
+    auto sessionCaps = querySystemSessionCapabilities();
+#ifdef __APPLE__
+    assert(sessionCaps.screenLockEvents && sessionCaps.sleepWakeEvents && sessionCaps.sessionSwitchEvents);
+#elif defined(_WIN32)
+    assert(sessionCaps.sleepWakeEvents);
+#else
+    (void)sessionCaps;
+#endif
+    detail::WindowAccess::registerSessionApp(&app);
+    std::vector<SystemSessionEvent> globalEvents;
+    uint64_t selfRemovingId = 0;
+    uint64_t listenerId = addSystemSessionListener([&](SystemSessionEvent ev) {
+        globalEvents.push_back(ev);
+    });
+    selfRemovingId = addSystemSessionListener([&](SystemSessionEvent) {
+        removeSystemSessionListener(selfRemovingId);
+    });
+    assert(listenerId != 0 && selfRemovingId != 0 && listenerId != selfRemovingId);
+    detail::WindowAccess::dispatchSystemSessionEvent(SystemSessionEvent::ScreenLocked);
+    detail::WindowAccess::dispatchSystemSessionEvent(SystemSessionEvent::WillSleep);
+    detail::WindowAccess::dispatchSystemSessionEvent(SystemSessionEvent::DidWake);
+    detail::WindowAccess::dispatchSystemSessionEvent(SystemSessionEvent::ScreenUnlocked);
+    assert(globalEvents.size() == 4 && globalEvents[0] == SystemSessionEvent::ScreenLocked &&
+           globalEvents[1] == SystemSessionEvent::WillSleep &&
+           globalEvents[2] == SystemSessionEvent::DidWake &&
+           globalEvents[3] == SystemSessionEvent::ScreenUnlocked);
+    assert(app.sessionEvents == globalEvents);
+    removeSystemSessionListener(listenerId);
 
     // Native share presenter
     auto shareCaps = queryShareCapabilities();
@@ -276,10 +371,14 @@ int main() {
     assert(shareCalls == 1 && capturedShare.items.size() == 1 && capturedShare.preferredEdge == SharePreferredEdge::MinY);
     assert(shareRes.status == ShareStatus::Shared && shareRes.serviceName == "AirDrop");
 
-    // Detach cancels pending auth and clears embedded view & sharing
+    // Detach cancels pending auth & password verification and unregisters session callbacks
     detail::WindowAccess::detach(app);
     assert(authCancels == 2 && !app.deviceAuthPending() && !lastEmbeddedRect.has_value());
+    assert(pwCancels == 2 && !app.passwordVerificationPending());
     assert(!app.showSharePicker({{{ShareItemKind::Text, "hi", ""}}, {0, 0, 10, 10}, SharePreferredEdge::MaxY}));
+    size_t prevSessionCount = app.sessionEvents.size();
+    detail::WindowAccess::dispatchSystemSessionEvent(SystemSessionEvent::SessionResigned);
+    assert(app.sessionEvents.size() == prevSessionCount);
 
     // Native accessibility integration & secure-entry value redaction invariant
     auto a11yCaps = queryAccessibilityCapabilities();
