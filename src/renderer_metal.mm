@@ -489,7 +489,7 @@ struct MetalRenderer::Impl {
             if (tc.align == 1) x0 -= wPt * 0.5f;
             else if (tc.align == 2) x0 -= wPt;
             float y0 = tc.y - hPt * 0.5f;
-            if (std::fabs(ds - 1.0f) < 0.001f) {
+            if (tc.snapToPixels && std::fabs(ds - 1.0f) < 0.001f) {
                 x0 = std::round(x0 * scale) / scale;
                 y0 = std::round(y0 * scale) / scale;
             }
@@ -843,8 +843,13 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
         impl_->scale = nextScale;
         impl_->atlas = &sharedMetalState().atlasForScale(impl_->scale);
     }
-    impl_->layer.drawableSize = CGSizeMake(pixelW, pixelH);
-    impl_->rebuildTargets(pixelW, pixelH);
+    pixelW = std::max(2, pixelW);
+    pixelH = std::max(2, pixelH);
+    const CGSize size = CGSizeMake(pixelW, pixelH);
+    if (!CGSizeEqualToSize(impl_->layer.drawableSize, size))
+        impl_->layer.drawableSize = size;
+    if (!impl_->sceneTex || impl_->pixelW != pixelW || impl_->pixelH != pixelH)
+        impl_->rebuildTargets(pixelW, pixelH);
 }
 
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
@@ -1037,8 +1042,20 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             id<MTLTexture> srcTex = impl_->sceneTex;
             for (size_t li = 0; li < mainLayers.size(); ++li) {
                 bool isLast = (li + 1 == mainLayers.size());
-                impl_->runBlurPyramid(cb, srcTex, impl_->sceneBlur);
+                detail::ToolbarFrost frost(mainLayers[li]);
+                if (!mainLayers[li].empty()) impl_->runBlurPyramid(cb, srcTex, impl_->sceneBlur);
                 id<MTLTexture> dstTex = (srcTex == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex;
+                // The third full-size target is idle until this layer is complete.
+                id<MTLTexture> scratch = srcTex == impl_->sceneTex ? impl_->chromeSceneTex : impl_->sceneTex;
+                if (!frost.horizontal.empty()) {
+                    MTLRenderPassDescriptor* pre = [MTLRenderPassDescriptor renderPassDescriptor];
+                    pre.colorAttachments[0].texture = scratch;
+                    pre.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    pre.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    auto blur = [cb renderCommandEncoderWithDescriptor:pre];
+                    impl_->drawGlassCulled(blur, frost.horizontal, srcTex, srcTex, srcTex);
+                    [blur endEncoding];
+                }
 
                 MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
                 rp.colorAttachments[0].texture = dstTex;
@@ -1051,6 +1068,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
                 impl_->drawGlassCulled(enc, mainLayers[li], srcTex, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
+                impl_->drawGlassCulled(enc, frost.vertical, srcTex, scratch, srcTex);
                 if (isLast) {
                     impl_->drawLayer(enc, list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                     impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
@@ -1130,16 +1148,29 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 if (*cbFn) (*cbFn)(ok);
             }];
         }
-        [cb presentDrawable:drawable];
-        [cb commit];
+        const bool needsCapture = !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
+        if (needsCapture) {
+            // Read the FP16 scene before giving the drawable to the compositor.
+            // Presentation can change the values used for SDR/HDR measurements.
+            [cb commit];
+        } else if (impl_->layer.presentsWithTransaction) {
+            // Present within the transaction that also changed the window
+            // geometry. Presenting via the command buffer is asynchronous.
+            [cb commit];
+            [cb waitUntilScheduled];
+            [drawable present];
+        } else {
+            [cb presentDrawable:drawable];
+            [cb commit];
+        }
 
-        bool needsCapture = !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
         if (waitForCompletion || needsCapture) {
             [cb waitUntilCompleted];
             bool ok = (cb.status == MTLCommandBufferStatusCompleted);
             if (needsCapture) {
                 auto path = std::exchange(impl_->pendingCapturePath, {});
-                auto stats = impl_->captureTexture(drawable.texture, path);
+                auto stats = ok ? impl_->captureTexture(drawable.texture, path) : HDRFrameStats{};
+                if (ok) [drawable present];
                 auto complete = std::exchange(impl_->pendingHDRCompletion, {});
                 if (complete) complete(stats);
             }

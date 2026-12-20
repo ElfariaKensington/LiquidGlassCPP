@@ -299,6 +299,15 @@ class ContextMenu {
         moved_ = false;
         pressOrigin_ = point;
     }
+    void setPopoverAnchor(Vec2 anchor, float vpW, float vpH) {
+        if (!anchored() || vpW <= 0 || vpH <= 0) return;
+        viewport_ = {vpW, vpH};
+        anchor_ = anchor;
+        Panel &root = panels_.front();
+        root.frame.x = clampf(anchor.x - root.frame.w * .5f, 0.f, vpW - root.frame.w);
+        root.frame.y = std::clamp(anchor.y + 11.f, 0.f, vpH);
+        root.frame.h = std::min(panelHeight(root), vpH - root.frame.y);
+    }
     bool anchored() const { return isOpen() && panels_.front().anchored; }
     bool isAnimatingClose() const { return closingPanel_.has_value(); }
 

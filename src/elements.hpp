@@ -48,6 +48,7 @@ struct ElementContext {
     bool blackBackdrop = false; // Dark toolbar over black content instead of the window gray.
 
     float backdropChroma = 0;
+    bool frostedToolbar = false; // The non-refractive Default toolbar only.
 
     // Optional appearance selection for a host-supplied, opaque sRGB
     // background sample. The glass shader still samples the actual scene.
@@ -180,9 +181,13 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
                                 float hoverAmt = 0.0f, float pressAmt = 0.0f,
                                 float focusAmt = 0.0f, float scale = 1.0f,
                                 float sx = 1.0f, float sy = 1.0f) {
-    // Floating menus/popovers/panels keep their Menu material & elevation shadow
-    // even when the host window is temporarily inactive (e.g. auxiliary window or capture).
-    GlassVariant effVar = (ctx.windowActive || variant == GlassVariant::Menu) ? variant : GlassVariant::Inactive;
+    // Glass panels and controls retain their material and elevation when a
+    // window loses focus. Only interaction and HDR response become inactive.
+    const bool retainsMaterial = variant == GlassVariant::Regular ||
+                                 variant == GlassVariant::Menu ||
+                                 variant == GlassVariant::ControlPill ||
+                                 variant == GlassVariant::Tinted;
+    GlassVariant effVar = (ctx.windowActive || retainsMaterial) ? variant : GlassVariant::Inactive;
     GlassOpticalParams p = makeGlassParams(effVar, ctx.darkMode, tint);
     float maxR = std::min(r.w, r.h) * 0.5f;
     float effR = std::clamp(radius, 0.0f, maxR);
@@ -225,9 +230,9 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.tintColor          = p.tintColor;
     cmd.pointerX           = ctx.mouse.x;
     cmd.pointerY           = ctx.mouse.y;
-    cmd.hoverAmount        = hoverAmt;
-    cmd.pressAmount        = pressAmt;
-    cmd.focusAmount        = focusAmt;
+    cmd.hoverAmount        = ctx.windowActive ? hoverAmt : 0.f;
+    cmd.pressAmount        = ctx.windowActive ? pressAmt : 0.f;
+    cmd.focusAmount        = ctx.windowActive ? focusAmt : 0.f;
     cmd.darkMode           = ctx.darkMode ? 1u : 0u;
     cmd.viewportW          = ctx.vpW;
     cmd.viewportH          = ctx.vpH;
@@ -319,7 +324,7 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
 // --- Native Content-Area Push Button (macOS 27 3 Rg: 24pt tall, 6pt corners) ---
 inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect& r,
                            const std::string& label, Vec4 bg, Vec4 textColor,
-                           Vec4 clip = {}, bool overlay = false, float cornerRadius = -1.0f,
+                           Vec4 clip = {}, bool overlay = false, float cornerRadius = 6.0f,
                            const PushButtonConfig* cfg = nullptr, ControlState state = {}) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
     const bool dark = ctx.darkMode;
@@ -336,20 +341,37 @@ inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect&
     }
     if (!state.enabled) { bg.w *= .5f; textColor.w *= .42f; }
     else if (state.pressed) textColor.w *= .76f;
-    Vec4 defaultBorder = dark ? Vec4::rgba(1, 1, 1, .12f) : Vec4::rgba(0, 0, 0, .09f);
-    Vec4 border = cfg ? cfg->borderColor.value_or(defaultBorder) : defaultBorder;
-    float borderW = cfg ? std::max(0.f, cfg->borderWidth) : .5f;
+    Vec4 border = cfg ? cfg->borderColor.value_or(Vec4{}) : Vec4{};
+    float borderW = cfg ? std::max(0.f, cfg->borderWidth) : 0.f;
     if (!state.enabled) border.w *= .5f;
-    Vec4 shadow = (!dark && state.enabled && !state.pressed) ? Vec4::rgba(0, 0, 0, .05f) : Vec4{};
     auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
     rects.push_back(makeRectCmd(ctx, r, cornerRadius, bg, border, borderW,
-                                shadow, shadow.w > 0 ? 1.5f : 0.f, shadow.w > 0 ? .5f : 0.f, clip));
+                                {}, 0, 0, clip));
     if (ctx.showButtonFocusRings && state.enabled && state.focused)
         rects.push_back(makeRectCmd(ctx, r.inset(-2), cornerRadius + 2, {}, themeFor(ctx).focusRing,
                                     2, {}, 0, 0, clip));
     if (!label.empty())
         putTextCmd(ctx, out, label, r.center().x, r.center().y, cfg ? cfg->fontSize : 13.f,
-                   cfg ? cfg->fontWeight : FontWeight::Regular, textColor, 1, overlay ? 2 : 1, clip);
+                   cfg ? cfg->fontWeight : FontWeight::Medium, textColor, 1, overlay ? 2 : 1, clip);
+}
+
+inline void drawPopUpButtonBackground(const ElementContext& ctx, DrawList& out,
+                                      const Rect& r, const PushButtonConfig* cfg,
+                                      ControlState state, Vec4 clip = {}, bool overlay = false) {
+    PushButtonConfig surface = cfg ? *cfg : PushButtonConfig{};
+    if (!cfg) surface.cornerRadius = -1.f;
+    const auto idle = Vec4::hex(ctx.darkMode ? 0x3b3b3b : 0xeaeaea);
+    const auto pressed = Vec4::hex(ctx.darkMode ? 0x505050 : 0xd6d6d6);
+    surface.idleColor = surface.idleColor.value_or(idle);
+    surface.pressedColor = surface.pressedColor.value_or(pressed);
+    if (!state.enabled) {
+        // Disabled dropdowns use an opaque neutral surface as well.
+        surface.idleColor = Vec4::hex(ctx.darkMode ? 0x303030 : 0xf0f0f0);
+        state.enabled = true;
+        state.hovered = state.pressed = state.focused = false;
+    }
+    drawPushButton(ctx, out, r, {}, idle, themeFor(ctx).textPrimary,
+                   clip, overlay, surface.cornerRadius, &surface, state);
 }
 
 inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
@@ -358,8 +380,7 @@ inline void drawPopUpButton(const ElementContext& ctx, DrawList& out, const Them
                             const std::string& indicator = "sf:chevron.up.chevron.down", bool overlay = false) {
     if (!cfg && ctx.custom) cfg = &ctx.custom->controls.pushButton;
     state.pressed |= pressed;
-    drawPushButton(ctx, out, r, {}, state.pressed ? tc.borderedClicked : tc.borderedIdle,
-                   tc.textPrimary, clip, overlay, -1.f, cfg, state);
+    drawPopUpButtonBackground(ctx, out, r, cfg, state, clip, overlay);
     auto color = cfg ? cfg->textColor.value_or(tc.textPrimary) : tc.textPrimary;
     if (!state.enabled) color.w *= .42f;
     float pad = cfg ? cfg->padX : 12.f;
@@ -1246,7 +1267,8 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
 
     if (!cfg || cfg->useGlassSurface) {
         auto variant = cfg ? cfg->glass.variant.value_or(GlassVariant::ControlPill) : GlassVariant::ControlPill;
-        if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
+        // Keep the focused outline, text and selection aligned with the input surface.
+        if (cfg) effScale = 1.f;
         auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, cfg ? 0 : fa, effScale);
         if (!cfg || !cfg->glass.variant) {
             g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
@@ -1555,7 +1577,7 @@ inline void drawScrollEdgeEffect(const ElementContext& ctx, DrawList& out, Rect 
                                  float opacity = 1.0f) {
     opacity = clampf(opacity, 0.0f, 1.0f);
     if (frame.w <= 0.f || frame.h <= 0.f || opacity <= 0.002f) return;
-    float effEdge = std::max(6.0f, std::min(edgeHeight, frame.h));
+    float effEdge = edgeHeight > 0.5f ? std::min(frame.h, std::max(6.0f, edgeHeight)) : 0.f;
     GlassCmdGPU cmd = makeGlassCmd(ctx, frame, effEdge, GlassVariant::Regular);
     cmd.refractionHeight = 0.0f; // Activates Frosted Top Bar / Soft Scroll Edge shader mode
     cmd.refractionAmount = 0.0f;

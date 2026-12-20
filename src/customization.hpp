@@ -438,16 +438,16 @@ struct CardConfig {
 
 struct PushButtonConfig {
     float height        = 24.0f;
-    float cornerRadius  = -1.0f; // < 0 => macOS 27 full capsule (height * 0.5f)
+    float cornerRadius  = 6.0f;  // < 0 => full capsule
     float padX          = 12.0f;
     float fontSize      = 13.0f;
-    FontWeight fontWeight = FontWeight::Regular;
+    FontWeight fontWeight = FontWeight::Medium;
     std::optional<Vec4> idleColor;
     std::optional<Vec4> pressedColor;
     std::optional<Vec4> hoverColor;
     std::optional<Vec4> textColor;
     std::optional<Vec4> borderColor;
-    float borderWidth   = 0.5f;
+    float borderWidth   = 0.0f;
     SpringConfig spring;
 };
 

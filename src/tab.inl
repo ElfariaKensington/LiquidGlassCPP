@@ -211,7 +211,7 @@ class Tab {
         if (style.drawBackground)
             style.drawBackground(ctx, out, pill, state());
         else if (selected)
-            drawTabSurface(ctx, out, pill, hovered_, false, false, true, glassStyle);
+            drawTabSurface(ctx, out, pill, hovered_, false, false, true, glassStyle, state().pressed);
         else if (hovered_)
             out.uiMainRects.push_back(makeRectCmd(ctx, pill, 15, toolbarInk(ctx, .05f)));
         auto boxes = layout();

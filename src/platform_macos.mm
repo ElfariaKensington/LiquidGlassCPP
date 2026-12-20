@@ -173,7 +173,7 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
     if (self.renderer && self.app) {
         CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
         self.app->setViewport((float)newSize.width, (float)newSize.height);
-        self.renderer->resize((int)(newSize.width * scale), (int)(newSize.height * scale), (float)scale);
+        self.renderer->resize((int)std::lround(newSize.width * scale), (int)std::lround(newSize.height * scale), (float)scale);
     }
 }
 
@@ -1241,6 +1241,11 @@ static void ensureMacSystemSessionObservers() {
     lg::MetalRenderer _renderer;
     lg::DrawList _drawList, _popupList;
     std::chrono::steady_clock::time_point _lastTime;
+    bool _windowResizeActive;
+    std::chrono::steady_clock::time_point _windowResizeStart;
+    NSRect _windowResizeFrom;
+    NSRect _windowResizeTo;
+    double _windowResizeDuration;
 }
 
 - (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app {
@@ -1444,19 +1449,22 @@ static void ensureMacSystemSessionObservers() {
                                          newFrameSize.width, newFrameSize.height);
             if (std::fabs(currentFrame.size.width - newFrame.size.width) < 0.5 &&
                 std::fabs(currentFrame.size.height - newFrame.size.height) < 0.5) {
+                host->_windowResizeActive = false;
                 return true;
             }
-            BOOL shouldAnimate = options.animated && w.isVisible && !host.app->prefersReducedMotion();
+            BOOL shouldAnimate = options.animated && w.isVisible && host.displayLink && !host.app->prefersReducedMotion();
             if (shouldAnimate) {
-                NSTimeInterval dur = options.durationSeconds > 0.0f
-                    ? (NSTimeInterval)options.durationSeconds
-                    : [w animationResizeTime:newFrame];
-                [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
-                    ctx.duration = dur;
-                    ctx.allowsImplicitAnimation = YES;
-                    [[w animator] setFrame:newFrame display:YES];
-                } completionHandler:nil];
+                // Advance geometry and draw the new viewport in the same
+                // display-link frame instead of stretching the old drawable
+                // through AppKit's independent implicit window animation.
+                host->_windowResizeActive = true;
+                host->_windowResizeStart = std::chrono::steady_clock::now();
+                host->_windowResizeFrom = currentFrame;
+                host->_windowResizeTo = newFrame;
+                host->_windowResizeDuration = options.durationSeconds > 0.0f
+                    ? options.durationSeconds : 0.20;
             } else {
+                host->_windowResizeActive = false;
                 [w setFrame:newFrame display:w.isVisible animate:NO];
             }
             return true;
@@ -2019,6 +2027,41 @@ static void ensureMacSystemSessionObservers() {
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - _lastTime).count();
     _lastTime = now;
+    // Keep both the frame geometry and its matching Metal drawable in one
+    // Core Animation transaction, including the final frame of the resize.
+    struct ResizePresentation {
+        CAMetalLayer* layer;
+        BOOL previous = NO;
+        explicit ResizePresentation(CAMetalLayer* value) : layer(value) {
+            if (!layer) return;
+            previous = layer.presentsWithTransaction;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            layer.presentsWithTransaction = YES;
+        }
+        ~ResizePresentation() {
+            if (!layer) return;
+            [CATransaction commit];
+            layer.presentsWithTransaction = previous;
+        }
+    } presentation(_windowResizeActive ? (CAMetalLayer*)self.metalView.layer : nil);
+    if (_windowResizeActive) {
+        double elapsed = std::chrono::duration<double>(now - _windowResizeStart).count();
+        double t = std::clamp(elapsed / _windowResizeDuration, 0.0, 1.0);
+        double eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+        auto interpolate = [eased](CGFloat from, CGFloat to) { return from + (to - from) * eased; };
+        const CGFloat scale = std::max<CGFloat>(1.0, self.window.backingScaleFactor);
+        auto pixel = [scale](CGFloat value) { return std::round(value * scale) / scale; };
+        const CGFloat width = pixel(interpolate(_windowResizeFrom.size.width, _windowResizeTo.size.width));
+        const CGFloat height = pixel(interpolate(_windowResizeFrom.size.height, _windowResizeTo.size.height));
+        const CGFloat top = pixel(interpolate(NSMaxY(_windowResizeFrom), NSMaxY(_windowResizeTo)));
+        const NSRect frame = NSMakeRect(
+            pixel(interpolate(_windowResizeFrom.origin.x, _windowResizeTo.origin.x)),
+            top - height, width, height);
+        _windowResizeActive = t < 1.0;
+        if (!NSEqualRects(frame, self.window.frame))
+            [self.window setFrame:frame display:NO animate:NO];
+    }
     NSScreen* display = self.window.screen;
     lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
     if (!self.app) return;

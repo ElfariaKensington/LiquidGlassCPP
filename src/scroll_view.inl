@@ -12,6 +12,7 @@ public:
     Vec2 contentSize{};
     bool horizontal = false, vertical = true;
     bool elastic = false, dragContent = false;
+    bool alwaysBounceVertical = false;
     bool showsIndicators = true, autoHide = true;
     bool enabled = true;
     float pullThreshold = 48;
@@ -47,7 +48,7 @@ public:
         };
         auto p = offset();
         if (elastic && limit.x>0) p.x += stretch(excess_.x,frame.w);
-        if (elastic && (limit.y>0 || (vertical && onPull))) p.y += stretch(excess_.y,frame.h);
+        if (elastic && (limit.y>0 || (vertical && (onPull || alwaysBounceVertical)))) p.y += stretch(excess_.y,frame.h);
         return p;
     }
     Rect contentFrame() const {
@@ -229,7 +230,7 @@ private:
         if (!enabled || frame.w<=0 || frame.h<=0 || p.x!=position_.x || p.y!=position_.y) stop();
         auto limit=maxOffset();
         if (!elastic || !limit.x || (excess_.x>0 && p.x<limit.x)) excess_.x=0;
-        if (!elastic || (!limit.y && !(vertical && onPull)) || (excess_.y>0 && p.y<limit.y)) excess_.y=0;
+        if (!elastic || (!limit.y && !(vertical && (onPull || alwaysBounceVertical))) || (excess_.y>0 && p.y<limit.y)) excess_.y=0;
         position_=p;
     }
     void releasePull() {
@@ -239,19 +240,20 @@ private:
     }
     bool moveBy(Vec2 delta) {
         auto limit=maxOffset();
-        auto move = [&](float& pos, float& extra, float d, float end, float page, bool pull) {
-            if (d==0 || (end<=0 && !pull)) return false;
+        auto move = [&](float& pos, float& extra, float d, float end, float page, bool allowStart, bool allowEnd) {
+            if (d==0 || (end<=0 && !allowStart && !allowEnd)) return false;
             float raw=pos+extra+d;
             float bounded=clampf(raw,0,end);
             float cap=std::max(240.f,2*page);
-            float beyond=elastic ? clampf(raw-bounded,-cap,end>0 ? cap : 0) : 0;
+            float beyond=elastic ? clampf(raw-bounded,end>0 || allowStart ? -cap : 0,end>0 || allowEnd ? cap : 0) : 0;
             bool changed = pos!=bounded || extra!=beyond;
             pos=bounded;
             extra=beyond;
             return changed;
         };
-        bool x=move(position_.x,excess_.x,delta.x,limit.x,frame.w,false);
-        bool y=move(position_.y,excess_.y,delta.y,limit.y,frame.h,vertical && onPull);
+        bool x=move(position_.x,excess_.x,delta.x,limit.x,frame.w,false,false);
+        bool y=move(position_.y,excess_.y,delta.y,limit.y,frame.h,
+                    vertical && (onPull || alwaysBounceVertical),vertical && alwaysBounceVertical);
         return x || y;
     }
     void dragBar(Vec2 pointer) {
@@ -275,7 +277,7 @@ private:
         if (e.phase==P::MomentumEnded && !momentum_) return false;
         if (!hovered_ && (e.phase==P::Began || e.phase==P::Unspecified || (!direct_ && !momentum_)))
             return false;
-        if (maxOffset().lenSq()==0 && !(elastic && vertical && onPull)) return false;
+        if (maxOffset().lenSq()==0 && !(elastic && vertical && (onPull || alwaysBounceVertical))) return false;
         velocity_={};
         bool momentum = e.phase==P::MomentumBegan || e.phase==P::MomentumChanged;
         bool direct = e.phase==P::Began || e.phase==P::Changed;

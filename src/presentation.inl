@@ -34,10 +34,12 @@ struct GridLayout {
 class ModalSheet {
     bool visible_ = false;
     Rect frame_{};
+    float openedAt_ = -1.f;
 public:
     Vec2 size{420,280};
     float margin = 16;
     bool dismissOnEscape = true, dismissOnOutsideClick = false;
+    bool dimBackdrop = true;
     GlassStyleOverride style;
     ControlPainter content;
     std::function<bool(const InputEvent&)> onInput;
@@ -46,10 +48,14 @@ public:
 
     bool isOpen() const { return visible_; }
     Rect frame() const { return frame_; }
-    void open() { visible_ = true; }
+    void open() {
+        if (!visible_) openedAt_ = -1.f;
+        visible_ = true;
+    }
     bool dismiss() {
         if (!visible_ || (shouldDismiss && !shouldDismiss())) return false;
         visible_ = false;
+        openedAt_ = -1.f;
         frame_ = {};
         if (auto notify = onDismiss) notify();
         return true;
@@ -69,9 +75,21 @@ public:
         float pad = std::max(0.f,margin);
         float w = clampf(size.x,0,std::max(0.f,ctx.vpW-2*pad));
         float h = clampf(size.y,0,std::max(0.f,ctx.vpH-2*pad));
-        frame_ = {(ctx.vpW-w)*.5f,pad,w,h};
         if (w<=0 || h<=0) return;
+        if (openedAt_ < 0.f) openedAt_ = ctx.time;
+        constexpr float duration = 0.24f;
+        float u = clampf((ctx.time - openedAt_) / duration, 0.f, 1.f);
+        float inv = 1.f - u;
+        float p = 1.f - inv * inv * inv;
+        const float targetY = std::max(pad, std::round((ctx.vpH - h) * 0.42f));
+        const float y = std::round(targetY - 22.f * (1.f - p));
+        frame_ = {std::round((ctx.vpW - w) * .5f), y, w, h};
         DrawList::ScopedOverlayGroup sheetScope(out, DrawList::OverlayLayer::Panel);
+        if (dimBackdrop) {
+            const float scrimAlpha = (ctx.darkMode ? 0.36f : 0.24f) * p;
+            out.uiOverlayRects.push_back(makeRectCmd(ctx, {0.f, 0.f, ctx.vpW, ctx.vpH}, 0.f,
+                                                     Vec4::rgba(0.f, 0.f, 0.f, scrimAlpha)));
+        }
         drawFloatingPanel(ctx,out,frame_,style);
         if (content) content(ctx,out,frame_,{});
     }

@@ -45,7 +45,7 @@ struct alignas(16) GlassCmdGPU {
     uint32_t shapeCount;
     float mergeSmoothness;    // smin k in pt (0 = no merge, ~28-40 = liquid bridge)
     float refractionAmount;
-    float refractionHeight;
+    float refractionHeight; // Negative: flat fill. Zero: soft scroll-edge blur.
 
     float blurMix;
     float saturation;
@@ -153,6 +153,7 @@ struct DrawList {
         Vec4 clipRect;
         float drawScale = 1.0f; // GPU quad scale during animations
         bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
+        bool snapToPixels = true; // Disable for continuously translated scroll content.
     };
     std::vector<TextCall> texts;
     std::vector<ImageCall> images;

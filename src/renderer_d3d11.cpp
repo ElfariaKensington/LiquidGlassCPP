@@ -1037,6 +1037,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
             sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             sd.BufferCount = 2;
             sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            sd.Scaling = DXGI_SCALING_NONE;
             sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
             ComPtr<IDXGISwapChain1> sc1;
@@ -1269,13 +1270,21 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         RenderTarget2D* srcRT = &impl_->sceneTex;
         for (size_t li = 0; li < mainLayers.size(); ++li) {
             bool isLast = (li + 1 == mainLayers.size());
-            impl_->runBlurPyramid(*srcRT);
+            detail::ToolbarFrost frost(mainLayers[li]);
+            if (!mainLayers[li].empty()) impl_->runBlurPyramid(*srcRT);
+            if (!frost.horizontal.empty()) {
+                ID3D11RenderTargetView* scratch = impl_->finalTex.rtv.Get();
+                impl_->ctx->OMSetRenderTargets(1, &scratch, nullptr);
+                impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+                impl_->drawGlassCulled(frost.horizontal, *srcRT, *srcRT, *srcRT);
+            }
             RenderTarget2D* dstRT = (srcRT == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex;
             impl_->blitTex(srcRT->srv.Get(), dstRT->rtv.Get(), impl_->pixelW, impl_->pixelH);
             ID3D11RenderTargetView* rtv = dstRT->rtv.Get();
             impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
             impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
+            impl_->drawGlassCulled(frost.vertical, *srcRT, impl_->finalTex, *srcRT);
             if (isLast) {
                 impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                 impl_->encodeTexts(list.texts, 1, vpW, vpH);

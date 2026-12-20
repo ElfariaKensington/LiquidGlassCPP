@@ -233,7 +233,7 @@ void pushButtonAndAnimatedCheckbox() {
         return e;
     };
 
-    // 1. Native macOS 27 PushButton: capsule shape, steady on hover, darkens/dims on press, drag-out disarms.
+    // 1. Standard content-area PushButton: 6 pt corners, steady on hover, press and drag-out tracking.
     PushButton pb;
     pb.frame = {20, 20, 100, 24};
     pb.label = "Revoke All";
@@ -243,8 +243,8 @@ void pushButtonAndAnimatedCheckbox() {
     DrawList idleOut, hoverOut, pressOut;
     pb.draw(ctx, idleOut);
     assert(idleOut.uiMainRects.size() == 1);
-    assert(near(idleOut.uiMainRects[0].radius, 12.f)); // Full capsule (24 * 0.5)
-    assert(idleOut.uiMainRects[0].borderWidth > 0.f);
+    assert(near(idleOut.uiMainRects[0].radius, 6.f));
+    assert(idleOut.uiMainRects[0].borderWidth == 0.f);
 
     pb.input(pointer(InputEvent::MouseMove, 60, 32));
     pb.draw(ctx, hoverOut);

@@ -173,6 +173,37 @@ static void layoutAndCustomization() {
     assert(mbox.w > macPop.frame.w);       // Auto-fits long item width instead of truncating to 160pt
     assert(mbox.y < macPop.frame.y && mbox.bottom() > macPop.frame.bottom()); // Row 3 sits directly over button
     macPop.close();
+
+    // Wide button with short items: menu width matches button width (never narrower than dropdown).
+    Renderer popRenderer;
+    PopUpButton widePop;
+    widePop.frame = {180, 140, 296, 24};
+    widePop.addItem("Start Page", 1);
+    widePop.addItem("Homepage", 2);
+    widePop.addItem("Empty Page", 3);
+    widePop.addItem("Same Page", 4);
+    widePop.setValue(1);
+    assert(widePop.open(wideCtx));
+    DrawList wideDl;
+    widePop.draw(wideCtx, wideDl, &popRenderer);
+    auto wbox = widePop.contextMenu.bounds();
+    assert(wbox.w == widePop.frame.w);
+    assert(wbox.x < widePop.frame.x);
+    widePop.close();
+
+    // Fitted button with icon items: menu width matches button width.
+    PopUpButton iconPop;
+    iconPop.frame = {180, 140, 151, 24};
+    iconPop.addItem("Safarium", 1).reserveIcon = true;
+    iconPop.addItem("Safari (Stock)", 2).reserveIcon = true;
+    iconPop.setValue(2);
+    assert(iconPop.open(wideCtx));
+    DrawList iconDl;
+    iconPop.draw(wideCtx, iconDl, &popRenderer);
+    auto ibox = iconPop.contextMenu.bounds();
+    assert(ibox.w == iconPop.frame.w);
+    assert(ibox.x < iconPop.frame.x);
+    iconPop.close();
     assert(std::any_of(moved.texts.begin(), moved.texts.end(),
                        [](const auto& t) { return t.tier == 2 && t.text == "20"; }));
     b.input(key(KeyCode::Home), ctx);
@@ -431,7 +462,70 @@ static void overlayLayeringAndAllFloatingElements() {
     }
 }
 
+static void opaquePopupSurface() {
+    auto popup = choices();
+    popup.config.cornerRadius = -1.f;
+    popup.overlay = true;
+    ElementContext ctx;
+    DrawList out;
+    for (bool dark : {false, true}) {
+        ctx.darkMode = dark;
+        for (bool active : {false, true}) {
+            ctx.windowActive = active;
+            out.clear();
+            popup.draw(ctx, out);
+            assert(out.glassOverlay.empty() && out.uiOverlayRects.size() == 1);
+            auto fill = out.uiOverlayRects.front().fillColor;
+            assert(fill.w == 1.f && fill.x == fill.y && fill.y == fill.z);
+            assert(fill.x == Vec4::hex(dark ? 0x3b3b3b : 0xeaeaea).x);
+            assert(out.uiOverlayRects.front().radius == popup.frame.h / 2.f);
+        }
+    }
+    popup.setEnabled(false);
+    out.clear();
+    popup.draw(ctx, out);
+    assert(out.uiOverlayRects.front().fillColor.w == 1.f);
+}
+
+static void glassControlSurface() {
+    auto b = choices();
+    b.overlay = true;
+    b.config.cornerRadius = -1.f;
+    b.glassStyle.emplace();
+    b.setValue(17);
+    ElementContext ctx;
+    DrawList out;
+    b.draw(ctx, out);
+    assert(out.glassMain.empty() && out.glassOverlay.size() == 1);
+    auto surface = out.glassOverlay.front();
+    assert(surface.shapes[0].radius == b.frame.h / 2.f);
+    assert(surface.shadowAlpha > 0.f && surface.shadowBlur > 0.f);
+    assert(surface.fillColor.w < .4f);
+    assert(out.texts.front().text == "First");
+    // A deactivated window still uses true translucent glass.
+    ctx.windowActive = false;
+    out = {};
+    b.draw(ctx, out);
+    auto inactive = out.glassOverlay.front();
+    assert(inactive.fillColor.w == surface.fillColor.w);
+    assert(inactive.refractionAmount == surface.refractionAmount);
+    assert(inactive.shadowAlpha == surface.shadowAlpha);
+    assert(inactive.hoverAmount == 0.f && inactive.pressAmount == 0.f);
+    ctx.windowActive = true;
+    assert(b.open(ctx));
+    out = {};
+    b.draw(ctx, out);
+    assert(out.glassOverlay.size() == 2);
+    b.setEnabled(false);
+    out = {};
+    b.draw(ctx, out);
+    assert(out.glassOverlay.size() == 1);
+    assert(out.glassOverlay.front().transparency > surface.transparency);
+}
+
 int main() {
+    opaquePopupSurface();
+    glassControlSurface();
     keyboard();
     callbackLifetime();
     pointerAndBinding();
