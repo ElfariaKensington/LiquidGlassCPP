@@ -7,6 +7,7 @@
 #endif
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
@@ -390,6 +391,7 @@ struct MetalRenderer::Impl {
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
+    bool nextPresentImmediate = true;
     HDRFrameCompletion pendingHDRCompletion;
 
     ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
@@ -1120,8 +1122,19 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    impl_->nextPresentImmediate = false;
+    renderImmediate(list, false, {});
+}
+
+bool MetalRenderer::renderImmediate(const DrawList& list,
+                                    bool waitForCompletion,
+                                    std::function<void(bool completed)> onCompleted) {
+    bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
     impl_->imageCache.prune();
-    if (!impl_->device || impl_->pixelW < 2 || impl_->pixelH < 2) return;
+    if (!impl_->device || !impl_->ctx || impl_->pixelW < 2 || impl_->pixelH < 2) {
+        if (onCompleted) onCompleted(false);
+        return false;
+    }
     float vpW = list.backdrop.viewportW;
     float vpH = list.backdrop.viewportH;
     impl_->ctx->RSSetState(impl_->rastScissor.Get());
@@ -1239,7 +1252,18 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
         impl_->ctx->Draw(3, 0);
         impl_->unbindSRVs();
-        impl_->swapchain->Present(1, 0);
+        UINT syncInterval = immediatePresent ? 0u : 1u;
+        HRESULT hr = impl_->swapchain->Present(syncInterval, 0);
+        if (FAILED(hr)) {
+            if (onCompleted) onCompleted(false);
+            return false;
+        }
+        if (immediatePresent) {
+            impl_->ctx->Flush();
+            if (waitForCompletion && impl_->hwnd && IsWindowVisible(impl_->hwnd) && !IsIconic(impl_->hwnd)) {
+                DwmFlush();
+            }
+        }
     }
 
     if (!impl_->pendingCapturePath.empty() || impl_->pendingHDRCompletion) {
@@ -1248,6 +1272,8 @@ void MetalRenderer::render(const DrawList& list) {
         auto complete = std::exchange(impl_->pendingHDRCompletion, {});
         if (complete) complete(stats);
     }
+    if (onCompleted) onCompleted(true);
+    return true;
 }
 
 } // namespace lg

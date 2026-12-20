@@ -1432,6 +1432,18 @@ static void ensureMacSystemSessionObservers() {
             NSAccessibilityPostNotificationWithUserInfo(host.window, NSAccessibilityAnnouncementRequestedNotification, info);
             return true;
         });
+    lg::detail::WindowAccess::attachImmediateFrame(*self.app,
+        [weakHost](lg::FrameSubmissionOptions options, lg::FrameSubmissionCompletion completion) -> lg::FrameSubmissionResult {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host) {
+                lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowUnavailable,
+                                              lg::FrameSubmissionGuarantee::Unconfirmed,
+                                              "Window host is no longer alive"};
+                if (completion) completion(res);
+                return res;
+            }
+            return [host submitImmediateFrameWithOptions:options completion:std::move(completion)];
+        });
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(accessibilityPreferencesChanged:)
         name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     self.app->setWindowActionCallback([weakWin](int action) {
@@ -1513,25 +1525,7 @@ static void ensureMacSystemSessionObservers() {
         [self onDisplayLink:self.displayLink];
 }
 
-- (void)onDisplayLink:(CADisplayLink*)link {
-    if (!self.app) return;
-    auto now = std::chrono::steady_clock::now();
-    float dt = std::chrono::duration<float>(now - _lastTime).count();
-    _lastTime = now;
-    NSScreen* display = self.window.screen;
-    lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
-    if (!self.app) return;
-    self.app->tick(dt);
-    if (!self.app) return;
-    _popupList.clear();
-    _drawList.popupTarget = &_popupList;
-    _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
-    bool wasText = _drawList.textCursor;
-    self.app->buildDrawList(_drawList, _renderer);
-    if (!self.app) return;
-    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
-        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
-    _renderer.render(_drawList);
+- (void)syncPopupAfterRender {
     const auto b = _popupList.popupFrame;
     if (b.w <= 0 || !self.window.isKeyWindow) {
         if (self.popup.isVisible) {
@@ -1558,6 +1552,129 @@ static void ensureMacSystemSessionObservers() {
     if (!NSEqualRects(self.popup.frame, screen)) [self.popup setFrame:screen display:NO];
     if (!self.popup.isVisible) [self.window addChildWindow:self.popup ordered:NSWindowAbove];
     _renderer.renderPopup((__bridge void*)self.popup.contentView.layer, _popupList);
+}
+
+- (lg::FrameSubmissionResult)submitImmediateFrameWithOptions:(lg::FrameSubmissionOptions)options
+                                                  completion:(lg::FrameSubmissionCompletion)completion {
+    if (!self.app || !self.window || !self.metalView) {
+        lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowUnavailable,
+                                      lg::FrameSubmissionGuarantee::Unconfirmed,
+                                      "Window or Metal view is unavailable"};
+        if (completion) completion(res);
+        return res;
+    }
+    NSSize bounds = self.metalView.bounds.size;
+    BOOL hidden = !self.window.isVisible || self.window.isMiniaturized || bounds.width < 2.0 || bounds.height < 2.0;
+    if (hidden && !options.allowWhileHidden) {
+        lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowHidden,
+                                      lg::FrameSubmissionGuarantee::Unconfirmed,
+                                      "Window is hidden, minimized, or zero-sized"};
+        if (completion) completion(res);
+        return res;
+    }
+    NSScreen* display = self.window.screen;
+    lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
+    if (!self.app) {
+        lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowUnavailable,
+                                      lg::FrameSubmissionGuarantee::Unconfirmed,
+                                      "Window detached before frame build"};
+        if (completion) completion(res);
+        return res;
+    }
+    _popupList.clear();
+    _drawList.popupTarget = &_popupList;
+    _drawList.popupRoom = display ? std::max(0.0, NSMaxX(display.visibleFrame) - NSMaxX(self.window.frame)) : 0.0;
+    bool wasText = _drawList.textCursor;
+    self.app->buildDrawList(_drawList, _renderer);
+    if (!self.app) {
+        lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowUnavailable,
+                                      lg::FrameSubmissionGuarantee::Unconfirmed,
+                                      "Window detached during frame build"};
+        if (completion) completion(res);
+        return res;
+    }
+    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
+        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+
+    std::shared_ptr<lg::FrameSubmissionCompletion> asyncCbHold;
+    std::function<void(bool)> onGpuDone;
+    if (completion && !options.waitForCompletion) {
+        asyncCbHold = std::make_shared<lg::FrameSubmissionCompletion>(std::move(completion));
+        __weak LiquidGlassHostDelegate* weakSelf = self;
+        onGpuDone = [asyncCbHold, weakSelf](bool completed) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                auto cb = std::exchange(*asyncCbHold, {});
+                if (!cb) return;
+                LiquidGlassHostDelegate* strong = weakSelf;
+                if (!strong || !strong.app) {
+                    cb({lg::FrameSubmissionStatus::WindowUnavailable,
+                        lg::FrameSubmissionGuarantee::Unconfirmed,
+                        "Window detached before GPU completion"});
+                    return;
+                }
+                if (completed) {
+                    cb({lg::FrameSubmissionStatus::Presented,
+                        lg::FrameSubmissionGuarantee::GpuCompleted,
+                        {}});
+                } else {
+                    cb({lg::FrameSubmissionStatus::Failed,
+                        lg::FrameSubmissionGuarantee::Unconfirmed,
+                        "Metal command buffer did not complete"});
+                }
+            });
+        };
+    }
+
+    bool submitted = _renderer.renderImmediate(_drawList, options.waitForCompletion, std::move(onGpuDone));
+    [self syncPopupAfterRender];
+    [CATransaction flush];
+
+    if (!submitted) {
+        lg::FrameSubmissionResult res{hidden ? lg::FrameSubmissionStatus::WindowHidden : lg::FrameSubmissionStatus::Failed,
+                                      lg::FrameSubmissionGuarantee::Unconfirmed,
+                                      hidden ? "Window is hidden and no drawable was available"
+                                             : "Failed to acquire Metal drawable or complete command buffer"};
+        if (asyncCbHold) {
+            auto cb = std::exchange(*asyncCbHold, {});
+            if (cb) cb(res);
+        } else if (completion) {
+            completion(res);
+        }
+        return res;
+    }
+    if (options.waitForCompletion) {
+        lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::Presented,
+                                      lg::FrameSubmissionGuarantee::GpuCompleted,
+                                      {}};
+        if (completion) completion(res);
+        return res;
+    }
+    return {lg::FrameSubmissionStatus::Submitted,
+            lg::FrameSubmissionGuarantee::CompositorHandedOff,
+            {}};
+}
+
+- (void)onDisplayLink:(CADisplayLink*)link {
+    if (!self.app) return;
+    lg::detail::WindowAccess::FrameScope frameScope(self.app);
+    auto now = std::chrono::steady_clock::now();
+    float dt = std::chrono::duration<float>(now - _lastTime).count();
+    _lastTime = now;
+    NSScreen* display = self.window.screen;
+    lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
+    if (!self.app) return;
+    self.app->tick(dt);
+    if (!self.app) return;
+    _popupList.clear();
+    _drawList.popupTarget = &_popupList;
+    _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
+    bool wasText = _drawList.textCursor;
+    self.app->buildDrawList(_drawList, _renderer);
+    if (!self.app) return;
+    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
+        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+    _renderer.render(_drawList);
+    [self syncPopupAfterRender];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {

@@ -912,16 +912,23 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
 }
 
 void MetalRenderer::render(const DrawList& list) {
+    renderImmediate(list, false, {});
+}
+
+bool MetalRenderer::renderImmediate(const DrawList& list,
+                                    bool waitForCompletion,
+                                    std::function<void(bool completed)> onCompleted) {
     impl_->imageCache.prune();
     @autoreleasepool {
-        if (!impl_->sceneTex) return;
+        if (!impl_->sceneTex) return false;
         id<CAMetalDrawable> drawable = [impl_->layer nextDrawable];
-        if (!drawable) return;
+        if (!drawable) return false;
 
         float vpW = list.backdrop.viewportW;
         float vpH = list.backdrop.viewportH;
 
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        if (!cb) return false;
 
         // --- PASS 1: Backdrop + Scrolled Content -> sceneTex ---
         {
@@ -1060,16 +1067,30 @@ void MetalRenderer::render(const DrawList& list) {
             [copy endEncoding];
             impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur);
         }
+        if (onCompleted && !waitForCompletion) {
+            auto cbFn = std::make_shared<std::function<void(bool)>>(std::move(onCompleted));
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completedBuf) {
+                bool ok = (completedBuf.status == MTLCommandBufferStatusCompleted);
+                if (*cbFn) (*cbFn)(ok);
+            }];
+        }
         [cb presentDrawable:drawable];
         [cb commit];
 
-        if (!impl_->pendingCapturePath.empty() || impl_->pendingHDRCompletion) {
+        bool needsCapture = !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
+        if (waitForCompletion || needsCapture) {
             [cb waitUntilCompleted];
-            auto path = std::exchange(impl_->pendingCapturePath, {});
-            auto stats = impl_->captureTexture(drawable.texture,path);
-            auto complete = std::exchange(impl_->pendingHDRCompletion, {});
-            if (complete) complete(stats);
+            bool ok = (cb.status == MTLCommandBufferStatusCompleted);
+            if (needsCapture) {
+                auto path = std::exchange(impl_->pendingCapturePath, {});
+                auto stats = impl_->captureTexture(drawable.texture, path);
+                auto complete = std::exchange(impl_->pendingHDRCompletion, {});
+                if (complete) complete(stats);
+            }
+            if (waitForCompletion && onCompleted) onCompleted(ok);
+            return ok;
         }
+        return true;
     }
 }
 

@@ -678,6 +678,7 @@ struct LinuxWindow {
         }
     }
     void draw() {
+        detail::WindowAccess::FrameScope frameScope(&app);
         glXMakeCurrent(dpy,win,glCtx);
         auto now = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(now - lastFrame).count();
@@ -702,6 +703,79 @@ struct LinuxWindow {
         }
         renderer->render(drawList);
         glXSwapBuffers(dpy, win);
+    }
+    FrameSubmissionResult drawImmediate(FrameSubmissionOptions options, FrameSubmissionCompletion completion) {
+        if (!running || !dpy || !win || !renderer || !glCtx) {
+            FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "X11 window or GL context is unavailable"};
+            if (completion) completion(res);
+            return res;
+        }
+        XWindowAttributes attr{};
+        bool viewable = XGetWindowAttributes(dpy, win, &attr) != 0 && attr.map_state == IsViewable;
+        bool hidden = !viewable || winW < 2 || winH < 2;
+        if (hidden && !options.allowWhileHidden) {
+            FrameSubmissionResult res{FrameSubmissionStatus::WindowHidden,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "X11 window is unmapped, hidden, or zero-sized"};
+            if (completion) completion(res);
+            return res;
+        }
+        if (!glXMakeCurrent(dpy, win, glCtx)) {
+            FrameSubmissionResult res{FrameSubmissionStatus::Failed,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "glXMakeCurrent failed for immediate frame"};
+            if (completion) completion(res);
+            return res;
+        }
+        syncMenuBar();
+        app.buildDrawList(drawList, *renderer);
+        if (!running) {
+            FrameSubmissionResult res{FrameSubmissionStatus::WindowUnavailable,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "X11 window closed during immediate frame build"};
+            if (completion) completion(res);
+            return res;
+        }
+        if (menuBarView.hasMenus()) {
+            ElementContext mctx;
+            mctx.vpW = std::max(1.0f, (float)winW / scale);
+            mctx.vpH = std::max(1.0f, (float)winH / scale);
+            mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+            mctx.windowActive = focused;
+            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
+        }
+        if (textCursor != drawList.textCursor) {
+            textCursor = drawList.textCursor;
+            if (textCursor) XDefineCursor(dpy,win,iBeam);
+            else XUndefineCursor(dpy,win);
+        }
+        bool rendered = renderer->renderImmediate(drawList, false, {});
+        if (!rendered) {
+            FrameSubmissionResult res{hidden ? FrameSubmissionStatus::WindowHidden : FrameSubmissionStatus::Failed,
+                                      FrameSubmissionGuarantee::Unconfirmed,
+                                      "OpenGL renderer could not encode immediate frame"};
+            if (completion) completion(res);
+            return res;
+        }
+        glXSwapBuffers(dpy, win);
+        if (options.waitForCompletion) {
+            glFinish();
+            XSync(dpy, False);
+            FrameSubmissionResult res{FrameSubmissionStatus::Presented,
+                                      FrameSubmissionGuarantee::GpuCompleted,
+                                      {}};
+            if (completion) completion(res);
+            return res;
+        }
+        glFlush();
+        XFlush(dpy);
+        FrameSubmissionResult res{FrameSubmissionStatus::Submitted,
+                                  FrameSubmissionGuarantee::QueueSubmitted,
+                                  {}};
+        if (completion) completion(res);
+        return res;
     }
 };
 }
@@ -1048,6 +1122,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         detail::WindowAccess::attachAccessibility(target,
             [](const std::vector<AccessibilityNode>&) -> bool { return false; },
             [](const std::string&) -> bool { return false; });
+        detail::WindowAccess::attachImmediateFrame(target,
+            [w](FrameSubmissionOptions options, FrameSubmissionCompletion completion) -> FrameSubmissionResult {
+                return w->drawImmediate(options, std::move(completion));
+            });
         target.setWindowActionCallback([w](int action) {
             if (action == 0) w->running = false;
             else if (action == 1) XIconifyWindow(w->dpy,w->win,w->screen);
