@@ -314,4 +314,40 @@ int main() {
         pm.draw({}, dl);
         assert(parentHighlighted);
     }
+
+    // Anchored popovers play a smooth retract close transition back into the beak
+    // while immediately marking isOpen() false so input and callbacks remain responsive.
+    {
+        PopoverMenu pm;
+        pm.style.animates = true;
+        pm.addItem("Hide Distracting Items", 1);
+        pm.addItem("Website Settings", 2);
+        int closedCount = 0;
+        pm.onClose = [&] { ++closedCount; };
+        pm.open({250, 40}, 600, 400);
+        for (int i = 0; i < 60; ++i) pm.tick(1.0f / 60.0f);
+        assert(pm.isOpen() && !pm.isAnimatingClose());
+
+        // Outside click closes logically right away and starts retract transition.
+        click(pm, 10, 10);
+        assert(!pm.isOpen() && closedCount == 1 && pm.isAnimatingClose());
+        pm.tick(0.05f);
+        DrawList mid;
+        pm.draw({}, mid);
+        assert(mid.glassOverlay.size() == 1 && !mid.texts.empty());
+        assert(mid.texts[0].drawScale > 0.05f && mid.texts[0].drawScale < 0.95f);
+
+        // Retract settles cleanly and emits nothing once complete.
+        for (int i = 0; i < 40; ++i) pm.tick(1.0f / 60.0f);
+        assert(!pm.isAnimatingClose());
+        DrawList done;
+        pm.draw({}, done);
+        assert(done.glassOverlay.empty() && done.texts.empty());
+
+        // closeImmediately() skips the retract animation.
+        pm.open({250, 40}, 600, 400);
+        for (int i = 0; i < 60; ++i) pm.tick(1.0f / 60.0f);
+        pm.closeImmediately();
+        assert(!pm.isOpen() && !pm.isAnimatingClose());
+    }
 }

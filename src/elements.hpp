@@ -1460,6 +1460,11 @@ struct PopoverTransform {
     Vec4 fade(const Vec4& c) const {
         return {c.x, c.y, c.z, c.w * opacity};
     }
+    Vec4 clip(const Vec4& c) const {
+        if (c.z <= 0.0f || c.w <= 0.0f) return c;
+        Rect r = rect({c.x, c.y, c.z, c.w});
+        return {r.x, r.y, r.w, r.h};
+    }
 };
 
 inline PopoverTransform makePopoverTransform(Vec2 anchor, float animT, float initialScale = 0.62f) {

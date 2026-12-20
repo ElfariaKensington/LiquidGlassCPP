@@ -212,9 +212,10 @@ class ContextMenu {
 
   private:
     bool begin(Vec2 anchor, std::vector<Item> items, float vpW, float vpH, bool atPointer, float width) {
+        closingPanel_.reset();
         if (isOpen()) {
             auto token = watch();
-            finishClose();
+            finishClose(false);
             if (token.expired()) return false;
         }
         epoch_.key.reset();
@@ -293,10 +294,15 @@ class ContextMenu {
         pressOrigin_ = point;
     }
     bool anchored() const { return isOpen() && panels_.front().anchored; }
+    bool isAnimatingClose() const { return closingPanel_.has_value(); }
 
     void close() {
         epoch_.key.reset();
-        finishClose();
+        finishClose(true);
+    }
+    void closeImmediately() {
+        epoch_.key.reset();
+        finishClose(false);
     }
     // Explicit close and hard cancellation bypass the dismissal veto.
     bool requestClose() {
@@ -350,7 +356,7 @@ class ContextMenu {
             requestClose();
             return 0;
         case InputEvent::Cancel:
-            close();
+            closeImmediately();
             return 0;
         case InputEvent::PointerLeave:
             panels_.back().selected = -1;
@@ -441,6 +447,18 @@ class ContextMenu {
 
     void tick(float dt) {
         if (dt <= 0.0f) return;
+        if (closingPanel_) {
+            if (!closingStyle_.revealCurve) {
+                closingPanel_->reveal.step(dt);
+                if (closingPanel_->reveal.value <= 0.02f) closingPanel_.reset();
+            } else {
+                closingElapsed_ += dt;
+                float dur = closingStyle_.revealDuration > 0.f ? std::min(closingStyle_.revealDuration, 0.14f) : 0.14f;
+                float value = clampf(1.0f - closingElapsed_ / dur, 0.0f, 1.0f);
+                closingPanel_->reveal.snap(value);
+                if (value <= 0.02f) closingPanel_.reset();
+            }
+        }
         if (!anchored() || !active_.animates) return;
         auto &root = panels_.front();
         if (!active_.revealCurve)
@@ -459,14 +477,25 @@ class ContextMenu {
     }
 
     void draw(const ElementContext &ctx, DrawList &out, Renderer *renderer = nullptr) const {
+        if (panels_.empty() && !closingPanel_) return;
         ThemeColors theme = themeFor(ctx);
+        if (panels_.empty() && closingPanel_) {
+            if (closingStyle_.separatorColor) theme.separator = *closingStyle_.separatorColor;
+            auto token = watch();
+            drawAnchored(ctx, out, *closingPanel_, theme, renderer, closingAnchor_, closingStyle_,
+                         hasLastAnchoredGlass_ ? lastAnchoredGlass_ : glassStyle);
+            (void)token;
+            return;
+        }
         if (active_.separatorColor) theme.separator = *active_.separatorColor;
         for (size_t level = 0; level < panels_.size(); ++level) {
             if (!visible(level)) continue;
             const Panel &panel = panels_[level];
             if (panel.anchored) {
+                lastAnchoredGlass_ = glassStyle;
+                hasLastAnchoredGlass_ = true;
                 auto token = watch();
-                drawAnchored(ctx, out, panel, theme, renderer);
+                drawAnchored(ctx, out, panel, theme, renderer, anchor_, active_, glassStyle);
                 if (token.expired()) return;
                 continue;
             }
@@ -691,24 +720,26 @@ class ContextMenu {
     };
 
     void drawAnchored(const ElementContext &ctx, DrawList &out, const Panel &panel, const ThemeColors &theme,
-                      Renderer *renderer) const {
+                      Renderer *renderer, Vec2 anchorPt, const Style &st,
+                      const GlassStyleOverride &panelGlass) const {
         float t = clampf(panel.reveal.value, 0, 1.07f);
         if (std::abs(t - 1.f) < .001f) t = 1;
         if (t <= .02f || panel.frame.h < 16) return;
         DrawList::ScopedOverlayGroup menuScope(out, DrawList::OverlayLayer::Menu);
-        auto xf = drawGlassPopoverFrame(ctx, out, panel.frame, anchor_, t, 0,
-                                        glassStyle.variant.value_or(GlassVariant::Menu));
+        auto xf = drawGlassPopoverFrame(ctx, out, panel.frame, anchorPt, t, 0,
+                                        panelGlass.variant.value_or(GlassVariant::Menu));
         auto &glass = out.glassOverlay.back();
         if (!ctx.darkMode) glass.fillColor = Vec4::hex(0xfafafa, .82f * xf.opacity);
         glass.refractionAmount *= xf.scale;
-        applyGlassOverride(glass, glassStyle);
-        if (glassStyle.cornerRadius)
+        applyGlassOverride(glass, panelGlass);
+        if (panelGlass.fillColor) glass.fillColor.w *= xf.opacity;
+        if (panelGlass.cornerRadius)
             glass.shapes[0].radius =
-                clampf(*glassStyle.cornerRadius * xf.scale, 0, std::min(glass.shapes[0].hx, glass.shapes[0].hy));
+                clampf(*panelGlass.cornerRadius * xf.scale, 0, std::min(glass.shapes[0].hx, glass.shapes[0].hy));
         Rect body = xf.rect(panel.frame.inset(6));
         Vec4 clip{body.x, body.y, body.w, body.h};
         for (int i = 0; i < int(panel.items.size()); ++i) {
-            Rect row = rowRect(panel, i).inset(active_.popoverPadding, 0);
+            Rect row = rowRect(panel, i).inset(st.popoverPadding, 0);
             Rect r = xf.rect(row);
             float top = std::max(r.y, body.y), bottom = std::min(r.bottom(), body.bottom());
             if (bottom <= top || r.w <= 0) continue;
@@ -725,8 +756,8 @@ class ContextMenu {
             }
             bool highlighted = panel.selected == i && selectable(item);
             if (highlighted && (!item.picker || !item.customContent))
-                rect(r, active_.selectionRadius.value_or(6.f),
-                     active_.selectionColor.value_or(Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x0070f5)));
+                rect(r, st.selectionRadius.value_or(6.f),
+                     st.selectionColor.value_or(Vec4::hex(ctx.darkMode ? 0x0a84ff : 0x0070f5)));
             Vec4 fg = foreground(theme, item, highlighted, true);
             if (item.customContent) {
                 auto token = watch();
@@ -739,17 +770,17 @@ class ContextMenu {
                 putTextCmd(ctx, out, s, x, cy - (align == 1 ? 0.f : .5f) * xf.scale, size, FontWeight::Regular,
                            xf.fade(color), align, 2, bounds, xf.scale);
             };
-            if (active_.showsStateColumn && panel.checked >= 0) {
+            if (st.showsStateColumn && panel.checked >= 0) {
                 if (!stateSymbol(item, item.checked).empty())
                     label(stateSymbol(item, item.checked), r.x + 10 * xf.scale, 11, fg, 1, rowClip);
                 r.x += 14 * xf.scale;
                 r.w -= 14 * xf.scale;
             }
             float origin = r.x + indent(item) * xf.scale;
-            bool image = item.imageVisible.value_or(active_.showsImages) &&
+            bool image = item.imageVisible.value_or(st.showsImages) &&
                          (item.artwork || item.reserveIcon || !item.symbol.empty());
             if (image && item.artwork) {
-                float x = row.x + indent(item) + (active_.showsStateColumn && panel.checked >= 0 ? 14 : 0);
+                float x = row.x + indent(item) + (st.showsStateColumn && panel.checked >= 0 ? 14 : 0);
                 if (!drawArtwork(ctx, out, item, {x + 4.5f, row.center().y - 8, 16, 16}, rowClip, xf)) return;
             } else if (image && !item.symbol.empty())
                 label(item.symbol, origin + 12.5f * xf.scale, item.symbolSize, fg, 1, rowClip);
@@ -798,8 +829,21 @@ class ContextMenu {
         auto callback = onShow;
         if (callback) callback();
     }
-    void finishClose() {
+    void finishClose(bool allowAnimate = false) {
         bool open = isOpen();
+        if (allowAnimate && open && panels_.front().anchored && active_.animates &&
+            panels_.front().reveal.value > 0.02f) {
+            closingPanel_ = std::move(panels_.front());
+            closingPanel_->selected = -1;
+            closingPanel_->reveal.response = 0.14f;
+            closingPanel_->reveal.dampingRatio = 0.95f;
+            closingPanel_->reveal.target = 0.0f;
+            closingAnchor_ = anchor_;
+            closingStyle_ = active_;
+            closingElapsed_ = 0.0f;
+        } else {
+            closingPanel_.reset();
+        }
         panels_.clear();
         shown_ = pressed_ = initialRelease_ = moved_ = false;
         auto cancel = std::exchange(capture_, {});
@@ -899,6 +943,12 @@ class ContextMenu {
 
     Style active_;
     std::vector<Panel> panels_;
+    std::optional<Panel> closingPanel_;
+    Vec2 closingAnchor_{};
+    Style closingStyle_{};
+    mutable GlassStyleOverride lastAnchoredGlass_{};
+    mutable bool hasLastAnchoredGlass_ = false;
+    float closingElapsed_ = 0.0f;
     Vec2 viewport_;
     Vec2 anchor_, pressOrigin_;
     bool initialRelease_ = false;

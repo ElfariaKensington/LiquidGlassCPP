@@ -384,6 +384,51 @@ static void overlayLayeringAndAllFloatingElements() {
         rc.x = 10; rc.y = 10;
         assert(popup.input(rc, ctx) && !popup.isOpen() && changes == 0);
     }
+
+    // 9. ScopedPopoverTransform scales & fades checkboxes, PopUpButtons, and labels proportionally
+    // during popover bloom/retract while skipping escaped Menu overlays and truncating at scale 0.
+    {
+        DrawList out;
+        Rect box{100, 50, 320, 200};
+        Vec2 beak{260, 40};
+        auto xf = drawFloatingPopover(ctx, out, box, beak, 0.5f);
+        assert(std::abs(xf.scale - 0.5f) < 0.01f && xf.opacity > 0.7f && xf.opacity < 0.75f);
+
+        PopUpButton popup;
+        popup.overlay = true;
+        popup.frame = {box.x + 140, box.y + 80, 160, 24};
+        popup.addItem("Choose", 1);
+        popup.addItem("100%", 2);
+        popup.setValue(1);
+
+        {
+            ScopedPopoverTransform scope(out, xf, box);
+            drawCheckbox(ctx, out, tc, box.x + 90, box.y + 44, true, "Enable content blockers", {}, nullptr, {}, false, true);
+            popup.draw(ctx, out);
+        }
+        // Every text emitted inside the popover must be scaled by xf.scale (~0.5) and faded by xf.opacity.
+        assert(!out.texts.empty());
+        for (const auto& t : out.texts) {
+            assert(std::abs(t.drawScale - xf.scale) < 0.01f);
+            assert(t.color.w <= xf.opacity + 0.01f);
+        }
+        // Checkbox rect and popup button rect must be scaled by 0.5x (not full 14px/24px size).
+        assert(!out.uiOverlayRects.empty());
+        for (const auto& r : out.uiOverlayRects) {
+            assert(r.h <= 14.0f); // 24 * 0.5 = 12 <= 14
+            assert(r.fillColor.w <= xf.opacity + 0.01f);
+        }
+
+        // Scale 0 drops all emitted commands cleanly without leaving dangling overlayStarts.
+        DrawList zeroOut;
+        auto zeroXf = drawFloatingPopover(ctx, zeroOut, box, beak, 0.0f);
+        {
+            ScopedPopoverTransform scope(zeroOut, zeroXf, box);
+            drawCheckbox(ctx, zeroOut, tc, box.x + 90, box.y + 44, true, "Hidden", {}, nullptr, {}, false, true);
+            popup.draw(ctx, zeroOut);
+        }
+        assert(zeroOut.texts.empty() && zeroOut.uiOverlayRects.empty() && zeroOut.glassOverlay.empty());
+    }
 }
 
 int main() {
