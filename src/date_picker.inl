@@ -457,6 +457,9 @@ public:
             state_.hovered = frame.contains({ev.x, ev.y});
             return false;
         }
+        if (ev.type == InputEvent::ContextMenu) {
+            return frame.contains({ev.x, ev.y});
+        }
         if (ev.type == InputEvent::MouseDown) {
             if (!frame.contains({ev.x, ev.y})) {
                 bool wasFocused = state_.focused;

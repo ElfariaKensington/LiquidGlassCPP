@@ -153,6 +153,31 @@ int main() {
     view.draw(ctx, dl, r, 48.0f);
     assert(customPaintCalls == 1);
 
+    // 6b. Right-click inside menu bar or open dropdown is consumed and never leaks to a context menu
+    {
+        InputEvent rc{};
+        rc.type = InputEvent::ContextMenu;
+        rc.x = 24.0f;
+        rc.y = 60.0f; // inside visible bar strip (topY=48, height=32)
+        assert(view.input(rc, &r));
+        assert(!view.isDropdownOpen());
+
+        // Open File dropdown, then right-click inside it -> consumed, stays open, no activation
+        int beforeCalls = newTabCalls;
+        InputEvent clickFile{};
+        clickFile.type = InputEvent::MouseDown;
+        clickFile.x = 24.0f;
+        clickFile.y = 60.0f;
+        assert(view.input(clickFile, &r) && view.isDropdownOpen());
+        rc.x = 40.0f;
+        rc.y = 95.0f; // inside File dropdown panel
+        assert(view.input(rc, &r) && view.isDropdownOpen() && newTabCalls == beforeCalls);
+        // Right-click outside dropdown -> consumed and closes dropdown
+        rc.x = 900.0f;
+        rc.y = 500.0f;
+        assert(view.input(rc, &r) && !view.isDropdownOpen() && newTabCalls == beforeCalls);
+    }
+
     // 7. Global API setters/getters round-trip
     setMenuBarVisibility(MenuBarVisibility::AlwaysVisible);
     assert(menuBarVisibility() == MenuBarVisibility::AlwaysVisible);

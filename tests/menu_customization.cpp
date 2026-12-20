@@ -206,4 +206,51 @@ int main() {
     assert(click(popover, 325, 191) == 2 && popover.isOpen());
     popover.input(InputEvent::signal(InputEvent::Cancel));
     assert(!popover.isOpen());
+
+    // Right-click (ContextMenu) inside an open PopoverMenu or ContextMenu must not trigger
+    // actions or open a nested context menu; right-click outside dismisses when enabled.
+    {
+        auto rightClick = [](ContextMenu &m, float x, float y) {
+            InputEvent e{};
+            e.type = InputEvent::ContextMenu;
+            e.x = x;
+            e.y = y;
+            return m.input(e);
+        };
+        PopoverMenu pm;
+        pm.style.animates = false;
+        pm.style.dismissOnOutsideClick = true;
+        int rowInputs = 0;
+        auto &row = pm.addItem("Page Zoom", 42);
+        row.onInput = [&](const InputEvent &e, Rect) {
+            if (e.type == InputEvent::ContextMenu) ++rowInputs;
+            return false;
+        };
+        pm.addItem("Reader Mode", 43);
+        pm.open({250, 40}, 600, 400);
+        assert(pm.isOpen());
+        Rect pb = pm.bounds();
+        assert(pm.contains(pb.center()));
+        assert(!pm.contains({10, 10}));
+        // Right-click inside popover: ignored, stays open, no item activated, no row ContextMenu.
+        assert(rightClick(pm, pb.center().x, pb.center().y) == 0);
+        assert(pm.isOpen() && rowInputs == 0);
+        // Right-click outside popover: dismisses cleanly.
+        assert(rightClick(pm, 10, 10) == 0);
+        assert(!pm.isOpen());
+        // With dismissOnOutsideClick = false, right-click outside keeps popover open.
+        pm.style.dismissOnOutsideClick = false;
+        pm.open({250, 40}, 600, 400);
+        assert(rightClick(pm, 10, 10) == 0 && pm.isOpen());
+        pm.close();
+
+        ContextMenu cm;
+        cm.addItem("Copy", 1);
+        cm.addItem("Paste", 2);
+        cm.open({100, 100}, 600, 400);
+        Rect cb = cm.bounds();
+        assert(cm.contains(cb.center()));
+        assert(rightClick(cm, cb.center().x, cb.center().y) == 0 && cm.isOpen());
+        assert(rightClick(cm, 10, 10) == 0 && !cm.isOpen());
+    }
 }

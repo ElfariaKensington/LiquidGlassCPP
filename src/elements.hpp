@@ -286,8 +286,9 @@ inline void putTextCmd(const ElementContext& ctx, DrawList& out, const std::stri
 // --- Glass Surface ---
 inline void drawGlassSurface(const ElementContext& ctx, DrawList& out, const Rect& r, float radius,
                              GlassVariant variant, Vec4 tint = {}, Vec4 clip = {},
-                             bool overlay = false, float hoverAmt = 0.0f, float pressAmt = 0.0f, float scale = 1.0f) {
-    auto cmd = makeGlassCmd(ctx, r, radius, variant, tint, clip, hoverAmt, pressAmt, 0.0f, scale);
+                             bool overlay = false, float hoverAmt = 0.0f, float pressAmt = 0.0f,
+                             float scale = 1.0f, float sx = 1.0f, float sy = 1.0f) {
+    auto cmd = makeGlassCmd(ctx, r, radius, variant, tint, clip, hoverAmt, pressAmt, 0.0f, scale, sx, sy);
     if (overlay) out.glassOverlay.push_back(cmd);
     else         out.glassMain.push_back(cmd);
 }
@@ -297,15 +298,20 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
                             const std::string& label, const std::string& sfIcon,
                             GlassVariant variant, Vec4 tint, Vec4 textColor,
                             Vec4 clip = {}, bool overlay = false,
-                            float hoverAmt = 0.0f, float pressAmt = 0.0f, float scale = 1.0f) {
+                            float hoverAmt = -1.0f, float pressAmt = -1.0f, float scale = -1.0f,
+                            float sx = 1.0f, float sy = 1.0f) {
+    bool inBtn = ctx.windowActive && r.contains(ctx.mouse);
+    float effHover = (hoverAmt >= 0.0f) ? clampf(hoverAmt, 0.0f, 1.0f) : (inBtn ? 1.0f : 0.0f);
+    float effPress = (pressAmt >= 0.0f) ? clampf(pressAmt, 0.0f, 1.0f) : ((inBtn && ctx.pointerDown) ? 1.0f : 0.0f);
+    float effScale = (scale > 0.0f) ? scale : (effPress > 0.5f ? 0.965f : 1.0f);
     float radius = r.h * 0.5f;
-    drawGlassSurface(ctx, out, r, radius, variant, tint, clip, overlay, hoverAmt, pressAmt, scale);
+    drawGlassSurface(ctx, out, r, radius, variant, tint, clip, overlay, effHover, effPress, effScale, sx, sy);
     int tier = overlay ? 2 : 1;
     if (!sfIcon.empty()) {
-        putTextCmd(ctx, out, sfIcon, r.x + 17.0f, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, tier, clip);
-        putTextCmd(ctx, out, label,  r.x + 29.0f, r.center().y, 13.0f, FontWeight::Semibold, textColor, 0, tier, clip);
+        putTextCmd(ctx, out, sfIcon, r.x + 17.0f, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, tier, clip, effScale);
+        putTextCmd(ctx, out, label,  r.x + 29.0f, r.center().y, 13.0f, FontWeight::Semibold, textColor, 0, tier, clip, effScale);
     } else {
-        putTextCmd(ctx, out, label,  r.center().x, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, tier, clip);
+        putTextCmd(ctx, out, label,  r.center().x, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, tier, clip, effScale);
     }
 }
 

@@ -60,7 +60,7 @@ public:
         const bool lifecycle = e.type == E::FocusLost || e.type == E::FocusGained || e.type == E::Cancel;
         if (onInput && onInput(e)) return !lifecycle;
         if ((e.type == E::KeyDown && e.keyCode == KeyCode::Escape && dismissOnEscape) ||
-            (e.type == E::MouseDown && dismissOnOutsideClick && !frame_.contains({e.x,e.y}))) dismiss();
+            ((e.type == E::MouseDown || e.type == E::ContextMenu) && dismissOnOutsideClick && !frame_.contains({e.x,e.y}))) dismiss();
         return !lifecycle;
     }
     void draw(const ElementContext& ctx, DrawList& out) {

@@ -326,6 +326,7 @@ class ContextMenu {
             glassStyle.cornerRadius = popover ? cfg.popoverCornerRadius : cfg.menuCornerRadius;
     }
     bool isOpen() const { return !panels_.empty(); }
+    bool contains(Vec2 pt) const { return panelAt(pt) >= 0; }
     Rect bounds() const {
         if (panels_.empty()) return {};
         Rect b = panels_.front().frame;
@@ -407,6 +408,17 @@ class ContextMenu {
             int row = rowAt(panels_[level], pt);
             if (row < 0) return 0;
             return activate(level, row);
+        }
+        case InputEvent::ContextMenu: {
+            initialRelease_ = pressed_ = false;
+            Vec2 pt{ev.x, ev.y};
+            int level = panelAt(pt);
+            if (level < 0) {
+                if (active_.dismissOnOutsideClick) requestClose();
+            } else if (panels_.back().picker && level + 1 < int(panels_.size())) {
+                panels_.pop_back();
+            }
+            return 0;
         }
         case InputEvent::Scroll: {
             int level = panelAt({ev.x, ev.y});
@@ -795,6 +807,7 @@ class ContextMenu {
     bool dispatchRowInput(const InputEvent &ev) {
         using E = InputEvent;
         if (capture_) {
+            if (ev.type == E::ContextMenu) return true;
             bool escape = ev.type == E::KeyDown && ev.keyCode == KeyCode::Escape;
             bool cancel = ev.type == E::FocusLost || ev.type == E::Cancel || escape;
             auto fn = capture_;
@@ -1084,10 +1097,10 @@ class ContextMenu {
             if (level > 0) panels_.pop_back();
             break;
         case KeyCode::DownArrow:
-            selectRow(panel, panel.selected + 1, 1);
+            selectRow(panel, panel.selected < 0 ? (panel.checked >= 0 ? panel.checked + 1 : 0) : panel.selected + 1, 1);
             break;
         case KeyCode::UpArrow:
-            selectRow(panel, panel.selected < 0 ? count - 1 : panel.selected - 1, -1);
+            selectRow(panel, panel.selected < 0 ? (panel.checked >= 0 ? panel.checked - 1 : count - 1) : panel.selected - 1, -1);
             break;
         case KeyCode::Home:
             selectRow(panel, 0, 1);

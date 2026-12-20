@@ -74,5 +74,29 @@ static void alerts() {
     assert(alert.input(enter) && alert.isOpen());
     auto escape=InputEvent::signal(InputEvent::KeyDown);escape.keyCode=KeyCode::Escape;
     assert(alert.input(escape) && !alert.isOpen() && result.kind==AlertResultKind::Cancelled && !result.actionID);
+
+    // Right-click (ContextMenu) inside ModalSheet / AlertPresenter is consumed; outside dismisses when enabled.
+    ModalSheet sheet;
+    sheet.size = {240, 140};
+    sheet.dismissOnOutsideClick = true;
+    sheet.open();
+    DrawList dl;
+    ElementContext ctx{};
+    ctx.vpW = 600; ctx.vpH = 400;
+    sheet.draw(ctx, dl);
+    InputEvent rc{};
+    rc.type = InputEvent::ContextMenu;
+    rc.x = sheet.frame().center().x; rc.y = sheet.frame().center().y;
+    assert(sheet.input(rc) && sheet.isOpen());
+    rc.x = 5; rc.y = 5;
+    assert(sheet.input(rc) && !sheet.isOpen());
+
+    AlertOptions dismissible;
+    dismissible.headline = "Notice";
+    dismissible.dismissOnOutsideClick = true;
+    assert(alert.present(dismissible, completed));
+    rc.x = 300; rc.y = 200;
+    assert(alert.input(rc) && alert.isOpen());
+    alert.dismiss();
 }
 int main() { presentation(); alerts(); }

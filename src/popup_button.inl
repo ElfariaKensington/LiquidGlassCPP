@@ -27,7 +27,8 @@ class PopUpButton {
     Rect frame{};
     PushButtonConfig config;
     std::string placeholder = "Choose", indicator = "sf:chevron.up.chevron.down";
-    float menuWidth = 0, menuGap = 3; // Zero width follows the button.
+    float menuWidth = 0, menuGap = 3; // Zero width auto-fits items (and >= button width when pullsDown).
+    bool pullsDown = false; // false = macOS NSPopUpButton (opens over button aligned to checked item); true = pull-down below/above button.
     bool prefersAbove = false, overlay = false;
     ControlPainter drawBackground, drawLabel, drawIndicator;
     std::function<bool(Rect, Vec2)> hitTest;
@@ -65,7 +66,7 @@ class PopUpButton {
     }
     bool isOpen() const { return contextMenu.isOpen(); }
     void close() { if (isOpen()) contextMenu.close(); }
-    bool open(const ElementContext& ctx) { return show(ctx, false); }
+    bool open(const ElementContext& ctx) { return show(ctx, false, true); }
 
     bool input(const InputEvent& e, const ElementContext& ctx) {
         using E = InputEvent;
@@ -98,17 +99,21 @@ class PopUpButton {
             if (id > 0) commit(id);
             return true;
         }
+        if (e.type == E::ContextMenu) {
+            auto r = bounds();
+            return r.w > 0 && r.h > 0 && (hitTest ? hitTest(r, {e.x, e.y}) : r.contains({e.x, e.y}));
+        }
         if (e.type == E::MouseDown) {
             if (!state_.hovered) { blur(); return false; }
             focus();
-            if (!open(ctx)) return false;
+            if (!show(ctx, false, false)) return false;
             contextMenu.trackOpeningPress({e.x, e.y});
             return true;
         }
         if (e.type != E::KeyDown || !state_.focused || !plain) return false;
         bool up = e.keyCode == KeyCode::UpArrow;
         return (up || e.keyCode == KeyCode::DownArrow || e.keyCode == KeyCode::Return ||
-                e.keyCode == KeyCode::KeypadEnter || e.ch == ' ') && show(ctx, up);
+                e.keyCode == KeyCode::KeypadEnter || e.ch == ' ') && show(ctx, up, true);
     }
 
     void draw(const ElementContext& ctx, DrawList& out, Renderer* renderer = nullptr) {
@@ -116,6 +121,7 @@ class PopUpButton {
         if (r.w <= 0 || r.h <= 0) { close(); return; }
         auto s = state();
         if (!ctx.windowActive) s.focused = s.hovered = s.pressed = false;
+        if (isOpen() && !pullsDown) s.focused = false;
         auto theme = themeFor(ctx);
         if (drawBackground) drawBackground(ctx, out, r, s);
         else drawPushButton(ctx, out, r, {}, s.pressed ? theme.borderedClicked : theme.borderedIdle,
@@ -136,9 +142,10 @@ class PopUpButton {
         else if (width > 0)
             putTextCmd(ctx, out, indicator, arrow.center().x, arrow.center().y, 10.5f, FontWeight::Semibold,
                        color, 1, overlay ? 2 : 1, {arrow.x, arrow.y, arrow.w, arrow.h});
+        if (renderer) lastRenderer_ = renderer;
         if (isOpen()) {
             if (ctx.vpW <= 0 || ctx.vpH <= 10) { close(); return; }
-            place(ctx);
+            place(ctx, renderer ? renderer : lastRenderer_);
             contextMenu.draw(ctx, out, renderer);
         }
     }
@@ -146,6 +153,7 @@ class PopUpButton {
   private:
     ControlState state_;
     int value_ = 0;
+    Renderer* lastRenderer_ = nullptr;
 
     const Item* find(int id) const {
         if (id > 0)
@@ -165,7 +173,7 @@ class PopUpButton {
         if (finish) finish(id);
         if (action) action();
     }
-    bool show(const ElementContext& ctx, bool up) {
+    bool show(const ElementContext& ctx, bool up, bool fromKeyboard) {
         if (isOpen()) return true;
         Rect r = bounds();
         if (!state_.enabled || r.w <= 0 || r.h <= 0 || ctx.vpW <= 0 || ctx.vpH <= 10) return false;
@@ -183,34 +191,98 @@ class PopUpButton {
         }
         if (!available) return false;
         if (!contextMenu.begin({r.x, r.bottom()}, std::move(rows), ctx.vpW, ctx.vpH, false, r.w)) return false;
-        place(ctx);
         auto& panel = contextMenu.panels_.front();
-        // The menu can reserve a state column for unchecked symbols too.
-        int start = up ? int(panel.items.size()) - 1 : 0;
+        int checkedIdx = -1;
         for (int i = 0; i < int(panel.items.size()); ++i)
-            if (panel.items[i].checked) { start = i; break; }
-        contextMenu.selectRow(panel, start, up ? -1 : 1);
+            if (panel.items[i].checked) { checkedIdx = i; break; }
+        panel.checked = checkedIdx;
+        place(ctx, lastRenderer_);
+        if (fromKeyboard) {
+            int start = checkedIdx >= 0 ? checkedIdx : (up ? int(panel.items.size()) - 1 : 0);
+            contextMenu.selectRow(panel, start, up ? -1 : 1);
+        } else {
+            // Native macOS NSPopUpButton opens on click with the checkmark visible and no
+            // blue highlight until the pointer moves or arrow keys navigate.
+            panel.selected = -1;
+        }
         contextMenu.didShow();
         return true;
     }
+    float measureMenuWidth(const ContextMenu::Panel& panel, Renderer* renderer, float& outTextLead) const {
+        bool stateColumn = contextMenu.active_.showsStateColumn && (panel.picker || panel.checked >= 0);
+        float baseLead = (stateColumn ? 14.0f : 0.0f) + 14.0f;
+        outTextLead = baseLead;
+        float fontSize = contextMenu.active_.fontSize;
+        float maxW = 0.0f;
+        for (const auto& item : panel.items) {
+            if (item.isSeparator()) continue;
+            float iconLead = baseLead + contextMenu.indent(item);
+            bool hasImage = item.imageVisible.value_or(contextMenu.active_.showsImages);
+            if (hasImage && (item.artwork || item.reserveIcon || !item.symbol.empty())) {
+                iconLead += 21.0f;
+            }
+            float labelW = renderer
+                ? renderer->measureTextWidth(item.label, fontSize, item.isSectionHeader ? FontWeight::Semibold : FontWeight::Regular)
+                : float(item.label.size()) * fontSize * 0.58f;
+            float extraRight = 18.0f;
+            if (item.shortcut.key || !item.shortcut.label.empty()) {
+                std::string scText = item.shortcut.display();
+                float scW = renderer
+                    ? renderer->measureTextWidth(scText, fontSize - 1.0f, FontWeight::Regular)
+                    : float(scText.size()) * (fontSize - 1.0f) * 0.58f;
+                extraRight += 18.0f + scW;
+            }
+            maxW = std::max(maxW, iconLead + labelW + extraRight);
+        }
+        return std::max(maxW, std::max(contextMenu.active_.minimumWidth, 96.0f));
+    }
     // Reuse the menu's measured row heights, including subtitles, separators
     // and custom rows. Follow the control during layout and viewport changes.
-    void place(const ElementContext& ctx) {
+    void place(const ElementContext& ctx, Renderer* renderer = nullptr) {
         auto& panel = contextMenu.panels_.front();
         auto r = bounds();
+        float textLead = 28.0f;
+        float naturalW = measureMenuWidth(panel, renderer, textLead);
+        float height = std::min(contextMenu.panelHeight(panel), ctx.vpH);
+        bool resized = height != panel.frame.h;
+
+        if (!pullsDown) {
+            // Native macOS NSPopUpButton: pops directly over the button with the
+            // checked item aligned vertically and horizontally to the button's label.
+            int anchorIdx = panel.checked >= 0 ? panel.checked : 0;
+            anchorIdx = std::clamp(anchorIdx, 0, std::max(0, int(panel.items.size()) - 1));
+            float rowCenter = 5.0f;
+            if (anchorIdx + 1 < int(panel.offsets.size())) {
+                rowCenter = 5.0f + 0.5f * (panel.offsets[anchorIdx] + panel.offsets[anchorIdx + 1]);
+            }
+            float maxScr = std::max(0.0f, contextMenu.panelHeight(panel) - height);
+            if (maxScr > 0.0f) {
+                float desiredScroll = rowCenter - r.center().y;
+                panel.scroll = clampf(desiredScroll, 0.0f, maxScr);
+            } else {
+                panel.scroll = 0.0f;
+            }
+            float y = clampf(r.center().y - (rowCenter - panel.scroll), 0.0f, std::max(0.0f, ctx.vpH - height));
+            float width = clampf(menuWidth > 0 ? menuWidth : naturalW, 1.0f, ctx.vpW);
+            float btnLabelX = r.x + clampf(config.padX, 0.0f, r.w * 0.5f);
+            float x = clampf(btnLabelX - textLead, 0.0f, std::max(0.0f, ctx.vpW - width));
+            panel.frame = {x, y, width, height};
+            panel.scroll = std::min(panel.scroll, contextMenu.maxScroll(panel));
+            if (resized && panel.selected >= 0) contextMenu.selectRow(panel, panel.selected, 1);
+            return;
+        }
+
+        // Pull-down button mode (pullsDown == true): opens below or above the button.
         float gap = std::max(0.f, menuGap);
         float above = clampf(r.y - gap, 0, ctx.vpH);
         float below = clampf(ctx.vpH - r.bottom() - gap, 0, ctx.vpH);
-        float height = std::min(contextMenu.panelHeight(panel), ctx.vpH);
         bool up = prefersAbove ? above >= height || above > below : below < height && above > below;
         float room = up ? above : below;
         // If neither side can show a row, allow overlap in the tiny viewport.
         if (room >= std::min(height, 34.f)) height = std::min(height, room);
-        float width = clampf(std::max(menuWidth > 0 ? menuWidth : r.w, contextMenu.active_.minimumWidth),
-                             1.f, ctx.vpW);
+        float width = clampf(menuWidth > 0 ? menuWidth : std::max(r.w, naturalW), 1.f, ctx.vpW);
         float y = up ? above - height : ctx.vpH - below;
-        bool resized = height != panel.frame.h;
-        panel.frame = {clampf(r.x, 0, ctx.vpW - width), clampf(y, 0, ctx.vpH - height), width, height};
+        panel.frame = {clampf(r.x, 0, std::max(0.0f, ctx.vpW - width)), clampf(y, 0, std::max(0.0f, ctx.vpH - height)), width, height};
         panel.scroll = std::min(panel.scroll, contextMenu.maxScroll(panel));
         if (resized && panel.selected >= 0) contextMenu.selectRow(panel, panel.selected, 1);
     }

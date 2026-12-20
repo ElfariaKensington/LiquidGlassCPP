@@ -63,12 +63,112 @@ struct GlassEffect {
     }
 };
 
+// Reusable interactive Liquid Glass touch-down & drag physics for buttons and pills.
+// Tracks capture, press bounce, rubber-band drag travel, and gelatinous stretch.
+struct GlassInteractionState {
+    bool captured = false;
+    bool hovered = false;
+    bool pressed = false;
+    bool ticked = false;
+    Vec2 pressOrigin{};
+    Vec2 pointer{};
+    Spring1D hoverSpring{0.0f, 0.20f, 0.86f};
+    Spring1D pressSpring{0.0f, 0.14f, 0.66f};
+    Spring1D scaleSpring{1.0f, 0.22f, 0.62f};
+    Spring2D offsetSpring{{0.0f, 0.0f}, 0.22f, 0.68f};
+    Spring2D stretchSpring{{1.0f, 1.0f}, 0.22f, 0.68f};
+
+    void reset() {
+        captured = hovered = pressed = false;
+        pressOrigin = pointer = {};
+    }
+    void onPointerDown(Vec2 pt) {
+        captured = hovered = pressed = true;
+        pressOrigin = pointer = pt;
+    }
+    void onPointerMove(Vec2 pt, bool inside) {
+        pointer = pt;
+        hovered = inside;
+        pressed = captured && inside;
+    }
+    bool onPointerUp(Vec2 pt, bool inside) {
+        pointer = pt;
+        bool commit = captured && inside;
+        captured = pressed = false;
+        hovered = inside;
+        return commit;
+    }
+    Vec2 targetOffset() const {
+        if (!captured || !pressed) return {0.0f, 0.0f};
+        Vec2 d = pointer - pressOrigin;
+        return {clampf(d.x * 0.14f, -4.5f, 4.5f), clampf(d.y * 0.14f, -3.5f, 3.5f)};
+    }
+    Vec2 targetStretch() const {
+        if (!captured || !pressed) return {1.0f, 1.0f};
+        Vec2 d = pointer - pressOrigin;
+        float ax = std::min(0.06f, std::abs(d.x) * 0.0022f);
+        float ay = std::min(0.06f, std::abs(d.y) * 0.0022f);
+        return {clampf(1.0f + ax - ay * 0.5f, 0.94f, 1.07f),
+                clampf(1.0f + ay - ax * 0.5f, 0.94f, 1.07f)};
+    }
+    void step(float dt, bool enabled, bool reducedMotion = false,
+              float pressScale = 0.955f, float hoverScale = 1.015f) {
+        ticked = true;
+        bool effHover = enabled && hovered;
+        bool effPress = enabled && pressed;
+        hoverSpring.target = effHover ? 1.0f : 0.0f;
+        pressSpring.target = effPress ? 1.0f : 0.0f;
+        if (reducedMotion) {
+            hoverSpring.snap(hoverSpring.target);
+            pressSpring.snap(pressSpring.target);
+            scaleSpring.snap(1.0f);
+            offsetSpring.snap({0.0f, 0.0f});
+            stretchSpring.snap({1.0f, 1.0f});
+            return;
+        }
+        scaleSpring.target = effPress ? pressScale : (effHover ? hoverScale : 1.0f);
+        offsetSpring.setTarget(enabled ? targetOffset() : Vec2{0.0f, 0.0f});
+        stretchSpring.setTarget(enabled ? targetStretch() : Vec2{1.0f, 1.0f});
+        if (dt > 0.0f) {
+            hoverSpring.step(dt);
+            pressSpring.step(dt);
+            scaleSpring.step(dt);
+            offsetSpring.step(dt);
+            stretchSpring.step(dt);
+        }
+    }
+    float effectiveHover(bool active) const {
+        if (!active) return 0.0f;
+        return ticked ? clampf(hoverSpring.value, 0.0f, 1.0f) : (hovered ? 1.0f : 0.0f);
+    }
+    float effectivePress(bool active) const {
+        if (!active) return 0.0f;
+        return ticked ? clampf(pressSpring.value, 0.0f, 1.0f) : (pressed ? 1.0f : 0.0f);
+    }
+    float effectiveScale(bool active, bool motion) const {
+        if (!active || !motion) return 1.0f;
+        return ticked ? clampf(scaleSpring.value, 0.85f, 1.15f) : (pressed ? 0.965f : 1.0f);
+    }
+    Vec2 effectiveOffset(bool active, bool motion) const {
+        if (!active || !motion) return {0.0f, 0.0f};
+        return ticked ? offsetSpring.value() : targetOffset();
+    }
+    Vec2 effectiveStretch(bool active, bool motion) const {
+        if (!active || !motion) return {1.0f, 1.0f};
+        return ticked ? stretchSpring.value() : targetStretch();
+    }
+};
+
 class GlassButton {
     ControlState state_{};
     bool captured_ = false;
     bool mixed_ = false, repeated_ = false;
     float untilRepeat_ = 0;
-    void cancel() { captured_ = state_.hovered = state_.pressed = false; }
+    GlassInteractionState interaction_{};
+    void cancel() {
+        captured_ = state_.hovered = state_.pressed = false;
+        interaction_.reset();
+    }
   public:
     enum class Behavior { Momentary, Toggle, Radio };
     enum class Value { Off, On, Mixed };
@@ -92,6 +192,8 @@ class GlassButton {
     bool continuous = false;
     float repeatDelay = .45f, repeatInterval = .08f;
     bool bordered = true, borderOnlyOnHover = false, transparent = false;
+    bool overlay = false; // Draw into overlay glass/rects and tier-2 text when hosted in sheets/popovers.
+    bool interactiveMotion = true; // Touch-down bounce + elastic drag pull/stretch.
     std::optional<Vec4> backgroundColor, borderColor;
     float borderWidth = 1;
     ImagePosition imagePosition = ImagePosition::Leading;
@@ -144,7 +246,11 @@ class GlassButton {
         return !captured_ && keyEquivalent.matches(e) && performClick();
     }
     // Coalesce missed repeats into one per tick. The callback may remove this button.
-    void tick(float seconds) {
+    void tick(float seconds, bool reducedMotion = false) {
+        interaction_.hovered = state_.hovered;
+        interaction_.pressed = state_.pressed;
+        interaction_.captured = captured_;
+        interaction_.step(seconds, state_.enabled, reducedMotion);
         if (!continuous || !state_.pressed || seconds <= 0 || repeatInterval <= 0) return;
         untilRepeat_ -= seconds;
         if (untilRepeat_ > 0) return;
@@ -164,24 +270,32 @@ class GlassButton {
         case InputEvent::Cancel: cancel(); return false;
         case InputEvent::PointerLeave:
             state_.hovered = state_.pressed = false;
+            interaction_.hovered = interaction_.pressed = false;
             return captured_;
-        case InputEvent::MouseMove:
-            state_.hovered = inside();
-            state_.pressed = captured_ && state_.hovered;
+        case InputEvent::MouseMove: {
+            bool in = inside();
+            state_.hovered = in;
+            state_.pressed = captured_ && in;
+            interaction_.onPointerMove({e.x, e.y}, in);
             return captured_;
+        }
         case InputEvent::MouseDown:
             if (!inside()) { blur(); return false; }
             focus();
             repeated_ = false;
             untilRepeat_ = std::max(0.f, repeatDelay);
             captured_ = state_.hovered = state_.pressed = true;
+            interaction_.onPointerDown({e.x, e.y});
             return true;
-        case InputEvent::MouseUp:
+        case InputEvent::MouseUp: {
             if (!captured_) return false;
+            bool in = inside();
             captured_ = state_.pressed = false;
-            state_.hovered = inside();
+            state_.hovered = in;
+            interaction_.onPointerUp({e.x, e.y}, in);
             if (state_.hovered && !repeated_) performClick();
             return true;
+        }
         case InputEvent::KeyDown:
             if (e.keyCode == KeyCode::Escape && captured_) { cancel(); return true; }
             if (performKeyEquivalent(e)) return true;
@@ -197,6 +311,11 @@ class GlassButton {
         if (transparent || r.w <= 0 || r.h <= 0) return;
         auto state = state_;
         if (!ctx.windowActive) state.focused = state.pressed = false;
+        bool active = state.enabled && ctx.windowActive;
+        Vec2 offset = interaction_.effectiveOffset(active, interactiveMotion);
+        float scale = interaction_.effectiveScale(active, interactiveMotion);
+        Vec2 stretch = interaction_.effectiveStretch(active, interactiveMotion);
+        Rect visualR{r.x + offset.x, r.y + offset.y, r.w, r.h};
         auto cfg = config;
         if (value() == Value::Mixed) {
             if (mixedTitle) cfg.label = *mixedTitle;
@@ -206,37 +325,52 @@ class GlassButton {
             if (alternateImage) cfg.icon = *alternateImage;
         }
         if (resolveStyle) resolveStyle(cfg, state);
-        if (drawBackground) drawBackground(ctx, out, r, state);
+        auto& rectLayer = overlay ? out.uiOverlayRects : out.uiMainRects;
+        int tier = overlay ? 2 : 1;
+        if (drawBackground) drawBackground(ctx, out, visualR, state);
         else if (bordered && (!borderOnlyOnHover || state.hovered)) {
             if (!backgroundColor) {
                 GlassEffect effect;
                 effect.style = cfg.glass;
+                effect.overlay = overlay;
                 if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
                 effect.radius = cfg.cornerRadius;
-                effect.draw(toolbarGlassContext(ctx), out, r, state);
+                auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
+                size_t before = glassLayer.size();
+                effect.draw(toolbarGlassContext(ctx), out, visualR, state);
+                if (glassLayer.size() > before) {
+                    auto& cmd = glassLayer.back();
+                    cmd.hoverAmount = interaction_.effectiveHover(active);
+                    cmd.pressAmount = interaction_.effectivePress(active);
+                    if (cmd.shapeCount > 0) {
+                        cmd.shapes[0].scale = scale;
+                        cmd.shapes[0].stretchX = stretch.x;
+                        cmd.shapes[0].stretchY = stretch.y;
+                    }
+                }
             }
             if (backgroundColor || borderColor) {
-                float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), r.h);
-                out.uiMainRects.push_back(makeRectCmd(ctx, r, radius, backgroundColor.value_or(Vec4{}),
+                float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), visualR.h);
+                rectLayer.push_back(makeRectCmd(ctx, visualR, radius, backgroundColor.value_or(Vec4{}),
                     borderColor.value_or(Vec4{}), borderColor ? std::max(0.f, borderWidth) : 0));
             }
         }
         auto theme = themeFor(ctx);
-        if (drawLabel) drawLabel(ctx, out, r, state);
+        if (drawLabel) drawLabel(ctx, out, visualR, state);
         else {
             Vec4 color = cfg.labelColor.value_or(theme.textPrimary);
             if (!state.enabled || !ctx.windowActive) color.w *= .42f;
-            Vec4 clip{r.x, r.y, r.w, r.h};
+            Vec4 clip{visualR.x, visualR.y, visualR.w, visualR.h};
             using P = ImagePosition;
             bool image = !cfg.icon.empty() && imagePosition != P::Hidden;
             bool title = !cfg.label.empty() && imagePosition != P::Only;
             float size = imageSize > 0 ? imageSize : cfg.fontSize;
-            Vec2 icon = r.center(), text = icon;
+            Vec2 icon = visualR.center(), text = icon;
             int align = 1;
             if (image && title) {
                 if (imagePosition == P::Leading || imagePosition == P::Trailing) {
                     bool leading = imagePosition == P::Leading;
-                    float edge = leading ? r.x + cfg.padX : r.right() - cfg.padX;
+                    float edge = leading ? visualR.x + cfg.padX : visualR.right() - cfg.padX;
                     icon.x = edge + (leading ? size : -size) / 2;
                     text.x = edge + (leading ? 1 : -1) * (size + imageGap);
                     align = leading ? 0 : 2;
@@ -246,13 +380,13 @@ class GlassButton {
                     text.y += side * (size + imageGap) / 2;
                 }
             }
-            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, 1, clip);
-            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, 1, clip);
+            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, tier, clip, scale);
+            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, tier, clip, scale);
         }
-        if (drawOverlay) drawOverlay(ctx, out, r, state);
+        if (drawOverlay) drawOverlay(ctx, out, visualR, state);
         else if (state.focused) {
-            float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), r.h);
-            out.uiMainRects.push_back(makeRectCmd(ctx, r.inset(-2), radius + 2, {}, theme.accentBlue, 2));
+            float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), visualR.h);
+            rectLayer.push_back(makeRectCmd(ctx, visualR.inset(-2), radius + 2, {}, theme.accentBlue, 2));
         }
     }
 };
