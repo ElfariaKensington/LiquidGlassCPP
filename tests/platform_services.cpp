@@ -103,6 +103,32 @@ int main() {
     ctx.windowActive=false;
     glass=makeGlassCmd(ctx,{10,10,80,32},16,GlassVariant::ControlPill);
     assert(glass.hdrDisplayHeadroom==1);
+    // Toolbar glass surfaces automatically enable calibrated resting HDR bottom/top specular shine
+    // on active HDR displays, while staying untouched on SDR displays or explicit host overrides.
+    {
+        DrawList dl;
+        ElementContext hdrCtx;
+        hdrCtx.windowActive = true;
+        hdrCtx.displayHeadroom = 2.5f;
+        drawToolbarSurface(hdrCtx, dl, {10, 10, 140, 36});
+        assert(dl.glassMain.size() == 1);
+        assert(dl.glassMain[0].hdrRestingExposure > 1.2f && dl.glassMain[0].hdrRestingRimStrength > 0.8f);
+
+        dl.clear();
+        ElementContext sdrCtx;
+        sdrCtx.windowActive = true;
+        sdrCtx.displayHeadroom = 1.0f;
+        drawToolbarSurface(sdrCtx, dl, {10, 10, 140, 36});
+        assert(dl.glassMain.size() == 1 && dl.glassMain[0].hdrRestingExposure == 1.0f);
+
+        dl.clear();
+        GlassStyleOverride disableOv;
+        disableOv.hdrRestingExposure = 1.0f;
+        disableOv.hdrRestingRimStrength = 0.0f;
+        drawToolbarSurface(hdrCtx, dl, {10, 10, 140, 36}, false, 0.f, disableOv);
+        assert(dl.glassMain.size() == 1 && dl.glassMain[0].hdrRestingExposure == 1.0f &&
+               dl.glassMain[0].hdrRestingRimStrength == 0.0f);
+    }
     detail::WindowAccess::updateDisplayHeadroom(app,0);
     assert(app.displayHeadroom()==1 && app.headroomChanges==2);
     auto magnify = InputEvent::signal(InputEvent::Magnify);

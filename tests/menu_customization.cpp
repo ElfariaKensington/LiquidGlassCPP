@@ -252,5 +252,66 @@ int main() {
         assert(cm.contains(cb.center()));
         assert(rightClick(cm, cb.center().x, cb.center().y) == 0 && cm.isOpen());
         assert(rightClick(cm, 10, 10) == 0 && !cm.isOpen());
+        // Middle-click outside also dismisses cleanly; inside stays open without activating.
+        cm.open({100, 100}, 600, 400);
+        InputEvent mc{};
+        mc.type = InputEvent::MiddleMouseDown;
+        mc.x = cb.center().x; mc.y = cb.center().y;
+        assert(cm.input(mc) == 0 && cm.isOpen());
+        mc.x = 10; mc.y = 10;
+        assert(cm.input(mc) == 0 && !cm.isOpen());
+    }
+
+    // Scrolling inside a submenu/picker preserves menu item highlight on the row under the pointer,
+    // and picker parent rows remain highlighted while moving/scrolling inside their open picker.
+    {
+        PopoverMenu pm;
+        pm.style.animates = false;
+        pm.style.maximumHeight = 130.0f;
+        pm.style.pickerWidth = 100.0f;
+        pm.addItem("Top", 1);
+        bool parentHighlighted = false;
+        auto &zoom = pm.addPicker("Zoom", "50%");
+        zoom.customContent = [&](const ContextMenu::RowContext &row) {
+            parentHighlighted = row.highlighted;
+        };
+        for (int i = 0; i < 10; ++i) zoom.addItem(std::to_string(50 + i * 25) + "%", 50 + i * 25);
+        pm.open({250, 40}, 600, 300);
+
+        // Open the Zoom picker by clicking its row.
+        Rect pb = pm.bounds();
+        float zoomY = pb.y + pm.style.popoverPadding + 28.0f + 14.0f;
+        click(pm, pb.center().x, zoomY);
+        assert(pm.isOpen() && pm.highlightedItem() && pm.highlightedItem()->id == 50);
+
+        // Move to a lower picker row and verify both picker highlight and parent Zoom highlight remain active.
+        Rect allBounds = pm.bounds();
+        float pickerX = allBounds.right() - 40.0f;
+        float lowerRowY = zoomY + 48.0f;
+        InputEvent mv{};
+        mv.type = InputEvent::MouseMove;
+        mv.x = pickerX;
+        mv.y = lowerRowY;
+        pm.input(mv);
+        assert(pm.highlightedItem() && pm.highlightedItem()->id > 50);
+        DrawList dl;
+        parentHighlighted = false;
+        pm.draw({}, dl);
+        assert(parentHighlighted);
+
+        // Scroll inside the picker submenu: highlight must NOT disappear, and must track the new item under cursor.
+        int beforeScrollId = pm.highlightedItem()->id;
+        InputEvent sc{};
+        sc.type = InputEvent::Scroll;
+        sc.x = pickerX;
+        sc.y = lowerRowY;
+        sc.dy = -48.0f;
+        pm.input(sc);
+        assert(pm.highlightedItem() != nullptr && pm.highlightedItem()->id > beforeScrollId);
+
+        parentHighlighted = false;
+        dl.clear();
+        pm.draw({}, dl);
+        assert(parentHighlighted);
     }
 }

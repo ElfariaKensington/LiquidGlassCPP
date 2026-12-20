@@ -292,7 +292,7 @@ public:
             scroll_=clampf(scroll_-event.dy,0,maxScroll_);
             return true;
         }
-        if (event.type==E::ContextMenu) {
+        if (event.type==E::ContextMenu || event.type==E::MiddleMouseDown) {
             if (options_.dismissOnOutsideClick && !frame_.contains(point) && frame_.w>0) dismiss();
             return true;
         }

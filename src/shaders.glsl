@@ -658,7 +658,7 @@ void main() {
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHR);
     }
 
-    // A resting sheen adds extended-range light only to the narrow specular lip.
+    // A resting sheen adds extended-range light to the glass specular rim and lower caustic bevel.
     // The exposure is linear, while the material buffer uses extended sRGB.
     float restingLinear = min(cmd.hdrRestingExposure, cmd.hdrDisplayHeadroom);
     if (restingLinear > 1.02 && cmd.hdrMaxHeadroom > 1.0 && cmd.focusAmount < 0.005) {
@@ -667,8 +667,17 @@ void main() {
         float bodyOpacity = clamp(cmd.hdrRestingSheenOpacity, 0.0, 1.0);
         glassCol = mix(glassCol, max(glassCol, vec3(ceiling)), bodyOpacity);
         float strength = clamp(cmd.hdrRestingRimStrength, 0.0, 1.0);
-        float rimMask = crispRim * (0.45 + 0.55 * abs(n.y));
-        float emission = max(0.0, ceiling - 1.0) * rimMask * strength;
+        float botDir = max(0.0, n.y);
+        float topDir = max(0.0, -n.y);
+        float rimMask = crispRim * (0.28 * topDir + 1.00 * botDir + 0.14 * (1.0 - abs(n.y)));
+        float botBevel = exp(-distIn / 3.2) * (botDir * botDir) * 0.32;
+        float lowerBody = 0.0;
+        if (controlPill && !dark && cmd.shapeCount == 1u) {
+            float h = max(1.0, cmd.shapes[0].posHalf.w * 2.0);
+            float yNorm = clamp((pt.y - (cmd.shapes[0].posHalf.y - cmd.shapes[0].posHalf.w)) / h, 0.0, 1.0);
+            lowerBody = smoothstep(0.45, 0.85, yNorm) * (1.0 - n.x * n.x * 0.65) * 0.14;
+        }
+        float emission = max(0.0, ceiling - 1.0) * (rimMask + botBevel + lowerBody) * strength;
         glassCol += min(vec3(emission), max(vec3(0.0), vec3(ceiling) - glassCol));
     }
 
