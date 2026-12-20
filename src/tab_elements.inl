@@ -61,25 +61,49 @@ inline int nextTabIndex(int selected, int count, bool backwards = false) {
 struct TabDrag {
     bool outside = false, preview = false;
     float elapsed = 0;
+    // Tear-off resistance band around the tab strip track, tighter re-entry
+    // hysteresis, and gentle rubber-band pull while resisting detachment.
+    float detachPadY = 18.f, detachPadX = 26.f;
+    float reenterPadY = 6.f, reenterPadX = 8.f;
+    float maxRowPullY = 8.f, maxRowPullX = 6.f;
+    float previewWidth = 112.f, previewHeight = 86.f;
+
     void update(Rect track, Vec2 mouse) {
-        outside = !track.contains(mouse);
-        // Leave space for the floating pill before switching to a thumbnail.
-        // Keep it until the pointer approaches the row again.
-        float dy = mouse.y - track.center().y;
-        preview =
-            outside && (preview || dy < -34 || dy > 60 || mouse.x < track.x - 36 || mouse.x > track.right() + 36);
+        if (!outside) {
+            bool brokeOut = mouse.y < track.y - detachPadY || mouse.y > track.bottom() + detachPadY ||
+                            mouse.x < track.x - detachPadX || mouse.x > track.right() + detachPadX;
+            if (brokeOut) outside = preview = true;
+        } else {
+            bool reentered = mouse.y >= track.y - reenterPadY && mouse.y <= track.bottom() + reenterPadY &&
+                             mouse.x >= track.x - reenterPadX && mouse.x <= track.right() + reenterPadX;
+            if (reentered) outside = preview = false;
+        }
     }
     void tick(float dt) { elapsed = clampf(elapsed + (preview ? dt / .16f : -dt / .19f), 0, 1); }
     float progress() const { return elapsed * elapsed * (3 - 2 * elapsed); }
+    // Clamps pointer into the tab strip row while attached so horizontal reordering
+    // stays stable even while the pointer tugs vertically within the resistance band.
+    Vec2 trackPoint(Rect track, Vec2 mouse) const {
+        return {clampf(mouse.x, track.x, std::max(track.x, track.right() - 1.f)), track.center().y};
+    }
     Rect frame(Rect home, Rect track, Vec2 origin, Vec2 mouse) const {
         float t = progress();
-        float width = lerpf(home.w - 5, 112, t), height = lerpf(home.h - 6, 86, t);
-        float x = home.center().x + mouse.x - origin.x;
-        if (!outside) x = clampf(x, track.x + home.w / 2, track.right() - home.w / 2);
-        // Follow the pointer across the strip edge without a vertical jump.
-        float distance = std::abs(mouse.y - track.center().y);
-        float y = lerpf(track.center().y, mouse.y, clampf((distance - 4) / 14, 0, 1));
-        return {lerpf(x, mouse.x, t) - width / 2, lerpf(y, mouse.y, t) - height / 2, width, height};
+        float width = lerpf(home.w - 5, previewWidth, t), height = lerpf(home.h - 6, previewHeight, t);
+        float rawX = home.center().x + mouse.x - origin.x;
+        float minX = track.x + home.w * 0.5f;
+        float maxX = std::max(minX, track.right() - home.w * 0.5f);
+        float rowX = clampf(rawX, minX, maxX);
+        float overX = rawX < minX ? rawX - minX : (rawX > maxX ? rawX - maxX : 0.f);
+        if (overX != 0.f && maxRowPullX > 0.f) {
+            float absX = std::abs(overX);
+            float pullX = maxRowPullX * (absX / (absX + 24.f));
+            rowX += overX < 0.f ? -pullX : pullX;
+        }
+        float signedY = mouse.y - track.center().y;
+        float overY = std::max(0.f, std::abs(signedY) - 4.f);
+        float pullY = (overY > 0.f && maxRowPullY > 0.f) ? maxRowPullY * (overY / (overY + 26.f)) : 0.f;
+        float rowY = track.center().y + (signedY < 0.f ? -pullY : pullY);
+        return {lerpf(rowX, mouse.x, t) - width / 2, lerpf(rowY, mouse.y, t) - height / 2, width, height};
     }
     void reflow(std::vector<Rect> &slots, Rect track, int selected, int target, float activeWidth, float dt) const {
         int count = int(slots.size());
