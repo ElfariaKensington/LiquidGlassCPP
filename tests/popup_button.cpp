@@ -97,14 +97,21 @@ static void pointerAndBinding() {
     };
     click(20);
     assert(b.isOpen() && host.focused() == "choice");
+    assert(b.contextMenu.highlightedItem() == nullptr); // Mouse click open shows checkmark without forced blue highlight
     auto box = b.contextMenu.bounds();
-    assert(box.y == b.frame.bottom() + b.menuGap && box.w == b.frame.w);
+    // Default macOS NSPopUpButton opens directly over the button aligned to the checked row ("Last").
+    assert(box.y <= b.frame.y && box.bottom() >= b.frame.bottom());
+    // Clicking disabled row ("Unavailable") keeps menu open.
     click(box.y + 40);
     assert(b.isOpen() && source == 31);
+    // Clicking "First" selects 17 and closes.
     click(box.y + 15);
     assert(!b.isOpen() && source == 17);
+    // Press-drag-release from button down to "Last" commits 31 on MouseUp.
     assert(host.input(mouse(InputEvent::MouseDown, 20, 20)));
+    box = b.contextMenu.bounds();
     host.input(mouse(InputEvent::MouseMove, 20, box.bottom() - 15));
+    assert(b.contextMenu.highlightedItem() && b.contextMenu.highlightedItem()->id == 31);
     host.input(mouse(InputEvent::MouseUp, 20, box.bottom() - 15));
     assert(!b.isOpen() && source == 31);
     source = 17;
@@ -124,6 +131,7 @@ static void layoutAndCustomization() {
     ctx.vpW = 240;
     ctx.vpH = 150;
     PopUpButton b;
+    b.pullsDown = true;
     b.frame = {140, 100, 90, 24};
     b.menuWidth = 150;
     b.contextMenu.style.maximumHeight = 75;
@@ -147,6 +155,24 @@ static void layoutAndCustomization() {
     DrawList moved;
     b.draw(ctx, moved);
     assert(painted == 2 && b.contextMenu.bounds().y == b.frame.bottom() + b.menuGap);
+
+    // Also verify default macOS pop-up mode shifts vertically so checked item covers the button
+    // and shifts horizontally so item text aligns with button label.
+    PopUpButton macPop;
+    macPop.frame = {180, 140, 160, 24};
+    macPop.addItem("All windows from last session", 1);
+    macPop.addItem("All non-private windows from last session", 2);
+    macPop.addItem("A new window", 3);
+    macPop.addItem("A new private window", 4);
+    macPop.setValue(3);
+    ElementContext wideCtx;
+    wideCtx.vpW = 640; wideCtx.vpH = 400;
+    assert(macPop.open(wideCtx));
+    auto mbox = macPop.contextMenu.bounds();
+    assert(mbox.x < macPop.frame.x);       // Checkmark gutter shifted left of button edge
+    assert(mbox.w > macPop.frame.w);       // Auto-fits long item width instead of truncating to 160pt
+    assert(mbox.y < macPop.frame.y && mbox.bottom() > macPop.frame.bottom()); // Row 3 sits directly over button
+    macPop.close();
     assert(std::any_of(moved.texts.begin(), moved.texts.end(),
                        [](const auto& t) { return t.tier == 2 && t.text == "20"; }));
     b.input(key(KeyCode::Home), ctx);
@@ -329,6 +355,34 @@ static void overlayLayeringAndAllFloatingElements() {
         inactiveCtx.darkMode = false;
         auto g = makeGlassCmd(inactiveCtx, {20, 20, 200, 120}, 14.0f, GlassVariant::Menu);
         assert(g.shadowAlpha > 0.15f);
+    }
+
+    // 8. Right-click (ContextMenu) inside open PopUpButton menu or on closed PopUpButton is consumed
+    {
+        PopUpButton popup;
+        popup.frame = {100, 100, 180, 24};
+        popup.addItem("Alpha", 1);
+        popup.addItem("Beta", 2);
+        popup.setValue(1);
+        int changes = 0;
+        popup.onChange = [&](int) { ++changes; };
+
+        InputEvent rc{};
+        rc.type = InputEvent::ContextMenu;
+        rc.x = 140; rc.y = 112;
+        // Closed button: consumes right-click over button, does not open menu.
+        assert(popup.input(rc, ctx) && !popup.isOpen() && changes == 0);
+        rc.x = 10; rc.y = 10;
+        assert(!popup.input(rc, ctx));
+
+        // Open menu: right-click inside menu is consumed, keeps menu open, no change.
+        assert(popup.open(ctx));
+        Rect mb = popup.contextMenu.bounds();
+        rc.x = mb.center().x; rc.y = mb.center().y;
+        assert(popup.input(rc, ctx) && popup.isOpen() && changes == 0);
+        // Right-click outside open menu: consumed and dismisses menu.
+        rc.x = 10; rc.y = 10;
+        assert(popup.input(rc, ctx) && !popup.isOpen() && changes == 0);
     }
 }
 

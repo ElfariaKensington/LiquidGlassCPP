@@ -157,4 +157,69 @@ static void buttonModes() {
     b.tick(1);
     assert(clicks == 5);
 }
-int main() { motion(); surfaces(); button(); buttonModes(); }
+static void glassButtonTouchDownAndDrag() {
+    GlassButton b;
+    b.frame = {40, 40, 140, 32};
+    b.overlay = true;
+    b.config.label = "Set to Current Page";
+    int clicks = 0;
+    b.config.onClick = [&] { ++clicks; };
+
+    ElementContext ctx;
+    ctx.vpW = 400; ctx.vpH = 240;
+
+    // 1. Touch down captures, presses, and scales down subtly
+    assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
+    b.tick(0.05f);
+    DrawList out;
+    b.draw(ctx, out);
+    assert(out.glassMain.empty() && out.glassOverlay.size() == 1);
+    assert(out.texts.size() == 1 && out.texts[0].tier == 2);
+    assert(out.glassOverlay[0].pressAmount > 0.2f);
+    assert(out.glassOverlay[0].shapes[0].scale < 0.995f);
+
+    // 2. Drag horizontally while held inside -> rubber-band travel & gelatinous stretchX > 1
+    assert(b.input(pointer(InputEvent::MouseMove, 125, 56)));
+    for (int i = 0; i < 6; ++i) b.tick(0.016f);
+    out.clear();
+    b.draw(ctx, out);
+    assert(out.glassOverlay[0].shapes[0].cx > b.frame.center().x + 1.0f);
+    assert(out.glassOverlay[0].shapes[0].stretchX > 1.01f);
+    assert(out.glassOverlay[0].shapes[0].stretchY < 1.0f);
+
+    // 3. Drag outside cancels press and snaps back; MouseUp outside does NOT trigger click
+    assert(b.input(pointer(InputEvent::MouseMove, 260, 56)));
+    assert(!b.state().pressed);
+    assert(b.input(pointer(InputEvent::MouseUp, 260, 56)));
+    assert(clicks == 0);
+
+    // 4. Touch down -> drag out -> drag back inside -> MouseUp commits once
+    assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
+    assert(b.input(pointer(InputEvent::MouseMove, 260, 56)));
+    assert(!b.state().pressed);
+    assert(b.input(pointer(InputEvent::MouseMove, 100, 56)));
+    assert(b.state().pressed);
+    assert(b.input(pointer(InputEvent::MouseUp, 100, 56)));
+    assert(clicks == 1);
+
+    // 5. Reduced motion suppresses elastic offset/stretch while keeping press highlight
+    assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
+    assert(b.input(pointer(InputEvent::MouseMove, 130, 56)));
+    b.tick(0.05f, true);
+    out.clear();
+    b.draw(ctx, out);
+    assert(near(out.glassOverlay[0].shapes[0].cx, b.frame.center().x));
+    assert(near(out.glassOverlay[0].shapes[0].stretchX, 1.0f));
+    assert(out.glassOverlay[0].pressAmount > 0.9f);
+
+    // 6. Stateless drawGlassButton automatically detects ctx.pointerDown press shine & scale
+    out.clear();
+    ctx.mouse = {100, 56};
+    ctx.pointerDown = true;
+    drawGlassButton(ctx, out, {40, 40, 140, 24}, "Manage", {}, GlassVariant::ControlPill, {}, Vec4::hex(0), {}, true);
+    assert(out.glassOverlay.size() == 1);
+    assert(out.glassOverlay[0].pressAmount == 1.0f);
+    assert(out.glassOverlay[0].shapes[0].scale < 0.99f);
+    assert(out.texts[0].drawScale < 0.99f);
+}
+int main() { motion(); surfaces(); button(); buttonModes(); glassButtonTouchDownAndDrag(); }

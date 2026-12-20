@@ -540,6 +540,25 @@ public:
             return isDropdownOpen();
         }
 
+        if (ev.type == InputEvent::ContextMenu) {
+            if (isDropdownOpen()) {
+                bool insidePanel = false;
+                for (const auto& lvl : levels_) {
+                    if (lvl.panelRect.contains({ev.x, ev.y})) {
+                        insidePanel = true;
+                        break;
+                    }
+                }
+                if (!insidePanel) {
+                    closeDropdown();
+                    if (visibility == MenuBarVisibility::AutoToggle && !barFrame_.contains({ev.x, ev.y}))
+                        revealed_ = false;
+                }
+                return true;
+            }
+            if (barActive && barFrame_.contains({ev.x, ev.y})) return true;
+            return false;
+        }
         if (ev.type == InputEvent::MouseDown) {
             if (barFrame_.contains({ev.x, ev.y})) {
                 for (size_t i = 0; i < topRects_.size(); ++i) {

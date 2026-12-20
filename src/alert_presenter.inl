@@ -292,6 +292,10 @@ public:
             scroll_=clampf(scroll_-event.dy,0,maxScroll_);
             return true;
         }
+        if (event.type==E::ContextMenu) {
+            if (options_.dismissOnOutsideClick && !frame_.contains(point) && frame_.w>0) dismiss();
+            return true;
+        }
         if (event.type==E::MouseDown) {
             if (options_.dismissOnOutsideClick && !frame_.contains(point) && frame_.w>0) { dismiss(); return true; }
             pressed_=hit(point); promptCaptured_=pressed_==promptTarget;
