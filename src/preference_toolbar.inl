@@ -260,7 +260,6 @@ public:
         float height = style.tooltip.fontSize + 10;
         float top = std::min(ctx.vpH-height, slot->frame.bottom()+5);
         Rect box{clampf(slot->frame.center().x-width*.5f,0,std::max(0.f,ctx.vpW-width)),std::max(0.f,top),width,height};
-        out.beginOverlayGroup();
         drawToolTipLabel(ctx,out,box,item->toolTip,style.tooltip);
     }
 };

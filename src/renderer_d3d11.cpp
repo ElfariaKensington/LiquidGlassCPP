@@ -1201,9 +1201,8 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         overlaySrc = dstRT;
     }
 
-    // --- PASS 3: Multi-layer Overlay Glass + Overlay UI ---
-    bool hasTopLens = !list.glassTopLens.empty();
-    RenderTarget2D* pass3Target = hasTopLens ? &impl_->sceneTex : &impl_->finalTex;
+    // --- PASS 3: Priority-ordered Overlay Glass (Content, Top Lens, Panel, Popover, Menu, Alert, Tooltip) ---
+    RenderTarget2D* pass3Target = &impl_->finalTex;
     RenderTarget2D* ovSrc = overlaySrc;
     auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
     for (size_t i = 0; i < passes.size(); ++i) {
@@ -1221,16 +1220,6 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
         impl_->encodeTexts(pass.texts, 2, vpW, vpH);
         ovSrc = ovDst;
-    }
-
-    // --- PASS 4: Top Lens -> finalTex ---
-    if (hasTopLens) {
-        impl_->runBlurPyramid(impl_->sceneTex);
-        impl_->blitTex(impl_->sceneTex.srv.Get(), impl_->finalTex.rtv.Get(), impl_->pixelW, impl_->pixelH);
-        ID3D11RenderTargetView* rtv = impl_->finalTex.rtv.Get();
-        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawGlassCulled(list.glassTopLens, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB);
     }
 
     // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---

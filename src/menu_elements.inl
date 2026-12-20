@@ -457,7 +457,7 @@ class ContextMenu {
             // Context menus, pull-downs and submenus appear fully drawn on the first frame.
             const Rect &frame = panel.frame;
             Vec4 clip{frame.x, frame.y, frame.w, frame.h};
-            out.beginOverlayGroup();
+            DrawList::ScopedOverlayGroup menuScope(out, DrawList::OverlayLayer::Menu);
             drawGlassSurface(ctx, out, frame, 14.0f, glassStyle.variant.value_or(GlassVariant::Menu), {}, {}, true);
             auto &surface = out.glassOverlay.back();
             surface.menuSurface = 1;
@@ -679,6 +679,7 @@ class ContextMenu {
         float t = clampf(panel.reveal.value, 0, 1.07f);
         if (std::abs(t - 1.f) < .001f) t = 1;
         if (t <= .02f || panel.frame.h < 16) return;
+        DrawList::ScopedOverlayGroup menuScope(out, DrawList::OverlayLayer::Menu);
         auto xf = drawGlassPopoverFrame(ctx, out, panel.frame, anchor_, t, 0,
                                         glassStyle.variant.value_or(GlassVariant::Menu));
         auto &glass = out.glassOverlay.back();

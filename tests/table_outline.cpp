@@ -193,7 +193,7 @@ int main() {
     dl.clear();
     table.draw(ctx, dl, r);
     assert(customCellsDrawn > 0 && customCellsDrawn <= 5); // Only visible scrolled rows drawn
-    assert(!dl.uiOverlayRects.empty()); // Scrollbar thumb drawn
+    assert(dl.uiOverlayRects.empty() && !dl.uiMainRects.empty()); // Main-layer scrollbar stays in uiMainRects
 
     // Overlay mode (for sheets/popovers) targets uiOverlayRects and tier 2
     dl.clear();

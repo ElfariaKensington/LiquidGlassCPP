@@ -217,7 +217,7 @@ inline void drawFloatingPanel(const ElementContext &c, DrawList &out, Rect box,
     cmd.shadowBlur = 10;
     if (!c.darkMode) cmd.fillColor = Vec4::hex(0xfefefe, .85f);
     applyGlassOverride(cmd, panelStyle);
-    out.beginOverlayGroup();
+    out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
     out.glassOverlay.push_back(cmd);
 }
 
@@ -228,6 +228,7 @@ struct ToolTipStyle {
 };
 inline void drawToolTipLabel(const ElementContext &c, DrawList &out, Rect box, const std::string &label,
                              const ToolTipStyle &style = {}) {
+    DrawList::ScopedOverlayGroup tipScope(out, DrawList::OverlayLayer::Tooltip);
     auto color = style.fill.value_or(Vec4::hex(c.darkMode ? 0x424245 : 0xe3e3e3, .97f));
     out.uiOverlayRects.push_back(makeRectCmd(c, box, style.radius, color));
     putTextCmd(c, out, label, box.center().x, box.center().y - .5f, style.fontSize, style.weight,

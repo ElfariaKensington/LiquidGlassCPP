@@ -70,6 +70,7 @@ public:
         float h = clampf(size.y,0,std::max(0.f,ctx.vpH-2*pad));
         frame_ = {(ctx.vpW-w)*.5f,pad,w,h};
         if (w<=0 || h<=0) return;
+        DrawList::ScopedOverlayGroup sheetScope(out, DrawList::OverlayLayer::Panel);
         drawFloatingPanel(ctx,out,frame_,style);
         if (content) content(ctx,out,frame_,{});
     }

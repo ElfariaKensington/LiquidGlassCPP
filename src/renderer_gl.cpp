@@ -1003,9 +1003,8 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         overlaySrc = dstRT;
     }
 
-    // --- PASS 3: Multi-layer Overlay Glass + Overlay UI ---
-    bool hasTopLens = !list.glassTopLens.empty();
-    FBO2D* pass3Target = hasTopLens ? &impl_->sceneRT : &impl_->finalRT;
+    // --- PASS 3: Priority-ordered Overlay Glass (Content, Top Lens, Panel, Popover, Menu, Alert, Tooltip) ---
+    FBO2D* pass3Target = &impl_->finalRT;
     FBO2D* ovSrc = overlaySrc;
     auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
     for (size_t i = 0; i < passes.size(); ++i) {
@@ -1022,15 +1021,6 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
         impl_->encodeTexts(pass.texts, 2, vpW, vpH);
         ovSrc = ovDst;
-    }
-
-    // --- PASS 4: Top Lens -> finalRT ---
-    if (hasTopLens) {
-        impl_->runBlurPyramid(impl_->sceneRT);
-        impl_->blitRT(impl_->sceneRT, impl_->finalRT.fbo, impl_->pixelW, impl_->pixelH);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->finalRT.fbo);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawGlassCulled(list.glassTopLens, impl_->sceneRT, impl_->blurHalfB, impl_->blurQuarterB);
     }
 
     // --- Blit finalRT -> Default Framebuffer (when windowed) ---

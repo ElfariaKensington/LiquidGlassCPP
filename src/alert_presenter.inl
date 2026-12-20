@@ -185,14 +185,26 @@ class AlertPresenter {
         return {x,y,right-x,bottom-y};
     }
     // Custom accessories and the built-in text field draw into the current
-    // overlay group. Limit their commands to the scrollable alert viewport.
+    // overlay group. Limit their commands to the scrollable alert viewport,
+    // while allowing floating menus/popups/tooltips to escape the clip rect.
     template<class Paint> static void paintClipped(DrawList& out, Rect viewport, Paint paint) {
+        const uint8_t basePrio = out.currentOverlayPriority();
+        const uint8_t minEscape = static_cast<uint8_t>(DrawList::OverlayLayer::Menu);
+        auto escapes = [&](uint8_t prio) { return prio > basePrio && prio >= minEscape; };
         auto glass = out.glassOverlay.size(), rects = out.uiOverlayRects.size(), texts = out.texts.size(), images = out.images.size();
         paint();
-        for (;glass<out.glassOverlay.size();++glass) out.glassOverlay[glass].clipRect=intersectClip(out.glassOverlay[glass].clipRect,viewport);
-        for (;rects<out.uiOverlayRects.size();++rects) out.uiOverlayRects[rects].clipRect=intersectClip(out.uiOverlayRects[rects].clipRect,viewport);
-        for (;texts<out.texts.size();++texts) if(out.texts[texts].tier==2) out.texts[texts].clipRect=intersectClip(out.texts[texts].clipRect,viewport);
-        for (;images<out.images.size();++images) if(out.images[images].style.layer==ImageLayer::Overlay) out.images[images].style.clipRect=intersectClip(out.images[images].style.clipRect,viewport);
+        for (;glass<out.glassOverlay.size();++glass)
+            if (!escapes(out.overlayPriorityAtGlass(glass)))
+                out.glassOverlay[glass].clipRect=intersectClip(out.glassOverlay[glass].clipRect,viewport);
+        for (;rects<out.uiOverlayRects.size();++rects)
+            if (!escapes(out.overlayPriorityAtRect(rects)))
+                out.uiOverlayRects[rects].clipRect=intersectClip(out.uiOverlayRects[rects].clipRect,viewport);
+        for (;texts<out.texts.size();++texts)
+            if (out.texts[texts].tier==2 && !escapes(out.overlayPriorityAtText(texts)))
+                out.texts[texts].clipRect=intersectClip(out.texts[texts].clipRect,viewport);
+        for (;images<out.images.size();++images)
+            if (out.images[images].style.layer==ImageLayer::Overlay && !escapes(out.overlayPriorityAtImage(images)))
+                out.images[images].style.clipRect=intersectClip(out.images[images].style.clipRect,viewport);
     }
 
 public:
@@ -339,8 +351,8 @@ public:
         auto theme=themeFor(ctx);Vec4 clip{viewport_.x,viewport_.y,viewport_.w,viewport_.h};
         Rect ringBounds=viewport_.inset(-std::min(3.f,pad));
         Vec4 controlClip{ringBounds.x,ringBounds.y,ringBounds.w,ringBounds.h};
+        DrawList::ScopedOverlayGroup alertScope(out, DrawList::OverlayLayer::Alert);
         if (appearance.dimOpacity>0) {
-            out.beginOverlayGroup();
             out.uiOverlayRects.push_back(makeRectCmd(ctx,{0,0,ctx.vpW,ctx.vpH},0,Vec4::hex(0,clampf(appearance.dimOpacity,0,1))));
         }
         drawFloatingPanel(ctx,out,frame_,appearance.surface);

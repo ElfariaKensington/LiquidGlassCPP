@@ -157,17 +157,95 @@ struct DrawList {
     std::vector<TextCall> texts;
     std::vector<ImageCall> images;
 
+    // Overlay z-priority layers. Floating surfaces (panels, popovers, menus, alerts,
+    // tooltips) sort cleanly above lower-priority overlay controls regardless of draw order.
+    enum class OverlayLayer : uint8_t {
+        Content = 0,  // Default overlay controls (toolbar, form controls, scrollbars)
+        Panel   = 10, // Floating panels, sheets, revealed menu bar strip
+        Popover = 20, // Anchored popovers
+        Menu    = 30, // Context menus, PopUpButton dropdowns, menu bar dropdowns
+        Alert   = 40, // Modal alerts (dimmer + alert panel)
+        Tooltip = 60, // Tooltips (always topmost)
+    };
+
     // A floating surface and its subsequent overlay content form a compositing
     // group. A later group samples the completed earlier groups, including UI.
     struct OverlayStart {
-        size_t glass, rects, texts, images;
+        size_t glass = 0, rects = 0, texts = 0, images = 0;
+        uint8_t priority = static_cast<uint8_t>(OverlayLayer::Content);
+        bool sameOffsets(const OverlayStart& o) const {
+            return glass == o.glass && rects == o.rects && texts == o.texts && images == o.images;
+        }
         bool operator==(const OverlayStart&) const = default;
     };
     std::vector<OverlayStart> overlayStarts;
-    void beginOverlayGroup() {
-        OverlayStart start{glassOverlay.size(), uiOverlayRects.size(), texts.size(), images.size()};
-        if (start != OverlayStart{} && (overlayStarts.empty() || overlayStarts.back() != start))
+    uint8_t currentOverlayPriority_ = static_cast<uint8_t>(OverlayLayer::Content);
+
+    uint8_t currentOverlayPriority() const { return currentOverlayPriority_; }
+
+    void recordOverlayBoundary(uint8_t priority) {
+        OverlayStart start{glassOverlay.size(), uiOverlayRects.size(), texts.size(), images.size(), priority};
+        if (overlayStarts.empty() && start.sameOffsets({})) {
+            if (priority != static_cast<uint8_t>(OverlayLayer::Content)) overlayStarts.push_back(start);
+        } else if (!overlayStarts.empty() && overlayStarts.back().sameOffsets(start)) {
+            overlayStarts.back().priority = priority;
+        } else {
             overlayStarts.push_back(start);
+        }
+        currentOverlayPriority_ = priority;
+    }
+
+    void beginOverlayGroup(OverlayLayer layer) {
+        uint8_t effective = std::max(currentOverlayPriority_, static_cast<uint8_t>(layer));
+        recordOverlayBoundary(effective);
+    }
+
+    void beginOverlayGroup() {
+        beginOverlayGroup(OverlayLayer::Panel);
+    }
+
+    void restoreOverlayPriority(uint8_t priority) {
+        recordOverlayBoundary(priority);
+    }
+
+    struct ScopedOverlayGroup {
+        DrawList* list = nullptr;
+        uint8_t previousPriority = 0;
+        ScopedOverlayGroup(DrawList& out, OverlayLayer layer)
+            : list(&out), previousPriority(out.currentOverlayPriority()) {
+            uint8_t req = static_cast<uint8_t>(layer);
+            uint8_t effective = (req <= previousPriority && previousPriority > 0 && layer != OverlayLayer::Content)
+                ? static_cast<uint8_t>(std::min<int>(250, int(previousPriority) + 5))
+                : req;
+            out.recordOverlayBoundary(effective);
+        }
+        ~ScopedOverlayGroup() {
+            if (list) list->restoreOverlayPriority(previousPriority);
+        }
+        ScopedOverlayGroup(const ScopedOverlayGroup&) = delete;
+        ScopedOverlayGroup& operator=(const ScopedOverlayGroup&) = delete;
+    };
+
+    template<class GetOffset>
+    uint8_t overlayPriorityAt(size_t index, GetOffset getOffset) const {
+        uint8_t prio = static_cast<uint8_t>(OverlayLayer::Content);
+        for (const auto& s : overlayStarts) {
+            if (getOffset(s) > index) break;
+            prio = s.priority;
+        }
+        return prio;
+    }
+    uint8_t overlayPriorityAtGlass(size_t index) const {
+        return overlayPriorityAt(index, [](const OverlayStart& s) { return s.glass; });
+    }
+    uint8_t overlayPriorityAtRect(size_t index) const {
+        return overlayPriorityAt(index, [](const OverlayStart& s) { return s.rects; });
+    }
+    uint8_t overlayPriorityAtText(size_t index) const {
+        return overlayPriorityAt(index, [](const OverlayStart& s) { return s.texts; });
+    }
+    uint8_t overlayPriorityAtImage(size_t index) const {
+        return overlayPriorityAt(index, [](const OverlayStart& s) { return s.images; });
     }
     bool drawImage(const Image& image, Rect frame, ImageStyle style = {}) {
         if (!image || !(frame.w>0 && frame.h>0) || !std::isfinite(frame.right()) ||
@@ -199,6 +277,7 @@ struct DrawList {
         glassChrome.clear();
         glassOverlay.clear();
         overlayStarts.clear();
+        currentOverlayPriority_ = static_cast<uint8_t>(OverlayLayer::Content);
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();

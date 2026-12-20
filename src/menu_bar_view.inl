@@ -589,6 +589,7 @@ public:
         barFrame_ = strip;
 
         if (h > 1.0f) {
+            DrawList::ScopedOverlayGroup stripScope(dl, DrawList::OverlayLayer::Panel);
             Vec4 clip{strip.x, strip.y, strip.w, strip.h};
             if (customBarBackground) {
                 customBarBackground(strip, easedBar, ctx, dl);
@@ -644,7 +645,7 @@ public:
             float yOff = (1.0f - p) * -4.0f;
             Rect panel{lvl.panelRect.x, lvl.panelRect.y + yOff, lvl.panelRect.w, lvl.panelRect.h};
 
-            dl.beginOverlayGroup();
+            DrawList::ScopedOverlayGroup menuScope(dl, DrawList::OverlayLayer::Menu);
             Vec4 dBg = style.dropdownBackground.value_or(
                 ctx.darkMode ? Vec4{0.16f, 0.16f, 0.18f, 0.92f * p}
                              : Vec4{0.985f, 0.985f, 0.995f, 0.94f * p});
