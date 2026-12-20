@@ -1216,6 +1216,7 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
 
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
     if (text.empty()) return 0.0f;
+    if (!impl_->device || !impl_->ctx) return float(text.size()) * sizePt * 0.52f;
     return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
 }
 
