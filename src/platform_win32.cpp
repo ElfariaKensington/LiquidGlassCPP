@@ -192,6 +192,9 @@ static void cancelFileDialog(Win32Host& host) {
 }
 
 static FileDialogResult showFileDialog(Win32Host& host, const FileDialogOptions& options) {
+    if (options.mode == FileDialogMode::OpenFilesAndFolders) {
+        return {FileDialogStatus::Unavailable, {}, "Windows native file dialogs cannot combine file and folder selection"};
+    }
     HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(initialized)) return {FileDialogStatus::Unavailable, {}, "Native file dialogs require a single-threaded COM apartment"};
     struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } uninitialize;
@@ -752,6 +755,10 @@ void setClipboardText(const std::string& text) {
         SetClipboardData(CF_UNICODETEXT, hMem);
     }
     CloseClipboard();
+}
+
+FileDialogCapabilities queryFileDialogCapabilities() {
+    return {true, true, false, true};
 }
 
 SystemPreferences querySystemPreferences() {

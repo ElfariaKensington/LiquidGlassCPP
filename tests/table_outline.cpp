@@ -194,5 +194,12 @@ int main() {
     table.draw(ctx, dl, r);
     assert(customCellsDrawn > 0 && customCellsDrawn <= 5); // Only visible scrolled rows drawn
     assert(!dl.uiOverlayRects.empty()); // Scrollbar thumb drawn
+
+    // Overlay mode (for sheets/popovers) targets uiOverlayRects and tier 2
+    dl.clear();
+    outline.overlay = true;
+    outline.draw(ctx, dl, r);
+    assert(dl.uiMainRects.empty() && !dl.uiOverlayRects.empty() && !dl.texts.empty());
+    for (const auto& t : dl.texts) assert(t.tier == 2);
     return 0;
 }

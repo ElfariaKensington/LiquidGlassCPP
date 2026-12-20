@@ -79,6 +79,7 @@ public:
     TableConfig config{};
     Rect frame{};
     size_t outlineColumnIndex = 0;
+    bool overlay = false; // Draw into uiOverlayRects + tier 2 when hosted inside a sheet or popover
 
     std::function<void(const std::vector<std::string>&)> onSelectionChange;
     std::function<void(const std::vector<std::string>&)> onActivate;
@@ -633,16 +634,21 @@ public:
         return false;
     }
 
-    void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, Rect bounds = {}) {
+    void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, Rect bounds = {},
+              std::optional<bool> overlayOverride = std::nullopt) {
         if (bounds.w > 0 && bounds.h > 0) frame = bounds;
         if (frame.w <= 0 || frame.h <= 0) return;
         clampScroll();
+
+        bool useOverlay = overlayOverride.value_or(overlay);
+        auto& rects = useOverlay ? dl.uiOverlayRects : dl.uiMainRects;
+        int tier = useOverlay ? 2 : 1;
 
         Vec4 bg = config.backgroundColor.value_or(
             ctx.darkMode ? Vec4{0.11f, 0.11f, 0.13f, 0.72f} : Vec4{1.f, 1.f, 1.f, 0.75f});
         Vec4 divCol = config.dividerColor.value_or(
             ctx.darkMode ? Vec4{1.f, 1.f, 1.f, 0.10f} : Vec4{0.f, 0.f, 0.f, 0.08f});
-        dl.uiMainRects.push_back(makeRectCmd(ctx, frame, config.cornerRadius, bg, divCol, 1.0f));
+        rects.push_back(makeRectCmd(ctx, frame, config.cornerRadius, bg, divCol, 1.0f));
 
         auto colWidths = resolvedColumnWidths();
         Rect hdr = headerRect();
@@ -654,8 +660,8 @@ public:
                 ctx.darkMode ? Vec4{1.f, 1.f, 1.f, 0.06f} : Vec4{0.f, 0.f, 0.f, 0.035f});
             Vec4 hdrTxt = config.headerTextColor.value_or(
                 ctx.darkMode ? Vec4{1.f, 1.f, 1.f, 0.65f} : Vec4{0.15f, 0.15f, 0.18f, 0.70f});
-            dl.uiMainRects.push_back(makeRectCmd(ctx, hdr, 0.0f, hdrBg));
-            dl.uiMainRects.push_back(makeRectCmd(ctx, {hdr.x, hdr.bottom() - 1.0f, hdr.w, 1.0f}, 0.0f, divCol));
+            rects.push_back(makeRectCmd(ctx, hdr, 0.0f, hdrBg));
+            rects.push_back(makeRectCmd(ctx, {hdr.x, hdr.bottom() - 1.0f, hdr.w, 1.0f}, 0.0f, divCol));
             float cx = frame.x;
             float ty = hdr.center().y;
             for (size_t i = 0; i < columns_.size(); ++i) {
@@ -663,10 +669,10 @@ public:
                 Vec4 clip{cx, hdr.y, std::max(0.0f, std::min(cw, frame.right() - cx)), hdr.h};
                 if (clip.z > 2.0f) {
                     putTextCmd(ctx, dl, columns_[i].title, cx + 10.0f, ty,
-                               config.headerFontSize, FontWeight::Semibold, hdrTxt, 0, 1, clip);
+                               config.headerFontSize, FontWeight::Semibold, hdrTxt, 0, tier, clip);
                 }
                 if (i + 1 < columns_.size()) {
-                    dl.uiMainRects.push_back(makeRectCmd(ctx, {cx + cw - 1.0f, hdr.y + 4.0f, 1.0f, hdr.h - 8.0f}, 0.0f, divCol));
+                    rects.push_back(makeRectCmd(ctx, {cx + cw - 1.0f, hdr.y + 4.0f, 1.0f, hdr.h - 8.0f}, 0.0f, divCol));
                 }
                 cx += cw;
             }
@@ -701,11 +707,11 @@ public:
                 if (customRowBackground) {
                     customRowBackground(vr.id, rowRect, sel, hov, ctx, dl);
                 } else if (sel) {
-                    dl.uiMainRects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, selCol));
+                    rects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, selCol));
                 } else if (hov) {
-                    dl.uiMainRects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, hovCol));
+                    rects.push_back(makeRectCmd(ctx, highlightRect, 6.0f, hovCol));
                 } else if (config.alternatingRowBackgrounds && (idx % 2 == 1)) {
-                    dl.uiMainRects.push_back(makeRectCmd(ctx, rowRect, 0.0f, altCol));
+                    rects.push_back(makeRectCmd(ctx, rowRect, 0.0f, altCol));
                 }
 
                 float cx = body.x;
@@ -725,7 +731,7 @@ public:
                             Rect disc = disclosureRectForRow(vr, cx, rowY);
                             std::string chevron = vr.expanded ? "▾" : "▸";
                             putTextCmd(ctx, dl, chevron, disc.x + 3.0f, rowRect.center().y,
-                                       12.0f, FontWeight::Medium, sel ? selTxt : txtCol, 0, 1,
+                                       12.0f, FontWeight::Medium, sel ? selTxt : txtCol, 0, tier,
                                        {body.x, body.y, body.w, body.h});
                             contentOffsetX += config.disclosureWidth;
                         } else if (vr.depth > 0) {
@@ -742,7 +748,7 @@ public:
                         Vec4 clip{cx + contentOffsetX, rowY, std::max(0.0f, cw - contentOffsetX - config.intercellSpacingX), vr.height};
                         putTextCmd(ctx, dl, cellText, cx + contentOffsetX, rowRect.center().y, config.fontSize,
                                    vr.isGroup ? FontWeight::Semibold : FontWeight::Regular,
-                                   sel ? selTxt : txtCol, 0, 1, clip);
+                                   sel ? selTxt : txtCol, 0, tier, clip);
                     }
                     cx += cw;
                 }

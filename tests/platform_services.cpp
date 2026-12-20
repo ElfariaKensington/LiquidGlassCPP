@@ -56,11 +56,26 @@ int main() {
     assert(app.showFileDialog(options,response));
     native({FileDialogStatus::Accepted,{}, {}});
     assert(completed==3);
+    // Combined file + folder selection mode and capability reporting
+    auto dialogCaps = queryFileDialogCapabilities();
+#ifdef __APPLE__
+    assert(dialogCaps.openFiles && dialogCaps.openFolders && dialogCaps.openFilesAndFolders && dialogCaps.saveFile);
+#elif defined(_WIN32)
+    assert(dialogCaps.openFiles && dialogCaps.openFolders && !dialogCaps.openFilesAndFolders && dialogCaps.saveFile);
+#else
+    assert(!dialogCaps.openFilesAndFolders);
+#endif
+    options.mode = FileDialogMode::OpenFilesAndFolders;
+    options.multiple = true;
+    assert(app.showFileDialog(options, response));
+    assert(requested.mode == FileDialogMode::OpenFilesAndFolders && requested.multiple);
+    native({FileDialogStatus::Accepted, {"/example/bookmarks.html"}, {}});
+    assert(completed == 4 && !app.fileDialogPending());
     assert(app.showFileDialog(options,response));
     auto late = native;
     detail::WindowAccess::detach(app);
     late({FileDialogStatus::Accepted,{"/example/bookmarks.html"},{}});
-    assert(cancels==2 && completed==3 && app.closes==1 && !app.fileDialogPending());
+    assert(cancels==2 && completed==4 && app.closes==1 && !app.fileDialogPending());
     assert(!app.showFileDialog(options,response));
     detail::WindowAccess::updatePreferences(app,{false});
     detail::WindowAccess::updatePreferences(app,{false});

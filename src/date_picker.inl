@@ -114,6 +114,7 @@ public:
     DatePickerElements elements = DatePickerElements::YearMonthDay;
     DatePickerFormat format = DatePickerFormat::systemDefault();
     Rect frame{};
+    bool overlay = false; // Draw into uiOverlayRects + tier 2 when hosted inside a sheet or popover
     std::optional<DateTimeValue> minDate;
     std::optional<DateTimeValue> maxDate;
     std::function<void(const DateTimeValue&)> onChange;
@@ -550,10 +551,15 @@ public:
         return false;
     }
 
-    void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, Rect bounds = {}) {
+    void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, Rect bounds = {},
+              std::optional<bool> overlayOverride = std::nullopt) {
         if (bounds.w > 0 && bounds.h > 0) frame = bounds;
         if (frame.w <= 0 || frame.h <= 0) return;
         rebuildLayout(frame, r);
+
+        bool useOverlay = overlayOverride.value_or(overlay);
+        auto& rects = useOverlay ? dl.uiOverlayRects : dl.uiMainRects;
+        int tier = useOverlay ? 2 : 1;
 
         float alpha = state_.enabled ? 1.0f : 0.45f;
         if (config.drawsBackground || config.bordered) {
@@ -567,15 +573,15 @@ public:
                     ctx.darkMode ? Vec4{1.f, 1.f, 1.f, 0.16f} : Vec4{0.f, 0.f, 0.f, 0.14f})
                 : Vec4{0, 0, 0, 0};
             border.w *= alpha;
-            dl.uiMainRects.push_back(makeRectCmd(ctx, frame, config.cornerRadius, bg, border,
-                                                 config.bordered ? 1.0f : 0.0f));
+            rects.push_back(makeRectCmd(ctx, frame, config.cornerRadius, bg, border,
+                                        config.bordered ? 1.0f : 0.0f));
         }
 
         if (config.showFocusRing && state_.focused && state_.enabled) {
             Rect ringRect{frame.x - 1.5f, frame.y - 1.5f, frame.w + 3.0f, frame.h + 3.0f};
             Vec4 ringCol = config.focusRingColor.value_or(Vec4{0.0f, 0.48f, 1.0f, 0.65f});
-            dl.uiMainRects.push_back(makeRectCmd(ctx, ringRect, config.cornerRadius + 1.5f,
-                                                 {0, 0, 0, 0}, ringCol, 2.0f));
+            rects.push_back(makeRectCmd(ctx, ringRect, config.cornerRadius + 1.5f,
+                                        {0, 0, 0, 0}, ringCol, 2.0f));
         }
 
         Vec4 textCol = config.textColor.value_or(
@@ -593,13 +599,13 @@ public:
             const auto& seg = layoutCache_[i];
             bool selected = state_.focused && state_.enabled && (int)i == activeSegment_;
             if (selected) {
-                dl.uiMainRects.push_back(makeRectCmd(ctx, seg.rect, 4.5f, hlBg, {}, 0.0f, {}, 0.0f, 0.0f, clip));
+                rects.push_back(makeRectCmd(ctx, seg.rect, 4.5f, hlBg, {}, 0.0f, {}, 0.0f, 0.0f, clip));
             }
             putTextCmd(ctx, dl, seg.text, seg.rect.x + config.segmentPaddingX, textY,
-                       config.fontSize, config.fontWeight, selected ? hlTxt : textCol, 0, 1, clip);
+                       config.fontSize, config.fontWeight, selected ? hlTxt : textCol, 0, tier, clip);
             if (!seg.trailingSep.empty()) {
                 putTextCmd(ctx, dl, seg.trailingSep, seg.rect.right(), textY,
-                           config.fontSize, config.fontWeight, sepCol, 0, 1, clip);
+                           config.fontSize, config.fontWeight, sepCol, 0, tier, clip);
             }
         }
     }

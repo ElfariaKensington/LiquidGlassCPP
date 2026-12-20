@@ -203,6 +203,15 @@ public:
     void start(Window parent, const FileDialogOptions& options) {
         mode_ = options.mode;
         multiple_ = options.multiple;
+        if (options.mode == FileDialogMode::OpenFilesAndFolders) {
+            g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
+                auto self = *static_cast<Hold*>(data);
+                self->finish({FileDialogStatus::Unavailable, {},
+                              "XDG Desktop Portal file chooser cannot combine file and folder selection"});
+                return G_SOURCE_REMOVE;
+            }, new Hold(shared_from_this()), [](gpointer data) { delete static_cast<Hold*>(data); });
+            return;
+        }
         if (!bus_) {
             g_idle_add_full(G_PRIORITY_DEFAULT,[](gpointer data) -> gboolean {
                 auto self = *static_cast<Hold*>(data);
@@ -519,6 +528,21 @@ static GDBusConnection* linuxSystemBus() {
         return conn;
     }();
     return bus;
+}
+
+static bool linuxBusHasOwner(GDBusConnection* bus, const char* busName) {
+    if (!bus || !busName) return false;
+    GError* err = nullptr;
+    GVariant* reply = g_dbus_connection_call_sync(
+        bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "NameHasOwner", g_variant_new("(s)", busName),
+        G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 150, nullptr, &err);
+    if (err) g_error_free(err);
+    if (!reply) return false;
+    gboolean owned = FALSE;
+    g_variant_get(reply, "(b)", &owned);
+    g_variant_unref(reply);
+    return owned == TRUE;
 }
 
 // Linux Global Menu (Option 3): exports AppMenuBar over com.canonical.dbusmenu
