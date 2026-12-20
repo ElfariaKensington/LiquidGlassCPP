@@ -1439,11 +1439,16 @@ inline void drawGlassMenu(const ElementContext& ctx, DrawList& out, const ThemeC
 
 // --- Native macOS 27 NSPopover Spring & Anchor-Scaled Transform ---
 inline void stepPopoverSpring(Spring1D& anim, bool open, float dt) {
-    // Crisp bouncy bloom on open (0.27s / 0.56 damping), fast clean retract on close (0.14s / 0.95).
-    anim.response = open ? 0.27f : 0.14f;
-    anim.dampingRatio = open ? 0.56f : 0.95f;
+    if (dt <= 0.0f) return;
+    // Starts at the beak tip and grows through full size with subtle overshoot on open
+    // (0.31s / 0.74 damping), and retracts smoothly back into the beak on close (0.32s / 0.89).
     anim.target = open ? 1.0f : 0.0f;
-    anim.step(dt);
+    anim.response = open ? 0.31f : 0.32f;
+    anim.dampingRatio = open ? 0.74f : 0.89f;
+    int steps = std::clamp(int(std::ceil(dt * 240.0f)), 1, 12);
+    float sub = dt / float(steps);
+    for (int i = 0; i < steps; ++i)
+        anim.step(sub);
 }
 
 struct PopoverTransform {
