@@ -75,7 +75,7 @@ bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
 
 // Splits a glass command list into sequential non-overlapping depth layers
 // so any glass drawn over another glass refracts strictly 1 layer underneath.
-std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(const std::vector<GlassCmdGPU>& cmds) {
+std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
     std::vector<std::vector<GlassCmdGPU>> layers;
     for (const auto& cmd : cmds) {
         if (layers.empty()) {
@@ -152,20 +152,18 @@ struct MetalRenderer::Impl {
     id<MTLRenderPipelineState> pipeUIRect = nil;
     id<MTLRenderPipelineState> pipeText = nil;
     id<MTLRenderPipelineState> pipeColorText = nil;
+    id<MTLRenderPipelineState> pipePopupSource = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
 
     // Offscreen textures for multi-tier 1-layer-behind optical compositing + 4-level Kawase blur pyramid
     id<MTLTexture> sceneTex = nil;
     id<MTLTexture> midSceneTex = nil;
     id<MTLTexture> chromeSceneTex = nil;
-    id<MTLTexture> blurHalfA = nil;
-    id<MTLTexture> blurHalfB = nil;
-    id<MTLTexture> blurQuarterA = nil;
-    id<MTLTexture> blurQuarterB = nil;
-    id<MTLTexture> blurEighthA = nil;
-    id<MTLTexture> blurEighthB = nil;
-    id<MTLTexture> blurSixteenthA = nil;
-    id<MTLTexture> blurSixteenthB = nil;
+    struct BlurTargets {
+        id<MTLTexture> halfA, halfB, quarterA, quarterB, eighthA, eighthB, sixteenthA, sixteenthB;
+    };
+    BlurTargets sceneBlur{}, popupBlur{};
+    id<MTLTexture> popupSource = nil;
 
     // Dynamic 2x Retina CoreText atlas
     static constexpr int kAtlasSize = 2048;
@@ -180,6 +178,7 @@ struct MetalRenderer::Impl {
     float scale = 2.0f;
 
     std::string pendingCapturePath;
+    HDRFrameCompletion pendingHDRCompletion;
 
     id<MTLTexture> makeTexture(int w, int h, MTLPixelFormat fmt = MTLPixelFormatRGBA16Float) {
         w = std::max(1, w);
@@ -193,20 +192,20 @@ struct MetalRenderer::Impl {
         return [device newTextureWithDescriptor:desc];
     }
 
+    BlurTargets makeBlurTargets(int w, int h) {
+        return {makeTexture(w / 2, h / 2),   makeTexture(w / 2, h / 2),
+                makeTexture(w / 4, h / 4),   makeTexture(w / 4, h / 4),
+                makeTexture(w / 8, h / 8),   makeTexture(w / 8, h / 8),
+                makeTexture(w / 16, h / 16), makeTexture(w / 16, h / 16)};
+    }
+
     void rebuildTargets(int pw, int ph) {
         pixelW = std::max(2, pw);
         pixelH = std::max(2, ph);
         sceneTex       = makeTexture(pixelW, pixelH);
         midSceneTex    = makeTexture(pixelW, pixelH);
         chromeSceneTex = makeTexture(pixelW, pixelH);
-        blurHalfA      = makeTexture(pixelW / 2, pixelH / 2);
-        blurHalfB      = makeTexture(pixelW / 2, pixelH / 2);
-        blurQuarterA   = makeTexture(pixelW / 4, pixelH / 4);
-        blurQuarterB   = makeTexture(pixelW / 4, pixelH / 4);
-        blurEighthA    = makeTexture(pixelW / 8, pixelH / 8);
-        blurEighthB    = makeTexture(pixelW / 8, pixelH / 8);
-        blurSixteenthA = makeTexture(pixelW / 16, pixelH / 16);
-        blurSixteenthB = makeTexture(pixelW / 16, pixelH / 16);
+        sceneBlur = makeBlurTargets(pixelW, pixelH);
     }
 
     const CachedTextRun& getOrRasterizeText(const std::string& text, float sizePt, FontWeight weight, uint8_t toolbarCoverage = 0) {
@@ -384,7 +383,9 @@ struct MetalRenderer::Impl {
         return insIt->second;
     }
 
-    void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex) {
+    void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex, const BlurTargets& blur) {
+        const auto& [blurHalfA, blurHalfB, blurQuarterA, blurQuarterB,
+                     blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB] = blur;
         auto encodePass = [&](id<MTLTexture> dst, id<MTLTexture> src, id<MTLRenderPipelineState> pipe, float offset) {
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = dst;
@@ -413,7 +414,7 @@ struct MetalRenderer::Impl {
     }
 
     void encodeTexts(id<MTLRenderCommandEncoder> enc,
-                     const std::vector<DrawList::TextCall>& calls,
+                     std::span<const DrawList::TextCall> calls,
                      int tier, float vpW, float vpH) {
         id<MTLTexture> bound = nil;
         TextUniformsGPU tu{vpW, vpH};
@@ -517,10 +518,10 @@ struct MetalRenderer::Impl {
     }
 
     void drawLayer(id<MTLRenderCommandEncoder> enc, std::span<const UIRectCmdGPU> rects,
-                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+                   std::span<const ImageCall> images, ImageLayer layer, Rect viewport, size_t rectOffset = 0) {
         detail::drawLayer(rects,images,layer,viewport,
             [&](auto batch) { drawUIRectsCulled(enc, batch); },
-            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(enc, image,u); });
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(enc, image,u); }, rectOffset);
     }
 
     void drawUIRectsCulled(id<MTLRenderCommandEncoder> enc, std::span<const UIRectCmdGPU> rects) {
@@ -590,11 +591,11 @@ struct MetalRenderer::Impl {
         return out;
     }
 
-    void saveTextureToPNG(id<MTLTexture> tex, const std::string& path) {
+    HDRFrameStats captureTexture(id<MTLTexture> tex, const std::string& path) {
         int w = (int)tex.width;
         int h = (int)tex.height;
         std::vector<uint8_t> rgba((size_t)w * h * 4);
-        float maxRGB = 0.0f;
+        HDRFrameStats stats{w,h,0,0,true};
         if (tex.pixelFormat == MTLPixelFormatRGBA16Float) {
             std::vector<uint16_t> fp16((size_t)w * h * 4);
             [tex getBytes:fp16.data() bytesPerRow:(NSUInteger)w * 8 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
@@ -602,23 +603,27 @@ struct MetalRenderer::Impl {
                 float r = halfToFloat(fp16[i + 0]);
                 float g = halfToFloat(fp16[i + 1]);
                 float b = halfToFloat(fp16[i + 2]);
-                maxRGB = std::max(maxRGB, std::max(r, std::max(g, b)));
+                const float peak = std::max(r, std::max(g, b));
+                stats.maxRGB = std::max(stats.maxRGB, peak);
+                if (peak > 1.0f) ++stats.pixelsAboveSDR;
                 rgba[i + 0] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
                 rgba[i + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
                 rgba[i + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
                 rgba[i + 3] = 255;
             }
             if (std::getenv("LG_LOG_HDR")) {
-                fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), maxRGB);
+                fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), stats.maxRGB);
             }
         } else {
             [tex getBytes:rgba.data() bytesPerRow:(NSUInteger)w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
             // Convert BGRA -> RGBA
             for (size_t i = 0; i < rgba.size(); i += 4) {
                 std::swap(rgba[i], rgba[i + 2]);
+                stats.maxRGB = std::max(stats.maxRGB, float(std::max({rgba[i],rgba[i+1],rgba[i+2]}))/255.f);
                 rgba[i + 3] = 255;
             }
         }
+        if (path.empty()) return stats;
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4, cs,
                                                  (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
@@ -634,6 +639,7 @@ struct MetalRenderer::Impl {
         CGImageRelease(cg);
         CGContextRelease(ctx);
         CGColorSpaceRelease(cs);
+        return stats;
     }
 };
 
@@ -717,6 +723,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     impl_->pipeBackdrop   = makePipe(@"fullscreen_vert", @"backdrop_frag", false);
     impl_->pipeKawaseDown = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
     impl_->pipeKawaseUp   = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
+    impl_->pipePopupSource = makePipe(@"fullscreen_vert", @"popup_source_frag", false);
     impl_->pipeGlass      = makePipe(@"fullscreen_vert", @"glass_frag", true);
     impl_->pipeImage      = makePipe(@"fullscreen_vert", @"image_frag", true);
     impl_->pipeUIRect     = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
@@ -758,7 +765,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     ad.storageMode = MTLStorageModeShared;
     impl_->textAtlas = [impl_->device newTextureWithDescriptor:ad];
 
-    return impl_->pipeBackdrop && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
+    return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
@@ -778,6 +785,12 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
     return std::max(0.0f, r.wPt - 4.0f);
 }
 
+bool MetalRenderer::measureNextFrameHDR(HDRFrameCompletion completion) {
+    if (!completion || impl_->pendingHDRCompletion) return false;
+    impl_->pendingHDRCompletion = std::move(completion);
+    return true;
+}
+
 bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     impl_->pendingCapturePath = path;
     return true;
@@ -795,7 +808,10 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         layer.colorspace = impl_->layer.colorspace;
         layer.opaque = NO;
     }
+    // A later glass layer may need to sample the previous contents.
+    if (layer.framebufferOnly) layer.framebufferOnly = NO;
     int pw = (int)std::round(b.w * impl_->scale), ph = (int)std::round(b.h * impl_->scale);
+    if (pw <= 0 || ph <= 0) return;
     if (layer.drawableSize.width != pw || layer.drawableSize.height != ph)
         layer.drawableSize = CGSizeMake(pw, ph);
     id<CAMetalDrawable> target = [layer nextDrawable];
@@ -806,7 +822,10 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    auto enc = [cb renderCommandEncoderWithDescriptor:rp];
+    id<MTLRenderCommandEncoder> enc = nil;
+    auto beginPass = [&]() {
+        if (!enc) enc = [cb renderCommandEncoderWithDescriptor:rp];
+    };
     // Leave the main drawable dimensions intact after scissoring this pass.
     int oldW = impl_->pixelW, oldH = impl_->pixelH;
     impl_->pixelW = pw;
@@ -816,27 +835,75 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     };
     auto labels = popup.texts;
     for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
-    auto tier = [&](std::vector<GlassCmdGPU> glass, std::vector<UIRectCmdGPU> rects, int level) {
-        for (auto& g : glass) {
-            g.viewportW = b.w; g.viewportH = b.h;
-            g.pointerX -= b.x; g.pointerY -= b.y;
-            clip(g.clipRect);
-            for (unsigned j=0; j<g.shapeCount && j<kMaxShapesPerGroup; ++j) {
-                g.shapes[j].cx -= b.x; g.shapes[j].cy -= b.y;
-            }
+    const Vec4 parentRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
+    auto snapshot = [&]() {
+        [enc endEncoding];
+        enc = nil;
+        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        // Keep the actual drawable transparent outside the panel. Only the
+        // sampling texture includes the parent, even beyond its window edge.
+        if (!impl_->popupSource || impl_->popupSource.width != target.texture.width ||
+            impl_->popupSource.height != target.texture.height) {
+            impl_->popupSource = impl_->makeTexture(pw, ph);
+            impl_->popupBlur = impl_->makeBlurTargets(pw, ph);
         }
+        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = impl_->popupSource;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto copy = [cb renderCommandEncoderWithDescriptor:pass];
+        Vec4 crop{b.x / parentRect.z, b.y / parentRect.w, b.w / parentRect.z, b.h / parentRect.w};
+        [copy setRenderPipelineState:impl_->pipePopupSource];
+        [copy setFragmentTexture:impl_->sceneTex atIndex:0];
+        [copy setFragmentTexture:target.texture atIndex:1];
+        [copy setFragmentBytes:&crop length:sizeof(crop) atIndex:0];
+        [copy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [copy endEncoding];
+        impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur);
+    };
+    auto glass = [&](std::span<const GlassCmdGPU> commands) {
+        for (auto& batch : splitIntoDepthLayers(commands)) {
+            for (auto& g : batch) {
+                g.viewportW = b.w; g.viewportH = b.h;
+                g.pointerX -= b.x; g.pointerY -= b.y;
+                clip(g.clipRect);
+                for (unsigned j=0; j<g.shapeCount && j<kMaxShapesPerGroup; ++j) {
+                    g.shapes[j].cx -= b.x; g.shapes[j].cy -= b.y;
+                }
+            }
+            const bool local = enc != nil;
+            if (local) snapshot();
+            beginPass();
+            const auto& blur = local ? impl_->popupBlur : impl_->sceneBlur;
+            impl_->drawGlassCulled(enc, batch, local ? impl_->popupSource : impl_->sceneTex,
+                                   blur.halfB, blur.quarterB, local ? Vec4{} : parentRect);
+        }
+    };
+    auto ui = [&](std::span<const UIRectCmdGPU> commands, std::span<const ImageCall> images,
+                  std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t rectOffset = 0) {
+        if (commands.empty() &&
+            std::none_of(images.begin(), images.end(), [&](const auto& i) { return i.style.layer == level; }) &&
+            std::none_of(texts.begin(), texts.end(), [&](const auto& t) { return t.tier == tier; })) return;
+        std::vector<UIRectCmdGPU> rects(commands.begin(), commands.end());
         for (auto& r : rects) {
             r.viewportW = b.w; r.viewportH = b.h;
             r.x -= b.x; r.y -= b.y; clip(r.clipRect);
         }
-        // Geometry is panel-local. Refraction samples parent coordinates at the original scale.
-        Vec4 sourceRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
-        impl_->drawGlassCulled(enc, glass, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB, sourceRect);
-        impl_->drawLayer(enc, rects, popup.images, level == 1 ? ImageLayer::Main : ImageLayer::Overlay, b);
-        impl_->encodeTexts(enc, labels, level, b.w,b.h);
+        beginPass();
+        impl_->drawLayer(enc, rects, images, level, b, rectOffset);
+        impl_->encodeTexts(enc, texts, tier, b.w, b.h);
     };
-    tier(popup.glassMain,popup.uiMainRects,1);
-    tier(popup.glassOverlay,popup.uiOverlayRects,2);
+    ui(popup.backdropRects, popup.images, labels, ImageLayer::Backdrop, 0);
+    glass(popup.glassMain);
+    ui(popup.uiMainRects, popup.images, labels, ImageLayer::Main, 1);
+    glass(popup.glassChrome);
+    for (const auto& group : detail::overlayGroups(popup)) {
+        glass(group.glass);
+        auto texts = std::span(labels).subspan(group.textOffset, group.texts.size());
+        ui(group.rects, group.images, texts, ImageLayer::Overlay, 2, group.rectOffset);
+    }
+    glass(popup.glassTopLens);
+    beginPass(); // Clear an empty popup.
     impl_->pixelW = oldW;
     impl_->pixelH = oldH;
     [enc endEncoding];
@@ -895,7 +962,7 @@ void MetalRenderer::render(const DrawList& list) {
             id<MTLTexture> srcTex = impl_->sceneTex;
             for (size_t li = 0; li < mainLayers.size(); ++li) {
                 bool isLast = (li + 1 == mainLayers.size());
-                impl_->runBlurPyramid(cb, srcTex);
+                impl_->runBlurPyramid(cb, srcTex, impl_->sceneBlur);
                 id<MTLTexture> dstTex = (srcTex == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex;
 
                 MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -908,7 +975,7 @@ void MetalRenderer::render(const DrawList& list) {
                 [enc setFragmentTexture:srcTex atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-                impl_->drawGlassCulled(enc, mainLayers[li], srcTex, impl_->blurHalfB, impl_->blurQuarterB);
+                impl_->drawGlassCulled(enc, mainLayers[li], srcTex, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
                 if (isLast) {
                     impl_->drawLayer(enc, list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
                     impl_->encodeTexts(enc, list.texts, 1, vpW, vpH);
@@ -922,7 +989,7 @@ void MetalRenderer::render(const DrawList& list) {
         // --- PASS 2.5: Chrome Blur Layer (Docked Sidebar) ---
         id<MTLTexture> overlaySourceTex = curTex;
         if (!list.glassChrome.empty()) {
-            impl_->runBlurPyramid(cb, curTex);
+            impl_->runBlurPyramid(cb, curTex, impl_->sceneBlur);
             id<MTLTexture> dstTex = (curTex == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex;
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = dstTex;
@@ -934,63 +1001,44 @@ void MetalRenderer::render(const DrawList& list) {
             [enc setFragmentTexture:curTex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            impl_->drawGlassCulled(enc, list.glassChrome, curTex, impl_->blurHalfB, impl_->blurQuarterB);
+            impl_->drawGlassCulled(enc, list.glassChrome, curTex, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
             [enc endEncoding];
             overlaySourceTex = dstTex;
         }
 
         // --- PASS 3: Multi-layer Overlay Glass (Floating Sidebar, Toolbar Pills, Menu, Popover) + Overlay UI ---
         // Preserve the completed scene and its matching blur pyramid for an overflow panel.
-        bool needsScene = !list.glassTopLens.empty() ||
-            (list.popupTarget && list.popupTarget->popupFrame.w > 0);
+        const bool hasPopup = list.popupTarget && list.popupTarget->popupFrame.w > 0;
+        const bool needsScene = !list.glassTopLens.empty() || hasPopup;
         id<MTLTexture> pass3Target = needsScene ? impl_->sceneTex : drawable.texture;
-        auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
-        if (ovLayers.empty()) {
+        id<MTLTexture> ovSrc = overlaySourceTex;
+        auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
+        for (size_t i = 0; i < passes.size(); ++i) {
+            const auto& pass = passes[i];
+            bool isLast = i + 1 == passes.size();
+            if (!pass.glass.empty()) impl_->runBlurPyramid(cb, ovSrc, impl_->sceneBlur);
+            id<MTLTexture> ovDst = isLast ? pass3Target :
+                (ovSrc == impl_->midSceneTex ? impl_->chromeSceneTex : impl_->midSceneTex);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = pass3Target;
+            rp.colorAttachments[0].texture = ovDst;
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
 
             [enc setRenderPipelineState:impl_->pipeBlit];
-            [enc setFragmentTexture:overlaySourceTex atIndex:0];
+            [enc setFragmentTexture:ovSrc atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-            impl_->drawLayer(enc, list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-            impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
+            if (!pass.glass.empty())
+                impl_->drawGlassCulled(enc, pass.glass, ovSrc, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
+            impl_->drawLayer(enc, pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
+            impl_->encodeTexts(enc, pass.texts, 2, vpW, vpH);
             [enc endEncoding];
-        } else {
-            id<MTLTexture> ovSrc = overlaySourceTex;
-            for (size_t li = 0; li < ovLayers.size(); ++li) {
-                bool isLast = (li + 1 == ovLayers.size());
-                impl_->runBlurPyramid(cb, ovSrc);
-                id<MTLTexture> ovDst = isLast
-                    ? pass3Target
-                    : ((ovSrc == impl_->midSceneTex) ? impl_->chromeSceneTex : impl_->midSceneTex);
-
-                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-                rp.colorAttachments[0].texture = ovDst;
-                rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-
-                [enc setRenderPipelineState:impl_->pipeBlit];
-                [enc setFragmentTexture:ovSrc atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-
-                impl_->drawGlassCulled(enc, ovLayers[li], ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
-                if (isLast) {
-                    impl_->drawLayer(enc, list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-                    impl_->encodeTexts(enc, list.texts, 2, vpW, vpH);
-                }
-                [enc endEncoding];
-                ovSrc = ovDst;
-            }
+            ovSrc = ovDst;
         }
 
         // --- PASS 4 (Top Lens: Sidebar Glass Bubble / Toolbar Segmented Lens): Refract strictly 1 layer behind ---
         if (needsScene) {
-            impl_->runBlurPyramid(cb, impl_->sceneTex);
+            impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = drawable.texture;
             rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -1001,17 +1049,26 @@ void MetalRenderer::render(const DrawList& list) {
             [enc setFragmentTexture:impl_->sceneTex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-            impl_->drawGlassCulled(enc, list.glassTopLens, impl_->sceneTex, impl_->blurHalfB, impl_->blurQuarterB);
+            impl_->drawGlassCulled(enc, list.glassTopLens, impl_->sceneTex, impl_->sceneBlur.halfB, impl_->sceneBlur.quarterB);
             [enc endEncoding];
         }
 
+        // The popup must include any final lens drawn over the window UI.
+        if (hasPopup && !list.glassTopLens.empty()) {
+            auto copy = [cb blitCommandEncoder];
+            [copy copyFromTexture:drawable.texture toTexture:impl_->sceneTex];
+            [copy endEncoding];
+            impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur);
+        }
         [cb presentDrawable:drawable];
         [cb commit];
 
-        if (!impl_->pendingCapturePath.empty()) {
+        if (!impl_->pendingCapturePath.empty() || impl_->pendingHDRCompletion) {
             [cb waitUntilCompleted];
-            impl_->saveTextureToPNG(drawable.texture, impl_->pendingCapturePath);
-            impl_->pendingCapturePath.clear();
+            auto path = std::exchange(impl_->pendingCapturePath, {});
+            auto stats = impl_->captureTexture(drawable.texture,path);
+            auto complete = std::exchange(impl_->pendingHDRCompletion, {});
+            if (complete) complete(stats);
         }
     }
 }

@@ -35,6 +35,10 @@ struct ElementContext {
     float hdrHoverShine = 0.16f;     // Refined default hover shine (0 = off, 1 = strong)
     float hdrPressShine = 0.24f;     // Refined default mouse-down/touch shine (0 = off, 1 = strong)
     float hdrMaxHeadroom = 1.26f;    // Subtle EDR ceiling in extended sRGB (1.0 = pure SDR)
+    float displayHeadroom = 1.0f;   // Linear headroom from the window's display
+    float hdrRestingExposure = 1.0f;
+    float hdrRestingRimStrength = .14f;
+    float hdrRestingSheenOpacity = 0.0f;
     bool pointerDown = false;
     const AppCustomization* custom = nullptr;
     bool blackBackdrop = false; // Dark toolbar over black content instead of the window gray.
@@ -225,6 +229,10 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.hdrHoverShine      = ctx.enableHoverHdrShine ? std::max(0.0f, ctx.hdrHoverShine) : 0.0f;
     cmd.hdrPressShine      = ctx.enablePressHdrShine ? std::max(0.0f, ctx.hdrPressShine) : 0.0f;
     cmd.hdrMaxHeadroom     = std::max(1.0f, ctx.hdrMaxHeadroom);
+    cmd.hdrDisplayHeadroom = ctx.windowActive ? std::max(1.0f, ctx.displayHeadroom) : 1.0f;
+    cmd.hdrRestingExposure = std::max(1.0f, ctx.hdrRestingExposure);
+    cmd.hdrRestingRimStrength = clampf(ctx.hdrRestingRimStrength, 0, 1);
+    cmd.hdrRestingSheenOpacity = clampf(ctx.hdrRestingSheenOpacity, 0, 1);
     cmd.hoverRimBias            = 0.0f;
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
@@ -539,6 +547,9 @@ enum class TextEditAction {
 };
 
 struct TextEditState {
+private:
+    bool secureEntry_ = false;
+public:
     std::string text;
     size_t caret = 0;
     size_t selAnchor = 0;
@@ -559,6 +570,38 @@ struct TextEditState {
     std::function<bool(size_t, size_t, const std::string&)> shouldChangeText;
 
     bool canEdit() const { return isEditable && isSelectable; }
+    bool isSecureEntry() const { return secureEntry_; }
+    // Enable before supplying a secret. The setting is intentionally one-way
+    // for this editor's lifetime, so a later style or redraw cannot reveal it.
+    void enableSecureEntry() {
+        if (secureEntry_) return;
+        secureEntry_ = true;
+        allowsNewlines = false;
+        clearHistory();
+        cachedMeasureText.clear();
+        cachedMeasureWeight = -1;
+        charBoundaries = {0}; charXs = {0.f};
+    }
+    std::string displayRange(size_t first, size_t last, bool preserveLineBreaks = false) const {
+        first = std::min(first,text.size());
+        last = std::clamp(last,first,text.size());
+        if (!secureEntry_) return text.substr(first,last-first);
+        std::string masked;
+        for (size_t i=first; i<last; i=nextChar(i)) {
+            if (preserveLineBreaks && text[i]=='\n') masked += '\n';
+            else masked += "\xe2\x80\xa2";
+        }
+        return masked;
+    }
+    std::string displayText(bool preserveLineBreaks = false) const { return displayRange(0,text.size(),preserveLineBreaks); }
+    void clearSecureValue() {
+        if (!secureEntry_) return;
+        text.clear(); caret = selAnchor = 0; scrollX = 0;
+        mouseSelecting = false;
+        cachedMeasureText.clear(); cachedMeasureWeight = -1;
+        charBoundaries = {0}; charXs = {0.f};
+        clearHistory();
+    }
 
     // Cached layout metrics updated automatically by drawTextField / drawGlassSearchBar
     float lastTextOriginX = 0.0f;
@@ -582,6 +625,7 @@ struct TextEditState {
 
     void setText(const std::string& s, bool selectAll = false) {
         text = s;
+        if (secureEntry_) clearHistory();
         if (selectAll) { selAnchor = 0; caret = text.size(); }
         else           { selAnchor = caret = text.size(); }
         scrollX = 0.0f;
@@ -593,7 +637,7 @@ struct TextEditState {
     size_t selMin() const { return std::min(caret, selAnchor); }
     size_t selMax() const { return std::max(caret, selAnchor); }
     std::string selectedText() const {
-        return hasSelection() ? text.substr(selMin(), selMax() - selMin()) : std::string{};
+        return !secureEntry_ && hasSelection() ? text.substr(selMin(), selMax() - selMin()) : std::string{};
     }
 
     void clampOffsets() {
@@ -622,12 +666,14 @@ struct TextEditState {
     }
 
     size_t prevWord(size_t p) const {
+        if (secureEntry_) return 0;
         while (p > 0 && !isWordByte((unsigned char)text[prevChar(p)])) p = prevChar(p);
         while (p > 0 &&  isWordByte((unsigned char)text[prevChar(p)])) p = prevChar(p);
         return p;
     }
 
     size_t nextWord(size_t p) const {
+        if (secureEntry_) return text.size();
         while (p < text.size() && !isWordByte((unsigned char)text[p])) p = nextChar(p);
         while (p < text.size() &&  isWordByte((unsigned char)text[p])) p = nextChar(p);
         return p;
@@ -645,6 +691,7 @@ struct TextEditState {
         if (!isSelectable) return;
         clampOffsets();
         if (text.empty()) { selAnchor = caret = 0; return; }
+        if (secureEntry_) { selAnchor = 0; caret = text.size(); return; }
         size_t idx = (p >= text.size()) ? prevChar(text.size()) : p;
         unsigned char c = (unsigned char)text[idx];
         if (isWordByte(c)) {
@@ -682,7 +729,7 @@ struct TextEditState {
         breakUndoCoalescing();
     }
     void pushUndo() {
-        if (!allowsUndo) { clearHistory(); return; }
+        if (!allowsUndo || secureEntry_) { clearHistory(); return; }
         redoStack.clear();
         if (!undoStack.empty() && undoStack.back().text == text && undoStack.back().caret == caret &&
             undoStack.back().anchor == selAnchor) return;
@@ -717,11 +764,11 @@ struct TextEditState {
         if (!canEdit()) return false;
         if (!replacement.empty()) {
             if (inputFilter) replacement = inputFilter(replacement);
-            replacement = filterPrintableUTF8(replacement, !typing, allowsNewlines);
+            replacement = filterPrintableUTF8(replacement, !typing, allowsNewlines && !secureEntry_);
             if (replacement.empty()) return false;
         } else if (first == last) return false;
         if (!acceptsReplacement(first, last, replacement)) return false;
-        const bool group = typing && replacement != " " && allowsUndo;
+        const bool group = typing && replacement != " " && allowsUndo && !secureEntry_;
         if (!group || !typingBurst || first != last) pushUndo();
         text.replace(first, last - first, replacement);
         caret = selAnchor = first + replacement.size();
@@ -733,7 +780,7 @@ struct TextEditState {
     bool restoreHistory(bool redo, float nowTime) {
         auto& source = redo ? redoStack : undoStack;
         auto& target = redo ? undoStack : redoStack;
-        if (!allowsUndo || source.empty() || !acceptsReplacement(0, text.size(), source.back().text))
+        if (secureEntry_ || !allowsUndo || source.empty() || !acceptsReplacement(0, text.size(), source.back().text))
             return false;
         target.push_back({text, caret, selAnchor});
         text = std::move(source.back().text);
@@ -757,11 +804,18 @@ struct TextEditState {
         lastTextOriginX = textOriginX;
         lastTextAreaW = std::max(1.0f, textAreaW);
         int wInt = (int)weight;
-        if (cachedMeasureText == text && std::fabs(cachedMeasureSize - fontSize) < 0.05f &&
+        // Cache the visible text, never the secret. Rebuild real UTF-8 byte
+        // boundaries when the masked length is unchanged but characters differ.
+        const std::string visible = displayText();
+        if (cachedMeasureText == visible && std::fabs(cachedMeasureSize - fontSize) < 0.05f &&
             cachedMeasureWeight == wInt) {
+            if (secureEntry_) {
+                charBoundaries = {0};
+                for (size_t p=0; p<text.size();) { p=nextChar(p); charBoundaries.push_back(p); }
+            }
             return;
         }
-        cachedMeasureText = text;
+        cachedMeasureText = visible;
         cachedMeasureSize = fontSize;
         cachedMeasureWeight = wInt;
         charBoundaries.clear();
@@ -772,7 +826,8 @@ struct TextEditState {
         while (p < text.size()) {
             p = nextChar(p);
             charBoundaries.push_back(p);
-            charXs.push_back(renderer.measureTextWidth(text.substr(0, p), fontSize, weight));
+            size_t visibleEnd = secureEntry_ ? 3 * (charBoundaries.size()-1) : p;
+            charXs.push_back(renderer.measureTextWidth(visible.substr(0, visibleEnd), fontSize, weight));
         }
     }
 
@@ -903,10 +958,11 @@ struct TextEditState {
                 return TextEditAction::Handled;
             }
             if (low == 'c' && !ev.alt) {
-                if (hasSelection()) setClipboardText(selectedText());
+                if (!secureEntry_ && hasSelection()) setClipboardText(selectedText());
                 return TextEditAction::Handled;
             }
             if (low == 'x' && !ev.alt) {
+                if (secureEntry_) return TextEditAction::Handled;
                 auto cut = selectedText();
                 if (!cut.empty() && replaceRange(selMin(), selMax(), {}, nowTime)) setClipboardText(cut);
                 return TextEditAction::Handled;
@@ -991,7 +1047,7 @@ struct TextEditState {
         // Printable text insertion
         if (!ev.cmd && !ev.ctrl) {
             std::string raw = !ev.text.empty() ? ev.text : (ev.ch ? std::string(1, ev.ch) : std::string{});
-            std::string ins = filterPrintableUTF8(raw, false, allowsNewlines);
+            std::string ins = filterPrintableUTF8(raw, false, allowsNewlines && !secureEntry_);
             if (!ins.empty()) {
                 replaceRange(selMin(), selMax(), std::move(ins), nowTime, true);
                 return TextEditAction::Handled;
@@ -1043,7 +1099,7 @@ inline void drawEditableTextContent(const ElementContext& ctx, DrawList& out, Me
                                        selectionColor ? 0.f : 4.f, selCol, {}, 0.0f, {}, 0.0f, 0.0f, innerClip));
     }
 
-    putTextCmd(ctx, out, state.text.empty() ? placeholder : state.text,
+    putTextCmd(ctx, out, state.text.empty() ? placeholder : state.displayText(),
                drawX, r.center().y, fontSize,
                state.text.empty() ? FontWeight::Regular : valueWeight,
                state.text.empty() ? placeholderCol : valueCol,
@@ -1350,6 +1406,7 @@ inline void drawGlassMenu(const ElementContext& ctx, DrawList& out, const ThemeC
     auto menu = makeGlassCmd(ctx, mR, 14.0f, GlassVariant::Menu);
     menu.menuSurface = 1;
     applyMenuShadow(ctx, menu);
+    out.beginOverlayGroup();
     out.glassOverlay.push_back(menu);
     float padM = 5.0f;
     float rowH = labels.empty() ? 24.0f : (mR.h - padM * 2.0f) / (float)labels.size();
@@ -1413,6 +1470,7 @@ inline PopoverTransform drawGlassPopoverFrame(const ElementContext& ctx, DrawLis
     pc.mergeSmoothness = 4.0f * xf.scale;
     Vec2 beak = xf.pt(anchor.x, box.y - 4.f);
     pc.shapes[1] = {beak.x, beak.y, 10.0f * xf.scale, 10.0f * xf.scale, -1.0f, 1.0f, 1.0f, 1.0f};
+    out.beginOverlayGroup();
     out.glassOverlay.push_back(pc);
     return xf;
 }
@@ -1658,7 +1716,12 @@ inline void drawTrafficLights(const ElementContext& ctx, DrawList& out, float x0
 #include "view_elements.inl"
 #include "glass_group.inl"
 #include "toolbar_model.inl"
+#include "preference_toolbar.inl"
 #include "popup_button.inl"
 #include "text_area.inl"
 #include "scroll_view.inl"
 #include "presentation.inl"
+#include "alert_presenter.inl"
+#include "date_picker.inl"
+#include "table_outline.inl"
+#include "menu_bar_view.inl"

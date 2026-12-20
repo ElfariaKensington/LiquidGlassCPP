@@ -37,6 +37,7 @@ struct Semantics {
     std::string identifier, role, label, value, hint;
     bool hidden = false;
     std::function<void()> activate, increment, decrement;
+    bool secureEntry = false;
 };
 
 struct ViewEvents {
@@ -49,7 +50,7 @@ struct ViewEvents {
     std::function<void(Rect)> onGeometryChange;
     std::function<void(float)> onTick;
     std::function<bool()> menuOpen;
-    std::function<bool()> enabled, endEditing, hasFocus;
+    std::function<bool()> enabled, endEditing, hasFocus, protectedValue;
     std::function<bool(const InputEvent&)> keyEquivalent;
     ContextMenu::Shortcut shortcut;
     float minimumDuration = .5f, maximumDistance = 10;
@@ -73,6 +74,10 @@ struct View : ViewEvents {
     template<class T> static View control(std::string id, T& item, Renderer* renderer = nullptr) {
         View view(std::move(id));
         view.focusable = true;
+        if constexpr (requires { item.isSecureEntry(); }) {
+            view.protectedValue = [&item] { return item.isSecureEntry(); };
+            if (item.isSecureEntry()) { view.semantics.role = "secureTextField"; view.semantics.secureEntry = true; }
+        }
         view.enabled = [&item] { return item.state().enabled; };
         view.syncFocus = [&item](bool focused) { if (focused) item.focus(); else item.blur(); };
         if constexpr (requires { item.endEditing(); }) {
@@ -335,10 +340,17 @@ class ViewHost {
         index_.emplace(id,nodes_.size());
         nodes_.push_back(std::move(node));
         const auto& sem = v.semantics;
-        if (accessible && (!sem.identifier.empty() || !sem.label.empty() || !sem.role.empty())) {
+        bool protectedValue = sem.secureEntry || (v.protectedValue && v.protectedValue());
+        if (accessible && (protectedValue || !sem.identifier.empty() || !sem.label.empty() || !sem.role.empty())) {
             Rect visible = clip ? detail::intersectBounds(*clip,r) : r;
             if (visible.w>0 && visible.h>0) {
-                auto info = sem;
+                Semantics info;
+                if (protectedValue) {
+                    info.identifier = sem.identifier; info.role = "secureTextField";
+                    info.label = sem.label; info.hint = sem.hint; info.hidden = sem.hidden;
+                    info.activate = sem.activate; info.secureEntry = true;
+                    // Never copy the supplied value into the accessibility result.
+                } else info = sem;
                 if (info.identifier.empty()) info.identifier = id;
                 if (!info.activate) info.activate = v.onTap;
                 if (!enabled) info.activate = info.increment = info.decrement = {};
@@ -393,6 +405,28 @@ class ViewHost {
   public:
     struct AccessibleElement { Semantics info; Rect frame; bool enabled, focused; };
     std::vector<AccessibleElement> elements;
+    std::vector<AccessibilityNode> accessibilityNodes() const {
+        std::vector<AccessibilityNode> out;
+        out.reserve(elements.size());
+        for (const auto& el : elements) {
+            if (el.info.hidden) continue;
+            AccessibilityNode node;
+            node.identifier = el.info.identifier;
+            node.role = el.info.secureEntry ? "secureTextField" : el.info.role;
+            node.label = el.info.label;
+            node.value = el.info.secureEntry ? std::string{} : el.info.value;
+            node.hint = el.info.hint;
+            node.frame = el.frame;
+            node.enabled = el.enabled;
+            node.focused = el.focused;
+            node.secureEntry = el.info.secureEntry;
+            node.onActivate = el.info.activate;
+            node.onIncrement = el.info.increment;
+            node.onDecrement = el.info.decrement;
+            out.push_back(std::move(node));
+        }
+        return out;
+    }
     bool reduceMotion = false;
     const std::string& focused() const { return focus_; }
     std::optional<Rect> frame(const std::string& id) const {

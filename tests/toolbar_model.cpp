@@ -2,11 +2,12 @@
 #undef NDEBUG
 #endif
 #include "elements.hpp"
+#include "sf_icons.hpp"
 #include <cassert>
 
 using namespace lg;
 
-int main() {
+static void toolbarModel() {
     ToolbarModel bar;
     Rect wide{10, 0, 240, 50};
     assert(bar.items().empty() && bar.layout(wide).visibleItems.empty());
@@ -70,3 +71,85 @@ int main() {
     bar.config.visible = false;
     assert(bar.layout(wide).visibleItems.empty() && !bar.perform("b"));
 }
+
+static void preferenceToolbar() {
+    PreferenceToolbar toolbar;
+    toolbar.frame = {10,20,180,48};
+    toolbar.model.identifier = "example.preferences";
+    int actions = 0;
+    auto make = [&](std::string id, bool hidden = false) {
+        ToolbarItem item;
+        item.id = item.label = item.paletteLabel = item.toolTip = item.accessibilityLabel = id;
+        item.selectable = true; item.hidden = hidden;
+        item.icon.symbol = "sf:gearshape";
+        item.icon.size = 19;
+        item.action = [&] { ++actions; };
+        return item;
+    };
+    assert(toolbar.model.append(make("General")) && toolbar.model.append(make("Privacy")) && toolbar.model.append(make("Developer",true)));
+    assert(toolbar.model.select("General"));
+    assert(toolbar.allowedItemIdentifiers().size()==3 && toolbar.visibleItemIdentifiers().size()==2);
+    assert(toolbar.selectableItemIdentifiers().size()==3);
+    assert(toolbar.setItemVisible("Developer",true));
+    auto layout = toolbar.layout();
+    assert(layout.visibleItems.size()==3 && layout.overflow.empty());
+    assert(layout.find("General")->state.selected && layout.find("Developer")->frame.right()<=toolbar.frame.right()+.01f);
+    ElementContext ctx; ctx.vpW=200; ctx.vpH=100;
+    DrawList out;
+    toolbar.draw(ctx,out);
+    assert(out.glassOverlay.size()==1 && out.texts.size()==6);
+    assert(out.texts[0].color.x==out.texts[1].color.x && out.texts[0].color.z==out.texts[1].color.z);
+    auto point=layout.find("Privacy")->frame.center();
+    auto pointer=InputEvent::signal(InputEvent::MouseDown);pointer.x=point.x;pointer.y=point.y;
+    assert(toolbar.input(pointer) && actions==0);
+    ctx.mouse=point;out.clear();toolbar.draw(ctx,out);
+    assert(out.glassOverlay.size()==2 && out.glassOverlay.back().pressAmount>0);
+    pointer.type=InputEvent::MouseUp;pointer.x=0;pointer.y=0;
+    assert(toolbar.input(pointer) && actions==0 && toolbar.model.selectedItemIdentifier()=="General");
+    pointer.type=InputEvent::MouseDown;pointer.x=point.x;pointer.y=point.y;
+    assert(toolbar.input(pointer));pointer.type=InputEvent::MouseUp;assert(toolbar.input(pointer));
+    assert(actions==1 && toolbar.model.selectedItemIdentifier()=="Privacy");
+    auto key=InputEvent::signal(InputEvent::KeyDown);key.keyCode=KeyCode::Tab;key.ctrl=true;
+    assert(toolbar.input(key) && toolbar.model.selectedItemIdentifier()=="Developer");
+    key.shift=true;assert(toolbar.input(key) && toolbar.model.selectedItemIdentifier()=="Privacy");
+    key.keyCode=0;key.shift=false;key.ctrl=false;key.cmd=true;key.ch='1';
+    assert(toolbar.input(key) && toolbar.model.selectedItemIdentifier()=="General");
+    assert(toolbar.setItemVisible("Developer",false) && toolbar.visibleItemIdentifiers().size()==2);
+    toolbar.displayMode=PreferenceToolbar::DisplayMode::LabelOnly;out.clear();toolbar.draw(ctx,out);
+    assert(out.texts.size()==2);
+    toolbar.displayMode=PreferenceToolbar::DisplayMode::IconOnly;out.clear();toolbar.draw(ctx,out);
+    assert(out.texts.size()==2);
+    ctx.windowActive=false;out.clear();toolbar.draw(ctx,out);
+    assert(out.glassOverlay.size()==1 && out.glassOverlay[0].hoverAmount==0 && out.glassOverlay[0].pressAmount==0);
+    ctx.windowActive=true;
+    auto privacy=*toolbar.model.find("Privacy");
+    const uint8_t pixel[]={255,0,0,255};
+    privacy.icon.artwork=imageArtwork(Image::fromPixels(1,1,pixel));
+    privacy.enabled=false;
+    assert(toolbar.model.replace(privacy));
+    auto disabled=toolbar.layout().find("Privacy")->frame.center();
+    pointer.type=InputEvent::MouseDown;pointer.x=disabled.x;pointer.y=disabled.y;
+    auto before=actions;
+    assert(toolbar.input(pointer));pointer.type=InputEvent::MouseUp;toolbar.input(pointer);
+    assert(actions==before && toolbar.model.selectedItemIdentifier()=="General");
+    toolbar.displayMode=PreferenceToolbar::DisplayMode::IconAndLabel;out.clear();toolbar.draw(ctx,out);
+    assert(out.images.size()==1 && out.images.front().style.layer==ImageLayer::Overlay);
+    assert(toolbar.setItemVisible("General",false) && !toolbar.model.selectedItemIdentifier());
+    toolbar.model.config.visible=false;out.clear();toolbar.draw(ctx,out);
+    assert(out.texts.empty() && !toolbar.input(key));
+}
+
+static void preferenceSymbols() {
+    std::vector<uint8_t> generic, alpha;
+    int w=0,h=0;
+    sficons::rasterizeSymbol("unknown",19,2,generic,w,h);
+    const char* symbols[]={"gearshape","square.on.square","rectangle.and.pencil.and.ellipsis",
+        "magnifyingglass","lock","hand.raised","sparkles","globe","puzzlepiece.extension",
+        "gearshape.2","wrench.and.screwdriver"};
+    for (auto symbol : symbols) {
+        sficons::rasterizeSymbol(symbol,19,2,alpha,w,h);
+        assert(alpha!=generic && *std::max_element(alpha.begin(),alpha.end())>180);
+    }
+}
+
+int main() { toolbarModel(); preferenceToolbar(); preferenceSymbols(); }

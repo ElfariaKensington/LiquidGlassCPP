@@ -82,4 +82,43 @@ static void composition() {
     assert(out.images.front().inactive==1 && out.images.front().style.opacity==.8f);
 }
 
-int main() { storage(); composition(); }
+static void overlappingPanels() {
+    DrawList out;
+    ElementContext ctx;
+    ctx.vpW = 400; ctx.vpH = 300;
+    auto image = sample();
+    const ImageStyle overlay{.layer=ImageLayer::Overlay};
+    // Toolbar foreground is already complete before the first floating panel.
+    putTextCmd(ctx,out,"Toolbar",30,20,13,FontWeight::Regular,Vec4::hex(0),0,2);
+    drawFloatingPanel(ctx,out,{20,40,200,180});
+    out.uiOverlayRects.push_back(makeRectCmd(ctx,{40,80,60,60},8,Vec4::hex(0xff0000)));
+    out.drawImage(image,{40,80,60,60},overlay);
+    putTextCmd(ctx,out,"Favorites",90,160,13,FontWeight::Regular,Vec4::hex(0),0,2);
+    auto xf = drawFloatingPopover(ctx,out,{80,70,240,200},{200,60});
+    drawPopoverRect(ctx,out,xf,{100,100,60,30},4,Vec4::hex(0x00ff00));
+    out.drawImage(image,{120,140,60,60},overlay);
+    drawPopoverRect(ctx,out,xf,{100,210,60,30},4,Vec4::hex(0x0000ff));
+    drawPopoverText(ctx,out,xf,"Settings",180,88,13,FontWeight::Bold,Vec4::hex(0),1);
+
+    auto passes = detail::overlayPasses(out, [](std::span<const GlassCmdGPU> glass) {
+        std::vector<std::vector<GlassCmdGPU>> batches;
+        if (!glass.empty()) batches.emplace_back(glass.begin(), glass.end());
+        return batches;
+    });
+    assert(passes.size()==3);
+    assert(passes[0].glass.empty() && passes[0].texts[0].text=="Toolbar");
+    assert(passes[1].glass.size()==1 && passes[1].rects.size()==1 && passes[1].images.size()==1);
+    assert(passes[1].texts[0].text=="Favorites");
+    const auto& top = passes[2];
+    assert(top.glass.size()==1 && top.rects.size()==2 && top.images.size()==1 && top.rectOffset==1);
+    assert(top.texts[0].text=="Settings");
+    std::string order;
+    detail::drawLayer(top.rects,top.images,ImageLayer::Overlay,{0,0,400,300},
+        [&](auto rects){assert(rects.size()==1); order+='r';},
+        [&](auto&,const auto&){order+='i';},top.rectOffset);
+    assert(order=="rir");
+    out.clear();
+    assert(out.overlayStarts.empty() && detail::overlayGroups(out).empty());
+}
+
+int main() { storage(); composition(); overlappingPanels(); }

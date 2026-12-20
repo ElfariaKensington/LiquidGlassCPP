@@ -450,31 +450,14 @@ class ContextMenu {
             const Panel &panel = panels_[level];
             if (panel.anchored) {
                 auto token = watch();
-                if (panels_.size() > 1 && panels_[1].picker) {
-                    // The picker samples its parent panel and text through the glass.
-                    DrawList behind;
-                    drawAnchored(ctx, behind, panel, theme, renderer);
-                    out.glassMain.insert(out.glassMain.end(), behind.glassOverlay.begin(),
-                                         behind.glassOverlay.end());
-                    for (auto& image : behind.images) {
-                        image.style.layer = ImageLayer::Main;
-                        image.afterRects += out.uiMainRects.size();
-                        out.images.push_back(std::move(image));
-                    }
-                    out.uiMainRects.insert(out.uiMainRects.end(), behind.uiOverlayRects.begin(),
-                                           behind.uiOverlayRects.end());
-                    for (auto &t : behind.texts) {
-                        t.tier = 1;
-                        out.texts.push_back(std::move(t));
-                    }
-                } else
-                    drawAnchored(ctx, out, panel, theme, renderer);
+                drawAnchored(ctx, out, panel, theme, renderer);
                 if (token.expired()) return;
                 continue;
             }
             // Context menus, pull-downs and submenus appear fully drawn on the first frame.
             const Rect &frame = panel.frame;
             Vec4 clip{frame.x, frame.y, frame.w, frame.h};
+            out.beginOverlayGroup();
             drawGlassSurface(ctx, out, frame, 14.0f, glassStyle.variant.value_or(GlassVariant::Menu), {}, {}, true);
             auto &surface = out.glassOverlay.back();
             surface.menuSurface = 1;

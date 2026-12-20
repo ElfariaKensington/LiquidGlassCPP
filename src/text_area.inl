@@ -43,6 +43,8 @@ class TextArea {
     // A soft break has two visual caret positions at the same byte.
     bool upstream_ = false, reveal_ = false, measured_ = false;
     std::string laidOut_;
+    std::vector<size_t> secureBoundaries_;
+    bool layoutSecure_ = false;
     float size_ = 13;
     FontWeight weight_ = FontWeight::Regular;
     bool wrap_ = true;
@@ -58,8 +60,22 @@ class TextArea {
             size_ = std::max(1.f, config.fontSize);
             height_ = std::max(config.lineHeight, size_);
         }
-        if (!rows_.empty() && laidOut_ == editor.text && (!renderer || measured_)) return;
-        laidOut_ = editor.text;
+        const bool secure = editor.isSecureEntry();
+        const auto& source = editor.text;
+        auto visible = editor.displayText(true);
+        std::vector<size_t> boundaries;
+        if (secure) {
+            boundaries.push_back(0);
+            for (size_t p = 0; p < source.size();) {
+                p = editor.nextChar(p);
+                boundaries.push_back(p);
+            }
+        }
+        if (!rows_.empty() && layoutSecure_ == secure && laidOut_ == visible &&
+            boundaries == secureBoundaries_ && (!renderer || measured_)) return;
+        layoutSecure_ = secure;
+        laidOut_ = std::move(visible);
+        secureBoundaries_ = std::move(boundaries);
         measured_ = renderer != nullptr;
         rows_.clear();
         contentWidth_ = 0;
@@ -75,9 +91,9 @@ class TextArea {
         for (;;) {
             Row row{{{p,0}}};
             size_t breakAfter = 0;
-            while (p < laidOut_.size() && laidOut_[p] != '\n') {
+            while (p < source.size() && source[p] != '\n') {
                 size_t next = editor.nextChar(p);
-                float width = row.width() + std::max(0.f, measure(laidOut_.substr(p, next-p)));
+                float width = row.width() + std::max(0.f, measure(editor.displayRange(p,next)));
                 if (wrap_ && width > limit && p != row.first()) {
                     if (breakAfter) {
                         row.stops.resize(breakAfter);
@@ -86,19 +102,19 @@ class TextArea {
                     break;
                 }
                 row.stops.push_back({next,width});
-                if (laidOut_[p] == ' ' || laidOut_[p] == '\t') breakAfter = row.stops.size();
+                if (!secure && (source[p] == ' ' || source[p] == '\t')) breakAfter = row.stops.size();
                 p = next;
             }
             // Account for kerning and per-glyph rounding without rasterizing
             // every prefix of every line. Very long runs exceed atlas limits.
             if (renderer && row.width() > 0 && row.width() < 1024) {
-                float ratio = measure(laidOut_.substr(row.first(), p-row.first())) / row.width();
+                float ratio = measure(editor.displayRange(row.first(),p)) / row.width();
                 if (ratio > 0) for (auto& stop : row.stops) stop.x *= ratio;
             }
             contentWidth_ = std::max(contentWidth_, row.width());
             rows_.push_back(std::move(row));
-            if (p == laidOut_.size()) break;
-            if (laidOut_[p] == '\n') ++p;
+            if (p == source.size()) break;
+            if (source[p] == '\n') ++p;
         }
     }
 
@@ -193,6 +209,7 @@ class TextArea {
 
     TextArea() { editor.allowsNewlines = true; }
     ControlState state() const { return state_; }
+    bool isSecureEntry() const { return editor.isSecureEntry(); }
     const std::string& value() const { return editor.text; }
     void setValue(const std::string& text) {
         if (text == editor.text) return;
@@ -288,6 +305,7 @@ class TextArea {
         } else if (e.type != E::KeyDown || !state_.focused) return false;
 
         layout();
+        const auto previous = editor.isSecureEntry() ? editor.text : std::string{};
         auto anchor = editor.selAnchor, caret = editor.caret;
         if (e.type == E::KeyDown) {
             if (!key(e, seconds)) return false;
@@ -302,7 +320,7 @@ class TextArea {
                 else editor.mouseSelecting = true;
             }
         }
-        bool changed = laidOut_ != editor.text;
+        bool changed = (editor.isSecureEntry() ? previous : laidOut_) != editor.text;
         if (anchor != editor.selAnchor || caret != editor.caret)
             if (auto callback = onSelectionChange) callback(editor.selMin(), editor.selMax()-editor.selMin());
         if (changed) if (auto callback = onChange) callback(editor.text);
@@ -368,7 +386,7 @@ class TextArea {
                     if (right > left) fill({left,y,right-left,height_}, cfg.selectionColor.value_or(selection));
                 }
                 if (editor.empty() || row.first() < row.last())
-                    putTextCmd(ctx, out, editor.empty() ? placeholder : editor.text.substr(row.first(), row.last()-row.first()),
+                    putTextCmd(ctx, out, editor.empty() ? placeholder : editor.displayRange(row.first(),row.last()),
                                x, y+height_*.5f, cfg.fontSize, weight_,
                                editor.empty() ? cfg.placeholderColor.value_or(tc.textTertiary) : cfg.textColor.value_or(tc.textPrimary),
                                0, overlay ? 2 : 1, clip);

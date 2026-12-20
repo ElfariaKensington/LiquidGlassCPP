@@ -193,6 +193,7 @@ layout(std140) uniform GlassCmdGPU {
     float hdrMaxHeadroom;
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
+    float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
 } cmd;
 
 float sdSquircleBox(vec2 p, vec2 b, float r) {
@@ -655,6 +656,20 @@ void main() {
                        + vec3(0.68, 0.72, 0.78) * touchRim) * cmd.hdrPressShine;
         float maxHR = max(1.0, cmd.hdrMaxHeadroom);
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHR);
+    }
+
+    // A resting sheen adds extended-range light only to the narrow specular lip.
+    // The exposure is linear, while the material buffer uses extended sRGB.
+    float restingLinear = min(cmd.hdrRestingExposure, cmd.hdrDisplayHeadroom);
+    if (restingLinear > 1.02 && cmd.hdrMaxHeadroom > 1.0 && cmd.focusAmount < 0.005) {
+        float encodedExposure = 1.055 * pow(restingLinear, 1.0 / 2.4) - 0.055;
+        float ceiling = min(encodedExposure, cmd.hdrMaxHeadroom);
+        float bodyOpacity = clamp(cmd.hdrRestingSheenOpacity, 0.0, 1.0);
+        glassCol = mix(glassCol, max(glassCol, vec3(ceiling)), bodyOpacity);
+        float strength = clamp(cmd.hdrRestingRimStrength, 0.0, 1.0);
+        float rimMask = crispRim * (0.45 + 0.55 * abs(n.y));
+        float emission = max(0.0, ceiling - 1.0) * rimMask * strength;
+        glassCol += min(vec3(emission), max(vec3(0.0), vec3(ceiling) - glassCol));
     }
 
     vec4 insideCol = vec4(glassCol, 1.0);

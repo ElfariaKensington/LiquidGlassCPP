@@ -149,7 +149,7 @@ bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
            (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
 }
 
-std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(const std::vector<GlassCmdGPU>& cmds) {
+std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
     std::vector<std::vector<GlassCmdGPU>> layers;
     for (const auto& cmd : cmds) {
         if (layers.empty()) { layers.push_back({cmd}); continue; }
@@ -324,6 +324,7 @@ struct MetalRenderer::Impl {
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
+    HDRFrameCompletion pendingHDRCompletion;
 
     void destroyFBO(FBO2D& r) {
         if (r.fbo) { gl.DeleteFramebuffers(1, &r.fbo); r.fbo = 0; }
@@ -515,10 +516,10 @@ struct MetalRenderer::Impl {
     }
 
     void drawLayer(std::span<const UIRectCmdGPU> rects,
-                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+                   std::span<const ImageCall> images, ImageLayer layer, Rect viewport, size_t rectOffset = 0) {
         detail::drawLayer(rects,images,layer,viewport,
             [&](auto batch) { drawUIRectsCulled(batch); },
-            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); });
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); }, rectOffset);
     }
 
     void drawUIRectsCulled(std::span<const UIRectCmdGPU> rects) {
@@ -686,7 +687,7 @@ struct MetalRenderer::Impl {
         return textCache.emplace(key, run).first->second;
     }
 
-    void encodeTexts(const std::vector<DrawList::TextCall>& texts, int tier, float vpW, float vpH) {
+    void encodeTexts(std::span<const DrawList::TextCall> texts, int tier, float vpW, float vpH) {
         std::vector<const DrawList::TextCall*> filtered;
         for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
         if (filtered.empty()) return;
@@ -751,15 +752,15 @@ struct MetalRenderer::Impl {
         glDisable(GL_SCISSOR_TEST);
     }
 
-    void saveFinalToPNG(const std::string& path) {
-        if (!finalRT.fbo || pixelW <= 0 || pixelH <= 0) return;
+    HDRFrameStats captureFinal(const std::string& path) {
+        if (!finalRT.fbo || pixelW <= 0 || pixelH <= 0) return {};
         gl.BindFramebuffer(GL_FRAMEBUFFER, finalRT.fbo);
         std::vector<float> fp((size_t)pixelW * pixelH * 4);
         glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_FLOAT, fp.data());
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
 
         std::vector<uint8_t> rgba((size_t)pixelW * pixelH * 4);
-        float maxRGB = 0.0f;
+        HDRFrameStats stats{pixelW,pixelH,0,0,true};
         for (int y = 0; y < pixelH; ++y) {
             const float* srcRow = fp.data() + (size_t)(pixelH - 1 - y) * pixelW * 4;
             uint8_t* dstRow = rgba.data() + (size_t)y * pixelW * 4;
@@ -767,7 +768,9 @@ struct MetalRenderer::Impl {
                 float r = srcRow[x * 4 + 0];
                 float g = srcRow[x * 4 + 1];
                 float b = srcRow[x * 4 + 2];
-                maxRGB = std::max(maxRGB, std::max(r, std::max(g, b)));
+                const float peak = std::max(r, std::max(g, b));
+                stats.maxRGB = std::max(stats.maxRGB, peak);
+                if (peak > 1.0f) ++stats.pixelsAboveSDR;
                 dstRow[x * 4 + 0] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
                 dstRow[x * 4 + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
                 dstRow[x * 4 + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -775,9 +778,10 @@ struct MetalRenderer::Impl {
             }
         }
         if (std::getenv("LG_LOG_HDR")) {
-            fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), maxRGB);
+            fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), stats.maxRGB);
         }
-        writeRGBA8PNG(path, pixelW, pixelH, rgba.data());
+        if (!path.empty()) writeRGBA8PNG(path, pixelW, pixelH, rgba.data());
+        return stats;
     }
 
     ~Impl() {
@@ -911,6 +915,12 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
     impl_->rebuildTargets(pixelW, pixelH);
 }
 
+bool MetalRenderer::measureNextFrameHDR(HDRFrameCompletion completion) {
+    if (!completion || impl_->pendingHDRCompletion) return false;
+    impl_->pendingHDRCompletion = std::move(completion);
+    return true;
+}
+
 bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     impl_->pendingCapturePath = path;
     return true;
@@ -987,31 +997,22 @@ void MetalRenderer::render(const DrawList& list) {
     // --- PASS 3: Multi-layer Overlay Glass + Overlay UI ---
     bool hasTopLens = !list.glassTopLens.empty();
     FBO2D* pass3Target = hasTopLens ? &impl_->sceneRT : &impl_->finalRT;
-    auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
-    if (ovLayers.empty()) {
-        impl_->blitRT(*overlaySrc, pass3Target->fbo, impl_->pixelW, impl_->pixelH);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, pass3Target->fbo);
+    FBO2D* ovSrc = overlaySrc;
+    auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const auto& pass = passes[i];
+        bool isLast = i + 1 == passes.size();
+        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc);
+        FBO2D* ovDst = isLast ? pass3Target :
+            (ovSrc == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT);
+        impl_->blitRT(*ovSrc, ovDst->fbo, impl_->pixelW, impl_->pixelH);
+        gl.BindFramebuffer(GL_FRAMEBUFFER, ovDst->fbo);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 2, vpW, vpH);
-    } else {
-        FBO2D* ovSrc = overlaySrc;
-        for (size_t li = 0; li < ovLayers.size(); ++li) {
-            bool isLast = (li + 1 == ovLayers.size());
-            impl_->runBlurPyramid(*ovSrc);
-            FBO2D* ovDst = isLast
-                ? pass3Target
-                : ((ovSrc == &impl_->midSceneRT) ? &impl_->chromeSceneRT : &impl_->midSceneRT);
-            impl_->blitRT(*ovSrc, ovDst->fbo, impl_->pixelW, impl_->pixelH);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, ovDst->fbo);
-            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-            impl_->drawGlassCulled(ovLayers[li], *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
-            if (isLast) {
-                impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-                impl_->encodeTexts(list.texts, 2, vpW, vpH);
-            }
-            ovSrc = ovDst;
-        }
+        if (!pass.glass.empty())
+            impl_->drawGlassCulled(pass.glass, *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
+        impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
+        impl_->encodeTexts(pass.texts, 2, vpW, vpH);
+        ovSrc = ovDst;
     }
 
     // --- PASS 4: Top Lens -> finalRT ---
@@ -1028,9 +1029,11 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->blitRT(impl_->finalRT, 0, impl_->pixelW, impl_->pixelH);
     }
 
-    if (!impl_->pendingCapturePath.empty()) {
-        impl_->saveFinalToPNG(impl_->pendingCapturePath);
-        impl_->pendingCapturePath.clear();
+    if (!impl_->pendingCapturePath.empty() || impl_->pendingHDRCompletion) {
+        auto path = std::exchange(impl_->pendingCapturePath, {});
+        auto stats = impl_->captureFinal(path);
+        auto complete = std::exchange(impl_->pendingHDRCompletion, {});
+        if (complete) complete(stats);
     }
 }
 

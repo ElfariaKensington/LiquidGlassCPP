@@ -13,6 +13,7 @@ struct ToolbarItem {
     bool autovalidates = true; // Validate during layout. Activation always rechecks.
     std::function<bool()> validation;
     std::function<void()> action;
+    std::string paletteLabel, accessibilityLabel;
 
     // Validation predicates should only inspect host state.
     bool validate() const { return enabled && (!validation || validation()); }

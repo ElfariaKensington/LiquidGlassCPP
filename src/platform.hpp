@@ -2,6 +2,10 @@
 #include "renderer.hpp"
 #include "customization.hpp"
 #include <functional>
+#include <memory>
+#include <vector>
+#include <optional>
+#include <utility>
 #include <cstdint>
 #include <string>
 
@@ -11,6 +15,11 @@ enum class ScrollPhase {
     Unspecified, MayBegin, Began, Changed, Ended, Cancelled,
     MomentumBegan, MomentumChanged, MomentumEnded
 };
+
+// PhysicalIndirect counts actual indirect touches. GestureParticipants is
+// the compositor's gesture participant count and does not establish that
+// those fingers are still physically down after a gesture ends.
+enum class GestureContactSource { Unknown, PhysicalIndirect, GestureParticipants };
 
 struct InputEvent {
     enum Type {
@@ -28,6 +37,8 @@ struct InputEvent {
         MiddleMouseUp,
         Magnify,
         Swipe,
+        SmartMagnify,
+        GestureContacts,
     };
     Type type;
     float x = 0.0f, y = 0.0f;
@@ -43,6 +54,8 @@ struct InputEvent {
     ScrollPhase phase = ScrollPhase::Unspecified;
     bool precise = false;
     float magnification = 0; // Relative zoom delta, +0.1 means 10% larger.
+    int contactCount = -1;   // -1 means the current count is unknown
+    GestureContactSource contactSource = GestureContactSource::Unknown;
 
     static InputEvent signal(Type type) {
         InputEvent e{};
@@ -71,7 +84,375 @@ namespace KeyCode {
 std::string getClipboardText();
 void setClipboardText(const std::string& text);
 
+// Native desktop services. Paths are full local filesystem paths in UTF-8.
+enum class FileDialogMode { OpenFiles, OpenFolders, SaveFile };
+enum class FileDialogStatus { Accepted, Cancelled, Unavailable, Failed };
+struct FileTypeFilter {
+    std::string label;
+    std::vector<std::string> extensions; // e.g. "html", "png" (without leading dot)
+};
+struct FileDialogOptions {
+    FileDialogMode mode = FileDialogMode::OpenFiles;
+    std::string title, acceptLabel, initialDirectory, suggestedName;
+    std::vector<FileTypeFilter> filters;
+    bool multiple = false;
+};
+struct FileDialogResult {
+    FileDialogStatus status = FileDialogStatus::Failed;
+    std::vector<std::string> paths;
+    std::string message;
+};
+using FileDialogCompletion = std::function<void(FileDialogResult)>;
+
+struct SystemPreferences {
+    std::optional<bool> reduceMotion; // unset when the desktop cannot report it
+    bool operator==(const SystemPreferences&) const = default;
+};
+// Query the operating system. Live windows also receive preference changes.
+SystemPreferences querySystemPreferences();
+
+// Native application / window menu bar.
+// Currently integrated with native AppKit menus on macOS; Windows and Linux report unsupported.
+enum class MenuBarRole {
+    None,
+    AppMenu,
+    ServicesSubmenu,
+    WindowsMenu,
+    HelpMenu,
+    About,
+    HideApp,
+    HideOthers,
+    ShowAll,
+    QuitApp,
+    CloseWindow,
+    MinimizeWindow,
+    ZoomWindow,
+    MergeAllWindows,
+    BringAllToFront,
+    ToggleFullScreen,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+};
+
+struct MenuBarShortcut {
+    std::string key;       // Single key equivalent (e.g. ",", "n", "[", "\t", "\x19")
+    bool primary = true;   // Maps to Command on macOS, Ctrl on Windows/Linux when explicitModifiers == false
+    bool explicitModifiers = false;
+    bool cmd = false;
+    bool shift = false;
+    bool alt = false;
+    bool ctrl = false;
+
+    static MenuBarShortcut primaryKey(std::string k, bool shift = false, bool alt = false, bool ctrl = false) {
+        MenuBarShortcut s;
+        s.key = std::move(k);
+        s.primary = true;
+        s.explicitModifiers = true;
+        s.cmd = true;
+        s.shift = shift;
+        s.alt = alt;
+        s.ctrl = ctrl;
+        return s;
+    }
+    static MenuBarShortcut custom(std::string k, bool cmd, bool shift, bool alt, bool ctrl) {
+        MenuBarShortcut s;
+        s.key = std::move(k);
+        s.primary = false;
+        s.explicitModifiers = true;
+        s.cmd = cmd;
+        s.shift = shift;
+        s.alt = alt;
+        s.ctrl = ctrl;
+        return s;
+    }
+};
+
+struct AppMenuItemState {
+    std::string title;
+    bool enabled = true;
+    bool checked = false;
+    bool mixed = false;
+    bool hidden = false;
+};
+
+struct AppMenuItem {
+    std::string id;
+    std::string title;
+    std::string symbol; // Optional SF Symbol name (e.g. "gearshape")
+    bool separator = false;
+    bool enabled = true;
+    bool checked = false;
+    bool mixed = false;
+    bool hidden = false;
+    int indentationLevel = 0;
+    MenuBarRole role = MenuBarRole::None;
+    MenuBarShortcut shortcut;
+    std::vector<AppMenuItem> submenu;
+    std::function<void()> onAction;
+    std::function<void(AppMenuItemState&)> onValidate;
+    std::function<void(std::vector<AppMenuItem>&)> onWillOpen;
+
+    static AppMenuItem makeSeparator() {
+        AppMenuItem item;
+        item.separator = true;
+        return item;
+    }
+};
+
+struct AppMenu {
+    std::string id;
+    std::string title;
+    MenuBarRole role = MenuBarRole::None;
+    std::vector<AppMenuItem> items;
+    std::function<void(std::vector<AppMenuItem>&)> onWillOpen;
+};
+
+struct AppMenuBar {
+    std::vector<AppMenu> menus;
+};
+
+struct MenuBarCapabilities {
+    bool supported = false;
+    bool nativeAppMenu = false;
+    bool dynamicValidation = false;
+    bool systemSymbols = false;
+    bool inWindowStrip = false;
+    bool globalMenuSupported = false;
+    bool globalMenuActive = false;
+};
+
+enum class MenuBarVisibility {
+    AutoToggle,    // Default: hidden until toggled (e.g. Alt key); hides again after action or Escape
+    AlwaysVisible, // Always shown inside the window (unless deferred to active Linux global menu)
+    AlwaysHidden,  // Never shown in-window (shortcuts and native/global menu still work)
+};
+
+struct MenuBarToggleBinding {
+    bool standaloneAlt = true; // Default: press-and-release Alt without another key
+    uint32_t keyCode = 0;      // Custom virtual KeyCode (used when standaloneAlt == false)
+    char ch = 0;               // Optional ASCII character (e.g. 'm')
+    bool ctrl = false;
+    bool alt = false;
+    bool shift = false;
+    bool cmd = false;
+
+    static MenuBarToggleBinding altKey() { return MenuBarToggleBinding{}; }
+    static MenuBarToggleBinding customKey(uint32_t code, bool ctrl = false, bool alt = false, bool shift = false, bool cmd = false) {
+        MenuBarToggleBinding b;
+        b.standaloneAlt = false;
+        b.keyCode = code;
+        b.ctrl = ctrl; b.alt = alt; b.shift = shift; b.cmd = cmd;
+        return b;
+    }
+    static MenuBarToggleBinding customChar(char c, bool ctrl = false, bool alt = false, bool shift = false, bool cmd = false) {
+        MenuBarToggleBinding b;
+        b.standaloneAlt = false;
+        b.ch = c;
+        b.ctrl = ctrl; b.alt = alt; b.shift = shift; b.cmd = cmd;
+        return b;
+    }
+};
+
+struct MenuBarStyleConfig {
+    float height = 28.0f;
+    float horizontalPadding = 10.0f;
+    float itemPaddingX = 9.0f;
+    float itemPaddingY = 3.0f;
+    float itemGap = 2.0f;
+    float itemCornerRadius = 6.0f;
+    float dropdownCornerRadius = 12.0f;
+    float dropdownMinWidth = 216.0f;
+    float dropdownRowHeight = 26.0f;
+    float dropdownItemRadius = 7.0f;
+    float dropdownPadding = 5.0f;
+    float separatorHeight = 9.0f;
+    float fontSize = 13.0f;
+    FontWeight fontWeight = FontWeight::Regular;
+    float dropdownFontSize = 13.0f;
+    float shortcutFontSize = 12.0f;
+
+    // Bar & dropdown menu animations (menu items themselves highlight instantaneously, zero transition!)
+    float barRevealDuration = 0.14f;
+    float dropdownOpenDuration = 0.12f;
+    bool preferGlobalMenuOnLinux = true; // Defer in-window bar when Linux global menu registrar is active
+
+    // Optional full color & glass customization (unset uses adaptive light/dark LiquidGlass defaults)
+    std::optional<Vec4> barBackground;
+    std::optional<Vec4> barTopBorder;
+    std::optional<Vec4> barBottomBorder;
+    std::optional<Vec4> itemTextColor;
+    std::optional<Vec4> itemHoverBackground;
+    std::optional<Vec4> itemHoverTextColor;
+    std::optional<Vec4> itemActiveBackground;
+    std::optional<Vec4> itemActiveTextColor;
+    std::optional<Vec4> dropdownBackground;
+    std::optional<Vec4> dropdownBorder;
+    std::optional<Vec4> dropdownTextColor;
+    std::optional<Vec4> dropdownDisabledTextColor;
+    std::optional<Vec4> dropdownHoverBackground;
+    std::optional<Vec4> dropdownHoverTextColor;
+    std::optional<Vec4> dropdownShortcutColor;
+    std::optional<Vec4> dropdownSeparatorColor;
+    GlassStyleOverride barGlass;
+    GlassStyleOverride dropdownGlass;
+};
+
+MenuBarCapabilities queryMenuBarCapabilities();
+bool setApplicationMenuBar(AppMenuBar menuBar);
+void clearApplicationMenuBar();
+void refreshApplicationMenuBar();
+void setMenuBarVisibility(MenuBarVisibility visibility);
+MenuBarVisibility menuBarVisibility();
+void setMenuBarToggleBinding(MenuBarToggleBinding binding);
+MenuBarToggleBinding menuBarToggleBinding();
+void setMenuBarStyle(MenuBarStyleConfig style);
+const MenuBarStyleConfig& menuBarStyle();
+void setMenuBarRevealed(bool revealed);
+bool isMenuBarRevealed();
+void toggleMenuBar();
+
+// Portable native desktop notifications.
+enum class NotificationPermission { Unavailable, NotDetermined, Denied, Authorized, Provisional };
+enum class NotificationPostStatus { Posted, Denied, Unavailable, Failed };
+
+struct NotificationCapabilities {
+    bool supported = false;
+    bool supportsPermissionQuery = false;
+    bool supportsPermissionRequest = false;
+    bool supportsActivationCallbacks = false;
+    bool supportsForegroundPolicy = false;
+};
+
+struct ForegroundNotificationPolicy {
+    bool showBanner = true;
+    bool showInList = true;
+    bool playSound = true;
+};
+
+struct DesktopNotificationRequest {
+    std::string id;       // Optional; auto-generated if empty
+    std::string title;
+    std::string subtitle;
+    std::string body;
+    bool playSound = true;
+};
+
+struct DesktopNotificationResult {
+    NotificationPostStatus status = NotificationPostStatus::Failed;
+    std::string id;
+    std::string message;
+};
+
+struct DesktopNotificationActivation {
+    std::string id;
+    std::string actionId;
+};
+
+NotificationCapabilities queryNotificationCapabilities();
+void queryNotificationPermission(std::function<void(NotificationPermission, std::string)> completion);
+void requestNotificationPermission(std::function<void(NotificationPermission, std::string)> completion);
+void setForegroundNotificationPolicy(ForegroundNotificationPolicy policy);
+void setNotificationActivationCallback(std::function<void(DesktopNotificationActivation)> callback);
+void postDesktopNotification(DesktopNotificationRequest request,
+                             std::function<void(DesktopNotificationResult)> completion);
+void removeDesktopNotification(const std::string& id);
+
+// Native biometric and device-owner authentication.
+enum class DeviceAuthStatus { Matched, Cancelled, Failed, FallbackRequested, Unavailable };
+
+struct DeviceAuthCapabilities {
+    bool biometricsOrCompanion = false;
+    bool deviceOwnerAuth = false;
+    bool embeddedViewSupported = false;
+    std::string biometryLabel;
+};
+
+struct DeviceAuthRequest {
+    std::string reason;
+    bool allowPasswordFallback = false;
+    std::string fallbackTitle;
+    std::string cancelTitle;
+};
+
+struct DeviceAuthResult {
+    DeviceAuthStatus status = DeviceAuthStatus::Unavailable;
+    std::string message;
+};
+using DeviceAuthCompletion = std::function<void(DeviceAuthResult)>;
+
+DeviceAuthCapabilities queryDeviceAuthCapabilities();
+
+// Native sharing presenter.
+enum class ShareItemKind { URL, Text, FilePath };
+enum class SharePreferredEdge { MinY, MaxY, MinX, MaxX };
+enum class ShareStatus { Shared, Cancelled, Unavailable, Failed };
+
+struct ShareItem {
+    ShareItemKind kind = ShareItemKind::Text;
+    std::string value;
+    std::string title;
+};
+
+struct ShareRequest {
+    std::vector<ShareItem> items;
+    Rect anchorRect{};
+    SharePreferredEdge preferredEdge = SharePreferredEdge::MaxY;
+};
+
+struct ShareResult {
+    ShareStatus status = ShareStatus::Unavailable;
+    std::string serviceName;
+    std::string message;
+};
+using ShareCompletion = std::function<void(ShareResult)>;
+
+struct ShareCapabilities {
+    bool supported = false;
+    bool supportsAnchorRect = false;
+    bool supportsCompletion = false;
+};
+
+ShareCapabilities queryShareCapabilities();
+
+// Native accessibility integration.
+struct AccessibilityNode {
+    std::string identifier;
+    std::string role;
+    std::string label;
+    std::string value;
+    std::string hint;
+    Rect frame{};
+    bool enabled = true;
+    bool focused = false;
+    bool selected = false;
+    bool expanded = false;
+    bool secureEntry = false;
+    std::function<void()> onActivate;
+    std::function<void()> onIncrement;
+    std::function<void()> onDecrement;
+    std::function<void()> onFocus;
+};
+
+struct AccessibilityCapabilities {
+    bool supported = false;
+    bool supportsTreeExport = false;
+    bool supportsAnnouncements = false;
+    bool supportsActions = false;
+    bool supportsSecureRedaction = true;
+};
+
+AccessibilityCapabilities queryAccessibilityCapabilities();
+
 enum class WindowKind { Independent, Sheet };
+struct WindowResizeOptions {
+    bool animated = false;
+    bool preserveTopEdge = true;
+    float durationSeconds = 0.0f; // <= 0 uses platform default
+};
 namespace detail { struct WindowAccess; }
 
 // Abstract host interface implemented by any app built on LiquidGlassCPP.
@@ -89,6 +470,113 @@ public:
         close();
         return true;
     }
+    bool setWindowContentSize(float widthPt, float heightPt, WindowResizeOptions options = {}) {
+        if (!resizeWindow_ || !std::isfinite(widthPt) || !std::isfinite(heightPt) ||
+            widthPt <= 0.0f || heightPt <= 0.0f) return false;
+        if (!std::isfinite(options.durationSeconds) || options.durationSeconds < 0.0f)
+            options.durationSeconds = 0.0f;
+        auto resize = resizeWindow_;
+        return resize(widthPt, heightPt, options);
+    }
+    bool resizeWindowContent(float widthPt, float heightPt, bool animated = false, bool preserveTopEdge = true) {
+        return setWindowContentSize(widthPt, heightPt, {animated, preserveTopEdge, 0.0f});
+    }
+    bool setWindowTitle(const std::string& title) {
+        if (!setTitle_) return false;
+        auto setTitle = setTitle_;
+        setTitle(title);
+        return true;
+    }
+    bool activateWindow(bool bringAppToFront = true) {
+        if (!activateWindow_) return false;
+        auto activate = activateWindow_;
+        activate(bringAppToFront);
+        return true;
+    }
+    // Requests are asynchronous and window-owned. Call on the UI thread.
+    // A false return means no dialog was submitted and no callback will run.
+    // A submitted request completes once on the UI thread while its owner lives.
+    bool showFileDialog(FileDialogOptions options, FileDialogCompletion completion) {
+        if (!dialog_ || !completion || fileDialogPending() ||
+            (options.mode == FileDialogMode::SaveFile && options.multiple)) return false;
+        auto state = std::make_shared<DialogState>();
+        state->completion = std::move(completion);
+        dialogState_ = state;
+        auto backend = dialog_;
+        bool started = backend(std::move(options), [weak = std::weak_ptr(state)](FileDialogResult result) {
+            auto current = weak.lock();
+            if (!current || !current->completion) return;
+            auto finish = std::exchange(current->completion, {});
+            if (result.status != FileDialogStatus::Accepted) result.paths.clear();
+            else if (result.paths.empty()) result.status = FileDialogStatus::Failed;
+            finish(std::move(result));
+        });
+        if (!started) state->completion = {};
+        return started;
+    }
+    bool fileDialogPending() const { return dialogState_ && bool(dialogState_->completion); }
+    bool cancelFileDialog() {
+        if (!fileDialogPending() || !cancelDialog_) return false;
+        auto cancel = cancelDialog_;
+        cancel();
+        return true;
+    }
+    bool requestDeviceAuth(DeviceAuthRequest request, DeviceAuthCompletion completion) {
+        if (!auth_ || !completion || deviceAuthPending()) return false;
+        auto state = std::make_shared<AuthState>();
+        state->completion = std::move(completion);
+        authState_ = state;
+        auto backend = auth_;
+        bool started = backend(std::move(request), [weak = std::weak_ptr(state)](DeviceAuthResult result) {
+            auto current = weak.lock();
+            if (!current || !current->completion) return;
+            auto finish = std::exchange(current->completion, {});
+            finish(std::move(result));
+        });
+        if (!started) state->completion = {};
+        return started;
+    }
+    bool deviceAuthPending() const { return authState_ && bool(authState_->completion); }
+    bool cancelDeviceAuth() {
+        if (!deviceAuthPending() || !cancelAuth_) return false;
+        auto cancel = cancelAuth_;
+        cancel();
+        return true;
+    }
+    bool setEmbeddedAuthView(std::optional<Rect> boundsPt) {
+        if (!setEmbeddedAuth_) return false;
+        auto fn = setEmbeddedAuth_;
+        return fn(boundsPt);
+    }
+    bool showSharePicker(ShareRequest request, ShareCompletion completion = {}) {
+        if (!share_ || request.items.empty()) return false;
+        auto fn = share_;
+        return fn(std::move(request), std::move(completion));
+    }
+    bool setAccessibilityNodes(std::vector<AccessibilityNode> nodes) {
+        for (auto& n : nodes) {
+            if (n.secureEntry || n.role == "secureTextField") {
+                n.secureEntry = true;
+                n.role = "secureTextField";
+                n.value.clear();
+            }
+        }
+        accessibilityNodes_ = std::move(nodes);
+        if (!setA11yNodes_) return false;
+        auto fn = setA11yNodes_;
+        return fn(accessibilityNodes_);
+    }
+    const std::vector<AccessibilityNode>& accessibilityNodes() const { return accessibilityNodes_; }
+    bool announceAccessibility(const std::string& message) {
+        if (!announceA11y_ || message.empty()) return false;
+        auto fn = announceA11y_;
+        return fn(message);
+    }
+    const SystemPreferences& systemPreferences() const { return preferences_; }
+    bool prefersReducedMotion() const { return preferences_.reduceMotion.value_or(false); }
+    float displayHeadroom() const { return displayHeadroom_; }
+    virtual void onDisplayHeadroomChanged(float) {}
+    virtual void onSystemPreferencesChanged(const SystemPreferences&) {}
     virtual void onWindowClosed() {}
     virtual ~PlatformApp() = default;
     virtual const WindowConfig& windowConfig() const = 0;
@@ -102,6 +590,24 @@ private:
     friend struct detail::WindowAccess;
     std::function<bool(std::shared_ptr<PlatformApp>,WindowKind)> open_;
     std::function<void()> close_;
+    std::function<bool(float, float, WindowResizeOptions)> resizeWindow_;
+    std::function<void(const std::string&)> setTitle_;
+    std::function<void(bool)> activateWindow_;
+    struct DialogState { FileDialogCompletion completion; };
+    std::shared_ptr<DialogState> dialogState_;
+    std::function<bool(FileDialogOptions, FileDialogCompletion)> dialog_;
+    std::function<void()> cancelDialog_;
+    struct AuthState { DeviceAuthCompletion completion; };
+    std::shared_ptr<AuthState> authState_;
+    std::function<bool(DeviceAuthRequest, DeviceAuthCompletion)> auth_;
+    std::function<void()> cancelAuth_;
+    std::function<bool(std::optional<Rect>)> setEmbeddedAuth_;
+    std::function<bool(ShareRequest, ShareCompletion)> share_;
+    std::vector<AccessibilityNode> accessibilityNodes_;
+    std::function<bool(const std::vector<AccessibilityNode>&)> setA11yNodes_;
+    std::function<bool(const std::string&)> announceA11y_;
+    SystemPreferences preferences_;
+    float displayHeadroom_ = 1.0f;
 };
 
 namespace detail {
@@ -110,17 +616,96 @@ struct WindowAccess {
         app.open_ = std::move(open);
         app.close_ = std::move(close);
     }
+    template<class Resize, class SetTitle, class Activate>
+    static void attachWindowManagement(PlatformApp& app, Resize resize, SetTitle setTitle, Activate activate) {
+        app.resizeWindow_ = std::move(resize);
+        app.setTitle_ = std::move(setTitle);
+        app.activateWindow_ = std::move(activate);
+    }
+    template<class Dialog, class Cancel> static void attachDialogs(PlatformApp& app, Dialog dialog, Cancel cancel) {
+        app.dialog_ = std::move(dialog);
+        app.cancelDialog_ = std::move(cancel);
+    }
+    template<class Auth, class Cancel, class Embedded>
+    static void attachDeviceAuth(PlatformApp& app, Auth auth, Cancel cancel, Embedded embedded) {
+        app.auth_ = std::move(auth);
+        app.cancelAuth_ = std::move(cancel);
+        app.setEmbeddedAuth_ = std::move(embedded);
+    }
+    template<class Share>
+    static void attachSharing(PlatformApp& app, Share share) {
+        app.share_ = std::move(share);
+    }
+    template<class SetNodes, class Announce>
+    static void attachAccessibility(PlatformApp& app, SetNodes setNodes, Announce announce) {
+        app.setA11yNodes_ = std::move(setNodes);
+        app.announceA11y_ = std::move(announce);
+    }
+    static void updatePreferences(PlatformApp& app, SystemPreferences value) {
+        if (app.preferences_ == value) return;
+        app.preferences_ = value;
+        app.onSystemPreferencesChanged(value);
+    }
+    static void updateDisplayHeadroom(PlatformApp& app, float headroom) {
+        float value = std::isfinite(headroom) ? std::max(1.0f, headroom) : 1.0f;
+        if (std::fabs(value - app.displayHeadroom_) < .001f) return;
+        app.displayHeadroom_ = value;
+        app.onDisplayHeadroomChanged(value);
+    }
+    static void detachDialogs(PlatformApp& app) {
+        auto pending = app.fileDialogPending();
+        if (app.dialogState_) app.dialogState_->completion = {};
+        app.dialogState_.reset();
+        app.dialog_ = {};
+        auto cancel = std::exchange(app.cancelDialog_, {});
+        if (pending && cancel) cancel();
+    }
+    static void detachDeviceAuth(PlatformApp& app) {
+        auto pending = app.deviceAuthPending();
+        if (app.authState_) app.authState_->completion = {};
+        app.authState_.reset();
+        app.auth_ = {};
+        auto cancel = std::exchange(app.cancelAuth_, {});
+        if (pending && cancel) cancel();
+        auto embedded = std::exchange(app.setEmbeddedAuth_, {});
+        if (embedded) embedded(std::nullopt);
+    }
     static void detach(PlatformApp& app) {
+        detachDialogs(app);
+        detachDeviceAuth(app);
+        app.share_ = {};
+        app.setA11yNodes_ = {};
+        app.announceA11y_ = {};
+        app.accessibilityNodes_.clear();
         app.open_ = {};
         app.close_ = {};
+        app.resizeWindow_ = {};
+        app.setTitle_ = {};
+        app.activateWindow_ = {};
         app.setWindowActionCallback({});
         app.onWindowClosed();
     }
 };
 }
 
+struct AppLifecycleConfig {
+    bool keepAliveWithoutWindows = false;       // Default preserves exit-on-last-window-close
+    float backgroundTickIntervalSeconds = 1.0f; // Cadence for onBackgroundTick on the UI thread
+    std::function<void(float dt)> onBackgroundTick;
+    std::function<void(bool hasVisibleWindows)> onReopen;
+    std::function<bool()> onQuitRequested;      // Return false to cancel quit
+    std::function<void()> onWillTerminate;      // Invoked at most once during shutdown
+};
+
 // Launches the native frameless GPU-accelerated window hosting `app` (Metal / D3D11 / OpenGL).
 int runPlatformApp(PlatformApp& app);
+int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle);
+
+// Application-level window/lifecycle helpers usable even when zero windows are open.
+bool openApplicationWindow(std::shared_ptr<PlatformApp> window);
+void requestApplicationQuit();
+void triggerApplicationReopen();
+size_t liveWindowCount();
 
 // Runs a non-activating offscreen headless session for automated tests and PNG captures.
 int runHeadlessSession(PlatformApp& app, float scaleFactor,

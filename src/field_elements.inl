@@ -55,15 +55,16 @@ template<> struct FieldActions<SearchBarConfig> {
 
 // Input uses the last drawn text metrics and clear-button bounds. Route focus loss,
 // cancellation and captured releases even when the pointer leaves the field.
-template <class Config> class BasicTextField : public FieldActions<Config> {
+template <class Config, bool secure = false> class BasicTextField : public FieldActions<Config> {
     static constexpr bool search = std::is_same_v<Config, SearchBarConfig>;
     enum class Part { Outside, Text, Leading, Trailing, Clear };
     Part capture_ = Part::Outside;
     ControlState state_{};
     Rect clear_{};
+    void enforceSecureEntry() { if constexpr (secure) editor.enableSecureEntry(); }
     void changed(bool complete) {
         notify(onChange);
-        if constexpr (search) this->searchChanged(editor.text, false);
+        if constexpr (search) { if (!isSecureEntry()) this->searchChanged(editor.text, false); }
         if (complete && isAutomaticTextCompletionEnabled) requestCompletion();
     }
     size_t completionStart() const {
@@ -116,10 +117,28 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
     std::function<void(std::string)> onBeginEditing, onEndEditing;
     std::function<void(size_t, size_t)> onSelectionChange; // UTF-8 byte offset and length
     bool isAutomaticTextCompletionEnabled = false;
+    bool clearsOnDismiss = false; // Optional local secret discard, silent like setValue().
+
+    BasicTextField() { enforceSecureEntry(); }
+    bool isSecureEntry() const { return secure || editor.isSecureEntry(); }
+    void enableSecureEntry() {
+        editor.enableSecureEntry();
+        if constexpr (search) this->pending_.reset();
+    }
+    void tick(float elapsedSeconds) requires search {
+        if (isSecureEntry()) this->pending_.reset();
+        else FieldActions<Config>::tick(elapsedSeconds);
+    }
+    void dismiss() {
+        enforceSecureEntry();
+        if (isSecureEntry() && clearsOnDismiss) editor.clearSecureValue();
+        blur();
+    }
+    void clearSecret() { enforceSecureEntry(); editor.clearSecureValue(); }
     std::function<void(std::string)> onRequestCompletion; // Selected text or word prefix
 
     bool requestCompletion() {
-        if (!state_.focused || !editor.canEdit() || !onRequestCompletion) return false;
+        if (isSecureEntry() || !state_.focused || !editor.canEdit() || !onRequestCompletion) return false;
         editor.clampOffsets();
         auto first = completionStart();
         auto action = onRequestCompletion;
@@ -127,7 +146,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
         return true;
     }
     bool insertCompletion(const std::string& replacement, float seconds = 0) {
-        if (!state_.focused || !editor.canEdit() || replacement.empty()) return false;
+        if (isSecureEntry() || !state_.focused || !editor.canEdit() || replacement.empty()) return false;
         editor.clampOffsets();
         auto anchor = editor.selAnchor, caret = editor.caret;
         if (!editor.replaceRange(completionStart(), editor.selMax(), replacement, seconds)) return false;
@@ -136,9 +155,10 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
         return true;
     }
     bool submit() {
+        enforceSecureEntry();
         if (!state_.enabled || !editor.canEdit() || bounds().w <= 0 ||
             (validateSubmit && !validateSubmit(editor.text))) return false;
-        if constexpr (search) this->searchChanged(editor.text, true);
+        if constexpr (search) { if (!isSecureEntry()) this->searchChanged(editor.text, true); }
         notify(onSubmit);
         return true;
     }
@@ -159,6 +179,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
     // External model replacements start a fresh undo history. Echoes of
     // interactive changes must preserve caret, undo and deferred searches.
     void setValue(const std::string& text) {
+        enforceSecureEntry();
         if (text == editor.text) return;
         if constexpr (search) this->pending_.reset();
         editor.setText(text);
@@ -166,6 +187,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
     }
     ControlState state() const { return state_; }
     void focus() {
+        enforceSecureEntry();
         if (state_.focused || !state_.enabled || !editor.isSelectable || bounds().w <= 0) return;
         if (shouldBeginEditing && !shouldBeginEditing(editor.text)) return;
         state_.focused = true;
@@ -192,6 +214,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
     }
 
     bool input(const InputEvent& e, float seconds = 0) {
+        enforceSecureEntry();
         if (!editor.isSelectable && state_.focused) blur();
         if (!state_.enabled || e.type == InputEvent::FocusLost || bounds().w <= 0) {
             blur();
@@ -258,7 +281,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
             auto result = editor.handleKey(e, seconds);
             selectionChanged(anchor, caret);
             if (result == TextEditAction::Cancelled) {
-                blur();
+                dismiss();
                 auto action = onCancel;
                 if (action) action();
             } else if (result == TextEditAction::Submitted)
@@ -273,6 +296,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
     }
 
     void draw(const ElementContext& ctx, DrawList& out, Renderer& renderer) {
+        enforceSecureEntry();
         if (!editor.isSelectable && state_.focused) blur();
         auto r = bounds();
         clear_ = {};
@@ -311,6 +335,7 @@ template <class Config> class BasicTextField : public FieldActions<Config> {
 };
 
 using TextField = BasicTextField<TextFieldConfig>;
+using SecureTextField = BasicTextField<TextFieldConfig, true>;
 using SearchField = BasicTextField<SearchBarConfig>;
 
 } // namespace lg

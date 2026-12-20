@@ -1,5 +1,8 @@
 #if defined(__linux__)
-#include "platform.hpp"
+#include "elements.hpp"
+#include <gio/gio.h>
+#include <unistd.h>
+#include <cctype>
 
 #include <X11/Xlib.h>
 #ifdef LG_USE_XINPUT2
@@ -23,6 +26,8 @@
 #include <map>
 
 namespace lg {
+
+#include "linux_desktop_services.inl"
 
 namespace {
 
@@ -182,6 +187,21 @@ void setClipboardText(const std::string& text) {
 }
 
 namespace {
+struct LinuxMenuBarState {
+    AppMenuBar menuBar;
+    uint64_t revision = 0;
+    MenuBarVisibility visibility = MenuBarVisibility::AutoToggle;
+    MenuBarToggleBinding toggleBinding = MenuBarToggleBinding::altKey();
+    MenuBarStyleConfig style{};
+    bool revealed = false;
+    uint64_t revealRevision = 0;
+    bool globalMenuActive = false;
+};
+static LinuxMenuBarState& linuxMenuBar() {
+    static LinuxMenuBarState st;
+    return st;
+}
+
 struct LinuxWindow {
     Display* dpy;
     int screen;
@@ -201,6 +221,146 @@ struct LinuxWindow {
     int lastClickX = 0, lastClickY = 0, clickCount = 1;
     unsigned int trackedButton = 0;
     std::chrono::steady_clock::time_point lastFrame = std::chrono::steady_clock::now();
+    AppMenuBarView menuBarView;
+    uint64_t menuBarRevision = 0;
+    uint64_t menuRevealRevision = 0;
+    bool altDownSolo = false;
+    std::unique_ptr<LinuxGlobalMenuExporter> globalMenu;
+    struct ResizeAnim {
+        bool active = false;
+        std::chrono::steady_clock::time_point startTime{};
+        float duration = 0.20f;
+        float startW = 0.0f;
+        float startH = 0.0f;
+        float targetW = 0.0f;
+        float targetH = 0.0f;
+        bool preserveTopEdge = true;
+        int anchorBottomY = 0;
+        int anchorX = 0;
+    } resizeAnim;
+
+    void applySizeHints(int minW, int minH, int maxW, int maxH) {
+        if (XSizeHints* sh = XAllocSizeHints()) {
+            const auto& wc = app.windowConfig();
+            if (wc.resizable) {
+                sh->flags = PMinSize;
+                sh->min_width  = std::min(minW, (int)std::round(wc.minWidth * scale));
+                sh->min_height = std::min(minH, (int)std::round(wc.minHeight * scale));
+            } else {
+                sh->flags = PMinSize | PMaxSize;
+                sh->min_width  = std::max(1, minW);
+                sh->min_height = std::max(1, minH);
+                sh->max_width  = std::max(sh->min_width, maxW);
+                sh->max_height = std::max(sh->min_height, maxH);
+            }
+            XSetWMNormalHints(dpy, win, sh);
+            XFree(sh);
+        }
+    }
+
+    void setWindowTitle(const std::string& title) {
+        XStoreName(dpy, win, title.c_str());
+        Atom netWmName = XInternAtom(dpy, "_NET_WM_NAME", False);
+        Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+        if (netWmName != None && utf8 != None) {
+            XChangeProperty(dpy, win, netWmName, utf8, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(title.data()), (int)title.size());
+        }
+        XFlush(dpy);
+    }
+
+    void activate(bool bringAppToFront) {
+        XMapRaised(dpy, win);
+        if (bringAppToFront) {
+            Atom netActive = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+            if (netActive != None) {
+                XEvent ev{};
+                ev.type = ClientMessage;
+                ev.xclient.window = win;
+                ev.xclient.message_type = netActive;
+                ev.xclient.format = 32;
+                ev.xclient.data.l[0] = 1; // source indication: application
+                ev.xclient.data.l[1] = CurrentTime;
+                ev.xclient.data.l[2] = 0;
+                XSendEvent(dpy, RootWindow(dpy, screen), False,
+                           SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+            }
+        }
+        XFlush(dpy);
+    }
+
+    bool applyGeometryNow(int w, int h, bool preserveTopEdge, int anchorX, int anchorBottomY,
+                          int hintMinW, int hintMinH, int hintMaxW, int hintMaxH) {
+        w = std::max(1, w);
+        h = std::max(1, h);
+        applySizeHints(hintMinW, hintMinH, hintMaxW, hintMaxH);
+        if (preserveTopEdge) {
+            XResizeWindow(dpy, win, (unsigned int)w, (unsigned int)h);
+        } else {
+            int newY = anchorBottomY - h;
+            XMoveResizeWindow(dpy, win, anchorX, newY, (unsigned int)w, (unsigned int)h);
+        }
+        winW = w;
+        winH = h;
+        app.setViewport((float)winW / scale, (float)winH / scale);
+        if (renderer) renderer->resize(winW, winH, scale);
+        XFlush(dpy);
+        return true;
+    }
+
+    bool setContentSize(float widthPt, float heightPt, WindowResizeOptions options) {
+        if (!running || !win) return false;
+        int targetW = std::max(1, (int)std::round(widthPt * scale));
+        int targetH = std::max(1, (int)std::round(heightPt * scale));
+        if (std::abs(winW - targetW) <= 1 && std::abs(winH - targetH) <= 1) {
+            resizeAnim.active = false;
+            return true;
+        }
+        int rx = 0, ry = 0;
+        Window child = 0;
+        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
+        int bottomY = ry + winH;
+        bool shouldAnimate = options.animated && !app.prefersReducedMotion();
+        if (!shouldAnimate) {
+            resizeAnim.active = false;
+            return applyGeometryNow(targetW, targetH, options.preserveTopEdge, rx, bottomY,
+                                    targetW, targetH, targetW, targetH);
+        }
+        resizeAnim.active = true;
+        resizeAnim.startTime = std::chrono::steady_clock::now();
+        resizeAnim.duration = options.durationSeconds > 0.0f ? options.durationSeconds : 0.20f;
+        resizeAnim.startW = (float)winW;
+        resizeAnim.startH = (float)winH;
+        resizeAnim.targetW = (float)targetW;
+        resizeAnim.targetH = (float)targetH;
+        resizeAnim.preserveTopEdge = options.preserveTopEdge;
+        resizeAnim.anchorX = rx;
+        resizeAnim.anchorBottomY = bottomY;
+        return true;
+    }
+
+    void stepResizeAnimation(std::chrono::steady_clock::time_point now) {
+        if (!resizeAnim.active || !running) return;
+        float elapsed = std::chrono::duration<float>(now - resizeAnim.startTime).count();
+        float t = resizeAnim.duration > 0.0001f ? std::clamp(elapsed / resizeAnim.duration, 0.0f, 1.0f) : 1.0f;
+        float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+        int curW = std::max(1, (int)std::round(resizeAnim.startW + (resizeAnim.targetW - resizeAnim.startW) * eased));
+        int curH = std::max(1, (int)std::round(resizeAnim.startH + (resizeAnim.targetH - resizeAnim.startH) * eased));
+        if (t >= 1.0f) {
+            resizeAnim.active = false;
+            int tw = (int)std::round(resizeAnim.targetW);
+            int th = (int)std::round(resizeAnim.targetH);
+            applyGeometryNow(tw, th, resizeAnim.preserveTopEdge, resizeAnim.anchorX, resizeAnim.anchorBottomY,
+                             tw, th, tw, th);
+        } else {
+            int minW = std::min((int)resizeAnim.startW, (int)resizeAnim.targetW);
+            int minH = std::min((int)resizeAnim.startH, (int)resizeAnim.targetH);
+            int maxW = std::max((int)resizeAnim.startW, (int)resizeAnim.targetW);
+            int maxH = std::max((int)resizeAnim.startH, (int)resizeAnim.targetH);
+            applyGeometryNow(curW, curH, resizeAnim.preserveTopEdge, resizeAnim.anchorX, resizeAnim.anchorBottomY,
+                             minW, minH, maxW, maxH);
+        }
+    }
 
     LinuxWindow(Display* display, PlatformApp& target, std::shared_ptr<PlatformApp> child, Window parent)
         : dpy(display), screen(DefaultScreen(display)), owner(parent), retained(std::move(child)), app(target) {}
@@ -218,6 +378,10 @@ struct LinuxWindow {
                   g.flags & (pinch ? XIGesturePinchEventCancelled : XIGestureSwipeEventCancelled)
                       ? ScrollPhase::Cancelled : ScrollPhase::Ended;
         e.precise = true;
+        if (g.detail > 0) {
+            e.contactCount = g.detail;
+            e.contactSource = GestureContactSource::GestureParticipants;
+        }
         e.x = g.event_x/scale;
         e.y = g.event_y/scale;
         e.dx = g.delta_x/scale;
@@ -242,8 +406,9 @@ struct LinuxWindow {
 
         XSetWindowAttributes swa{};
         swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
-        swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
-                         ButtonReleaseMask | PointerMotionMask | LeaveWindowMask | FocusChangeMask;
+        swa.event_mask = ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask |
+                         ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
+                         LeaveWindowMask | FocusChangeMask;
 
         win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), 120, 100, (unsigned int)winW, (unsigned int)winH,
                                    0, vi->depth, InputOutput, vi->visual, CWColormap | CWEventMask, &swa);
@@ -300,6 +465,23 @@ struct LinuxWindow {
         XUngrabPointer(dpy,CurrentTime);
         app.onInput(InputEvent::signal(InputEvent::Cancel));
     }
+    void syncMenuBar() {
+        auto& st = linuxMenuBar();
+        if (menuBarRevision != st.revision) {
+            menuBarView.setMenuBar(st.menuBar);
+            if (globalMenu) globalMenu->setMenuBar(st.menuBar);
+            menuBarRevision = st.revision;
+        }
+        menuBarView.visibility = st.visibility;
+        menuBarView.toggleBinding = st.toggleBinding;
+        menuBarView.style = st.style;
+        menuBarView.deferredToGlobalMenu = st.globalMenuActive;
+        if (menuRevealRevision != st.revealRevision) {
+            menuBarView.setRevealed(st.revealed);
+            menuRevealRevision = st.revealRevision;
+        }
+    }
+
     void handle(XEvent& ev) {
         const auto& wc = app.windowConfig();
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == aDel) {
@@ -323,7 +505,11 @@ struct LinuxWindow {
             bool gained = ev.type == FocusIn;
             if (gained != focused) {
                 focused = gained;
-                if (!focused) cancelCapture();
+                if (!focused) {
+                    altDownSolo = false;
+                    menuBarView.input(InputEvent::signal(InputEvent::FocusLost), renderer.get());
+                    cancelCapture();
+                }
                 app.onInput(InputEvent::signal(focused ? InputEvent::FocusGained : InputEvent::FocusLost));
             }
         } else if (ev.type == UnmapNotify) {
@@ -347,6 +533,8 @@ struct LinuxWindow {
             ie.ctrl  = (ev.xmotion.state & ControlMask) != 0;
             ie.alt   = (ev.xmotion.state & Mod1Mask) != 0;
             ie.cmd   = (ev.xmotion.state & Mod4Mask) != 0;
+            syncMenuBar();
+            if (menuBarView.input(ie, renderer.get())) return;
             app.onInput(ie);
         } else if (ev.type == ButtonPress) {
             // Some window managers forward a click before FocusIn. Keep
@@ -429,6 +617,12 @@ struct LinuxWindow {
                 ie.ctrl  = (ev.xbutton.state & ControlMask) != 0;
                 ie.alt   = (ev.xbutton.state & Mod1Mask) != 0;
                 ie.cmd   = (ev.xbutton.state & Mod4Mask) != 0;
+                altDownSolo = false;
+                syncMenuBar();
+                if (menuBarView.input(ie, renderer.get())) {
+                    linuxMenuBar().revealed = menuBarView.isRevealed();
+                    return;
+                }
                 app.onInput(ie);
             }
         } else if (ev.type == ButtonRelease && trackedButton != 0 && ev.xbutton.button == trackedButton) {
@@ -438,11 +632,24 @@ struct LinuxWindow {
             ie.x = (float)ev.xbutton.x / scale;
             ie.y = (float)ev.xbutton.y / scale;
             app.onInput(ie);
+        } else if (ev.type == KeyRelease) {
+            KeySym ks = XkbKeycodeToKeysym(dpy, (::KeyCode)ev.xkey.keycode, 0, 0);
+            if ((ks == XK_Alt_L || ks == XK_Alt_R) && altDownSolo) {
+                altDownSolo = false;
+                syncMenuBar();
+                menuBarView.handleStandaloneAltToggle();
+                linuxMenuBar().revealed = menuBarView.isRevealed();
+            }
         } else if (ev.type == KeyPress) {
             char buf[32]{};
             KeySym ks = NoSymbol;
             int len = XLookupString(&ev.xkey, buf, sizeof(buf) - 1, &ks, nullptr);
             KeySym baseKs = XkbKeycodeToKeysym(dpy, (::KeyCode)ev.xkey.keycode, 0, 0);
+            if (baseKs == XK_Alt_L || baseKs == XK_Alt_R) {
+                altDownSolo = true;
+                return;
+            }
+            altDownSolo = false;
             InputEvent ie{};
             ie.type = InputEvent::KeyDown;
             ie.shift = (ev.xkey.state & ShiftMask) != 0;
@@ -454,6 +661,11 @@ struct LinuxWindow {
             if (len > 0 && !ie.ctrl && !ie.cmd) {
                 ie.text.assign(buf, (size_t)len);
                 if (len == 1 && ie.ch == 0) ie.ch = buf[0];
+            }
+            syncMenuBar();
+            if (menuBarView.input(ie, renderer.get())) {
+                linuxMenuBar().revealed = menuBarView.isRevealed();
+                return;
             }
             if ((ie.ctrl || ie.cmd) && (ie.ch == 'q' || ie.ch == 'Q')) {
                 running = false;
@@ -467,8 +679,19 @@ struct LinuxWindow {
         auto now = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(now - lastFrame).count();
         lastFrame = now;
+        stepResizeAnimation(now);
+        syncMenuBar();
+        menuBarView.tick(dt, app.prefersReducedMotion());
         app.tick(dt);
         app.buildDrawList(drawList, *renderer);
+        if (menuBarView.hasMenus()) {
+            ElementContext mctx;
+            mctx.vpW = std::max(1.0f, (float)winW / scale);
+            mctx.vpH = std::max(1.0f, (float)winH / scale);
+            mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
+            mctx.windowActive = focused;
+            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
+        }
         if (textCursor != drawList.textCursor) {
             textCursor = drawList.textCursor;
             if (textCursor) XDefineCursor(dpy,win,iBeam);
@@ -480,7 +703,175 @@ struct LinuxWindow {
 };
 }
 
+SystemPreferences querySystemPreferences() {
+    LinuxDesktopSettings desktop;
+    return desktop.preferences();
+}
+
+MenuBarCapabilities queryMenuBarCapabilities() {
+    GError* err = nullptr;
+    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (err) g_error_free(err);
+    bool hasBus = bus != nullptr;
+    bool globalActive = hasBus && LinuxGlobalMenuExporter::queryRegistrarActive(bus);
+    if (bus) g_object_unref(bus);
+    linuxMenuBar().globalMenuActive = globalActive;
+    return {true, false, true, false, true, hasBus, globalActive};
+}
+
+bool setApplicationMenuBar(AppMenuBar menuBar) {
+    auto& st = linuxMenuBar();
+    st.menuBar = std::move(menuBar);
+    ++st.revision;
+    return true;
+}
+
+void clearApplicationMenuBar() {
+    auto& st = linuxMenuBar();
+    st.menuBar.menus.clear();
+    st.revealed = false;
+    ++st.revision;
+}
+
+void refreshApplicationMenuBar() {
+    ++linuxMenuBar().revision;
+}
+
+void setMenuBarVisibility(MenuBarVisibility visibility) {
+    linuxMenuBar().visibility = visibility;
+    if (visibility == MenuBarVisibility::AlwaysVisible) linuxMenuBar().revealed = true;
+    else if (visibility == MenuBarVisibility::AlwaysHidden) linuxMenuBar().revealed = false;
+    ++linuxMenuBar().revealRevision;
+}
+
+MenuBarVisibility menuBarVisibility() { return linuxMenuBar().visibility; }
+
+void setMenuBarToggleBinding(MenuBarToggleBinding binding) {
+    linuxMenuBar().toggleBinding = binding;
+}
+
+MenuBarToggleBinding menuBarToggleBinding() { return linuxMenuBar().toggleBinding; }
+
+void setMenuBarStyle(MenuBarStyleConfig style) {
+    linuxMenuBar().style = std::move(style);
+}
+
+const MenuBarStyleConfig& menuBarStyle() { return linuxMenuBar().style; }
+
+void setMenuBarRevealed(bool revealed) {
+    linuxMenuBar().revealed = revealed;
+    ++linuxMenuBar().revealRevision;
+}
+
+bool isMenuBarRevealed() {
+    const auto& st = linuxMenuBar();
+    if (st.visibility == MenuBarVisibility::AlwaysHidden) return false;
+    if (st.visibility == MenuBarVisibility::AlwaysVisible) return !st.menuBar.menus.empty();
+    return st.revealed && !st.menuBar.menus.empty();
+}
+
+void toggleMenuBar() {
+    auto& st = linuxMenuBar();
+    if (st.visibility == MenuBarVisibility::AutoToggle) {
+        st.revealed = !st.revealed;
+        ++st.revealRevision;
+    }
+}
+
+static LinuxNotificationService& linuxNotifications() {
+    static LinuxNotificationService svc;
+    return svc;
+}
+
+NotificationCapabilities queryNotificationCapabilities() {
+    return linuxNotifications().capabilities();
+}
+
+void queryNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    linuxNotifications().queryPermission(std::move(completion));
+}
+
+void requestNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    linuxNotifications().queryPermission(std::move(completion));
+}
+
+void setForegroundNotificationPolicy(ForegroundNotificationPolicy policy) {
+    linuxNotifications().setPolicy(policy);
+}
+
+void setNotificationActivationCallback(std::function<void(DesktopNotificationActivation)> callback) {
+    linuxNotifications().setActivationCallback(std::move(callback));
+}
+
+void postDesktopNotification(DesktopNotificationRequest request,
+                             std::function<void(DesktopNotificationResult)> completion) {
+    linuxNotifications().post(std::move(request), std::move(completion));
+}
+
+void removeDesktopNotification(const std::string& id) {
+    linuxNotifications().remove(id);
+}
+
+DeviceAuthCapabilities queryDeviceAuthCapabilities() {
+    bool hasSysBus = linuxSystemBus() != nullptr;
+    return {false, hasSysBus, false, ""};
+}
+
+ShareCapabilities queryShareCapabilities() {
+    return {false, false, false};
+}
+
+AccessibilityCapabilities queryAccessibilityCapabilities() {
+    return {false, false, false, false, true};
+}
+
+struct LinuxAppHost {
+    AppLifecycleConfig lifecycle;
+    bool running = false;
+    bool quitRequested = false;
+    bool terminated = false;
+    std::function<bool(std::shared_ptr<PlatformApp>)> openWindow;
+    std::function<size_t()> countWindows;
+    std::function<void()> shutdown;
+};
+static LinuxAppHost& linuxAppHost() {
+    static LinuxAppHost host;
+    return host;
+}
+
 int runPlatformApp(PlatformApp& app) {
+    return runPlatformApp(app, AppLifecycleConfig{});
+}
+
+bool openApplicationWindow(std::shared_ptr<PlatformApp> window) {
+    auto& host = linuxAppHost();
+    if (!window || !host.running || host.terminated || !host.openWindow) return false;
+    return host.openWindow(std::move(window));
+}
+
+void requestApplicationQuit() {
+    auto& host = linuxAppHost();
+    if (host.terminated) return;
+    if (host.lifecycle.onQuitRequested) {
+        auto cb = host.lifecycle.onQuitRequested;
+        if (!cb()) return;
+    }
+    host.quitRequested = true;
+}
+
+void triggerApplicationReopen() {
+    auto& host = linuxAppHost();
+    if (!host.running || host.terminated || !host.lifecycle.onReopen) return;
+    auto cb = host.lifecycle.onReopen;
+    cb(liveWindowCount() > 0);
+}
+
+size_t liveWindowCount() {
+    auto& host = linuxAppHost();
+    return host.countWindows ? host.countWindows() : 0;
+}
+
+int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     Display* dpy = XOpenDisplay(nullptr);
     if (!dpy) {
         fprintf(stderr, "XOpenDisplay failed\n");
@@ -518,6 +909,9 @@ int runPlatformApp(PlatformApp& app) {
     cs.aTargets   = XInternAtom(dpy, "TARGETS", False);
     cs.aProp      = XInternAtom(dpy, "LG_CLIP_DATA", False);
 
+    LinuxDesktopSettings desktop;
+    std::map<Window,std::shared_ptr<PortalFileDialog>> dialogs;
+    std::map<Window,std::shared_ptr<LinuxDeviceAuthRequest>> authRequests;
     std::map<Window,std::unique_ptr<LinuxWindow>> windows;
     std::function<bool(PlatformApp&,std::shared_ptr<PlatformApp>,Window)> create;
     create = [&](PlatformApp& target,std::shared_ptr<PlatformApp> child,Window owner) {
@@ -531,6 +925,11 @@ int runPlatformApp(PlatformApp& app) {
             return false;
         }
         auto* w = window.get();
+        if (desktop.bus) {
+            linuxMenuBar().globalMenuActive = LinuxGlobalMenuExporter::queryRegistrarActive(desktop.bus);
+            w->globalMenu = std::make_unique<LinuxGlobalMenuExporter>(desktop.bus, dpy, w->win);
+            w->syncMenuBar();
+        }
 #ifdef XI_GesturePinchBegin
         if (gestures) {
             unsigned char mask[XIMaskLen(XI_GestureSwipeEnd)]{};
@@ -547,6 +946,48 @@ int runPlatformApp(PlatformApp& app) {
                 auto* next = child.get();
                 return create(*next,std::move(child),kind == WindowKind::Sheet ? w->win : 0);
             }, [w] { w->running = false; });
+        detail::WindowAccess::attachWindowManagement(target,
+            [w](float widthPt, float heightPt, WindowResizeOptions options) {
+                return w->setContentSize(widthPt, heightPt, options);
+            },
+            [w](const std::string& title) {
+                if (w->running) w->setWindowTitle(title);
+            },
+            [w](bool bringAppToFront) {
+                if (w->running) w->activate(bringAppToFront);
+            });
+        detail::WindowAccess::attachDialogs(target,
+            [&,w](FileDialogOptions options, FileDialogCompletion completion) {
+                auto& request = dialogs[w->win];
+                if (!w->running || (request && !request->finished())) return false;
+                request = std::make_shared<PortalFileDialog>(desktop.bus,std::move(completion));
+                request->start(w->win,options);
+                return true;
+            }, [&,w] {
+                auto it = dialogs.find(w->win);
+                if (it != dialogs.end()) { auto request = it->second; request->cancel(); }
+            });
+        detail::WindowAccess::attachDeviceAuth(target,
+            [&,w](DeviceAuthRequest req, DeviceAuthCompletion completion) -> bool {
+                auto& request = authRequests[w->win];
+                if (!w->running || (request && !request->finished())) return false;
+                request = std::make_shared<LinuxDeviceAuthRequest>(linuxSystemBus(), std::move(completion));
+                request->start(req);
+                return true;
+            },
+            [&,w] {
+                auto it = authRequests.find(w->win);
+                if (it != authRequests.end()) { auto request = it->second; request->cancel(); }
+            },
+            [](std::optional<Rect>) -> bool { return false; });
+        detail::WindowAccess::attachSharing(target,
+            [](ShareRequest, ShareCompletion completion) -> bool {
+                if (completion) completion({ShareStatus::Unavailable, {}, "Native share picker is unavailable on X11"});
+                return false;
+            });
+        detail::WindowAccess::attachAccessibility(target,
+            [](const std::vector<AccessibilityNode>&) -> bool { return false; },
+            [](const std::string&) -> bool { return false; });
         target.setWindowActionCallback([w](int action) {
             if (action == 0) w->running = false;
             else if (action == 1) XIconifyWindow(w->dpy,w->win,w->screen);
@@ -554,11 +995,32 @@ int runPlatformApp(PlatformApp& app) {
         });
         target.setViewport(w->winW/w->scale,w->winH/w->scale);
         target.onInput(InputEvent::signal(InputEvent::FocusLost));
+        detail::WindowAccess::updatePreferences(target, desktop.preferences());
         glXMakeCurrent(dpy,drawable,previous);
         return true;
     };
     bool started = create(app,{},0);
-    while (!windows.empty()) {
+    auto& appHost = linuxAppHost();
+    appHost.lifecycle = std::move(lifecycle);
+    appHost.running = started;
+    appHost.quitRequested = false;
+    appHost.terminated = false;
+    appHost.openWindow = [&](std::shared_ptr<PlatformApp> child) -> bool {
+        if (!child) return false;
+        auto* raw = child.get();
+        return create(*raw, std::move(child), 0);
+    };
+    appHost.countWindows = [&]() -> size_t {
+        size_t n = 0;
+        for (const auto& [id, w] : windows) if (w && w->running) ++n;
+        return n;
+    };
+    auto lastBgTick = std::chrono::steady_clock::now();
+    float bgInterval = appHost.lifecycle.backgroundTickIntervalSeconds;
+    if (!std::isfinite(bgInterval) || bgInterval < 0.01f) bgInterval = 0.01f;
+    while (!appHost.quitRequested && (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
+        while (g_main_context_pending(nullptr)) g_main_context_iteration(nullptr,FALSE);
+        auto preferences = desktop.preferences();
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy,&ev);
@@ -605,7 +1067,10 @@ int runPlatformApp(PlatformApp& app) {
         }
         for (auto it = windows.begin(); it != windows.end();) {
             auto& w = *it->second;
-            if (w.running) { w.draw(); ++it; continue; }
+            if (w.running) {
+                detail::WindowAccess::updatePreferences(w.app,preferences);
+                if (w.running) { w.draw(); ++it; continue; }
+            }
             if (w.sheet && windows.count(w.sheet)) windows.at(w.sheet)->running = false;
             if (w.owner && windows.count(w.owner)) {
                 auto& parent = *windows.at(w.owner);
@@ -613,10 +1078,35 @@ int runPlatformApp(PlatformApp& app) {
                 if (parent.running) XRaiseWindow(dpy,parent.win);
             }
             detail::WindowAccess::detach(w.app);
+            dialogs.erase(w.win);
+            authRequests.erase(w.win);
             it = windows.erase(it);
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        if (appHost.lifecycle.onBackgroundTick && !appHost.quitRequested) {
+            auto nowBg = std::chrono::steady_clock::now();
+            float dtBg = std::chrono::duration<float>(nowBg - lastBgTick).count();
+            if (dtBg >= bgInterval) {
+                lastBgTick = nowBg;
+                auto cb = appHost.lifecycle.onBackgroundTick;
+                cb(dtBg);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(windows.empty() ? 16 : 4));
     }
+    if (!appHost.terminated) {
+        appHost.terminated = true;
+        appHost.running = false;
+        for (auto& [id, w] : windows) {
+            detail::WindowAccess::detach(w->app);
+        }
+        dialogs.clear();
+        windows.clear();
+        auto onTerm = std::exchange(appHost.lifecycle.onWillTerminate, {});
+        if (onTerm) onTerm();
+    }
+    appHost.openWindow = {};
+    appHost.countWindows = {};
+    appHost.lifecycle = {};
     XDestroyWindow(dpy,cs.win);
     cs.dpy = nullptr;
     cs.win = 0;

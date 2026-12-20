@@ -54,14 +54,79 @@ inline ImageUniforms imageUniforms(const ImageCall& call, float w, float h) {
             {(src.x+dx)/iw,(src.y+dy)/ih,(src.right()-dx)/iw,(src.bottom()-dy)/ih},style.clipRect};
 }
 
+// Overlay panel boundaries keep the glass and the foreground UI it owns in
+// submission order. Within a group the existing glass depth and UI ordering apply.
+struct OverlayGroup {
+    std::span<const GlassCmdGPU> glass;
+    std::span<const UIRectCmdGPU> rects;
+    std::span<const DrawList::TextCall> texts;
+    std::span<const ImageCall> images;
+    size_t rectOffset, textOffset;
+};
+
+inline std::vector<OverlayGroup> overlayGroups(const DrawList& list) {
+    std::vector<OverlayGroup> groups;
+    DrawList::OverlayStart start{};
+    const DrawList::OverlayStart sizes{list.glassOverlay.size(), list.uiOverlayRects.size(),
+                                       list.texts.size(), list.images.size()};
+    auto append = [&](DrawList::OverlayStart end) {
+        end.glass = std::clamp(end.glass, start.glass, sizes.glass);
+        end.rects = std::clamp(end.rects, start.rects, sizes.rects);
+        end.texts = std::clamp(end.texts, start.texts, sizes.texts);
+        end.images = std::clamp(end.images, start.images, sizes.images);
+        if (start == end) return;
+        auto slice = [](const auto& commands, size_t first, size_t last) {
+            return std::span(commands).subspan(first, last-first);
+        };
+        groups.push_back({slice(list.glassOverlay,start.glass,end.glass),
+                          slice(list.uiOverlayRects,start.rects,end.rects),
+                          slice(list.texts,start.texts,end.texts),
+                          slice(list.images,start.images,end.images),start.rects,start.texts});
+        start = end;
+    };
+    for (const auto& end : list.overlayStarts) append(end);
+    append(sizes);
+    return groups;
+}
+
+struct OverlayPass {
+    std::vector<GlassCmdGPU> glass;
+    std::span<const UIRectCmdGPU> rects;
+    std::span<const DrawList::TextCall> texts;
+    std::span<const ImageCall> images;
+    size_t rectOffset = 0;
+};
+
+template<class Split>
+std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
+    std::vector<OverlayPass> passes;
+    for (const auto& group : overlayGroups(list)) {
+        auto layers = split(group.glass);
+        const bool hasUI = !group.rects.empty() ||
+            std::any_of(group.texts.begin(), group.texts.end(), [](const auto& t) { return t.tier == 2; }) ||
+            std::any_of(group.images.begin(), group.images.end(), [](const auto& i) { return i.style.layer == ImageLayer::Overlay; });
+        if (layers.empty() && !hasUI) continue;
+        if (layers.empty()) passes.emplace_back();
+        for (auto& layer : layers) passes.push_back({std::move(layer), {}, {}, {}, 0});
+        auto& pass = passes.back();
+        pass.rects = group.rects;
+        pass.texts = group.texts;
+        pass.images = group.images;
+        pass.rectOffset = group.rectOffset;
+    }
+    if (passes.empty()) passes.emplace_back();
+    return passes;
+}
+
 // Preserve submission order with rectangles in each tier. Text follows both.
 template<class Rects, class Bitmap>
-void drawLayer(std::span<const UIRectCmdGPU> rects, const std::vector<ImageCall>& images,
-               ImageLayer layer, Rect viewport, Rects emitRects, Bitmap emitImage) {
+void drawLayer(std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
+               ImageLayer layer, Rect viewport, Rects emitRects, Bitmap emitImage, size_t rectOffset = 0) {
     size_t cursor = 0;
     for (const auto& call : images) {
         if (call.style.layer != layer || !call.image || call.style.opacity <= 0) continue;
-        size_t end = std::clamp(call.afterRects,cursor,rects.size());
+        size_t relative = call.afterRects > rectOffset ? call.afterRects - rectOffset : 0;
+        size_t end = std::clamp(relative,cursor,rects.size());
         if (end > cursor) emitRects(rects.subspan(cursor,end-cursor));
         cursor = end;
         auto u = imageUniforms(call,viewport.w,viewport.h);

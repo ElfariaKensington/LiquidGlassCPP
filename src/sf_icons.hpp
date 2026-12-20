@@ -70,6 +70,14 @@ inline float sdStar4(float x, float y, float cx, float cy, float r) {
 inline float evalSymbolSDF(const std::string& name, float x, float y) {
     const float stroke = 0.085f;
     if (name == "minus") return sdBox(x,y,0,0,.62f,.11f,.09f);
+    if (name == "info.circle") {
+        float ring=std::fabs(sdCircle(x,y,0,0,.71f))-.065f;
+        return std::min({ring,sdCircle(x,y,0,-.31f,.075f),sdSeg(x,y,0,-.05f,0,.36f,.065f)});
+    }
+    if (name == "exclamationmark.triangle") {
+        float triangle=std::fabs(sdTri(x,y,0,-.78f,-.77f,.62f,.77f,.62f))-.065f;
+        return std::min({triangle,sdSeg(x,y,0,-.28f,0,.14f,.085f),sdCircle(x,y,0,.36f,.075f)});
+    }
     if (name == "shield.fill") {
         float half = std::fabs(x);
         float top = -.63f-.11f*std::max(0.f,1.f-half*1.55f);
@@ -141,6 +149,49 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float radius = std::hypot(x,y);
         float outer = .65f+.085f*std::cos(10*std::atan2(y,x));
         return std::min(std::fabs(radius-outer)-.07f,std::fabs(radius-.26f)-.075f);
+    }
+    if (name == "gearshape.2") {
+        float big = .65f * evalSymbolSDF("gearshape", (x+.24f)/.65f, (y+.22f)/.65f);
+        float small = .48f * evalSymbolSDF("gearshape", (x-.37f)/.48f, (y-.34f)/.48f);
+        return std::min(big, small);
+    }
+    if (name == "lock") {
+        float body = std::fabs(sdBox(x,y,0,.23f,.56f,.43f,.13f))-.065f;
+        float shackle = std::fabs(sdCircle(x,y,0,-.20f,.36f))-.065f;
+        shackle = std::max(shackle,y+.16f);
+        float sides = std::min(sdSeg(x,y,-.36f,-.20f,-.36f,-.18f,.065f),
+                               sdSeg(x,y,.36f,-.20f,.36f,-.18f,.065f));
+        return std::min({body,shackle,sides,sdCircle(x,y,0,.23f,.095f)});
+    }
+    if (name == "rectangle.and.pencil.and.ellipsis") {
+        float box = std::fabs(sdBox(x,y,-.16f,.11f,.65f,.43f,.12f))-.058f;
+        float pen = sdSeg(x,y,.18f,.07f,.76f,-.51f,.092f);
+        box = std::max(box,.17f-std::fabs(x+y-.25f));
+        return std::min({box,pen,sdCircle(x,y,-.55f,.14f,.055f),
+                         sdCircle(x,y,-.29f,.14f,.055f),sdCircle(x,y,-.03f,.14f,.055f)});
+    }
+    if (name == "hand.raised") {
+        float palm = sdBox(x,y,.07f,.31f,.42f,.35f,.18f);
+        float index = sdBox(x,y,-.21f,-.27f,.11f,.43f,.10f);
+        float middle = sdBox(x,y,.02f,-.34f,.11f,.44f,.10f);
+        float ring = sdBox(x,y,.25f,-.25f,.11f,.43f,.10f);
+        float pinky = sdBox(x,y,.47f,-.02f,.11f,.31f,.10f);
+        float thumb = sdSeg(x,y,-.58f,.02f,-.28f,.35f,.12f);
+        return std::fabs(std::min({palm,index,middle,ring,pinky,thumb}))-.048f;
+    }
+    if (name == "puzzlepiece.extension") {
+        float piece = sdBox(x,y,-.08f,.09f,.53f,.56f,.09f);
+        piece = std::min(piece,sdCircle(x,y,-.09f,-.53f,.21f));
+        piece = std::min(piece,sdCircle(x,y,.49f,.08f,.22f));
+        piece = std::max(piece,-sdCircle(x,y,-.61f,.10f,.20f));
+        return std::fabs(piece)-.065f;
+    }
+    if (name == "wrench.and.screwdriver") {
+        float wrench = .85f*evalSymbolSDF("wrench",x/.85f,y/.85f);
+        float handle = sdSeg(x,y,.26f,.26f,.65f,.65f,.15f);
+        float shaft = sdSeg(x,y,-.65f,-.65f,.29f,.29f,.065f);
+        float tool = std::min(handle,shaft);
+        return std::min(wrench,std::max(tool,.14f-std::fabs(x+y)));
     }
     if (name == "plus.magnifyingglass") {
         return std::min({evalSymbolSDF("magnifyingglass",x,y),

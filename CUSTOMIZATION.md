@@ -143,6 +143,7 @@ Use `Transition::Identity` for immediate changes, `MatchedGeometry` for rectangl
 | Menus | Use `prepare` and `validate` before presentation. Items support subtitles, badges, image visibility, mixed state, indentation and custom input. Grouped selection uses a nonempty `selectionGroup` and unique positive IDs. `requestClose` checks `shouldClose`. Explicit `close` forces dismissal. `openRelativeTo` anchors a popover below a rectangle. |
 | [Selection](src/selection.hpp) | Call `setItems` with stable IDs and an optional enabled predicate. Selection and focus survive reorder. `select` supports toggle and range extension. Keyboard handlers can call `first`, `last`, `previous` and `next`. |
 | [Toolbar](src/toolbar_model.inl) | `ToolbarModel` starts empty. Add, reorder, remove and validate items by ID. `layout` returns visible frames and overflow IDs in display order. The host draws and presents the overflow menu and calls `perform`. |
+| [Preference toolbar](src/preference_toolbar.inl) | `PreferenceToolbar` draws selectable icon-and-label items with glass selection, tooltips, keyboard shortcuts and pointer capture. Its `model` supplies IDs, labels, artwork, actions, validation, visibility and programmatic insertion/removal. Set `frame` before drawing and routing input. |
 | Sidebar | `SidebarSplit.layout` returns sidebar, divider and content frames. Configure minimum and maximum width, preferred fraction, side and collapse policy. `input` rolls a resize back on cancellation. |
 | Cards, progress and dock | `layoutCard` and `cardFrameForContent` support independent title placement and measurement. `ProgressTrack` supports indeterminate bands or a spinner with explicit start, stop and tick. `drawDockItem` paints a host-supplied in-window icon and badge. |
 
@@ -239,3 +240,53 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 The [tests](tests) exercise control behavior and drawing commands. A passing run does not verify native window integration or GPU output on another platform.
+
+### Preference toolbar
+
+Use a persistent `PreferenceToolbar` with a `ToolbarModel` identifier and `ToolbarItem` entries. Set `id`, `label`, `paletteLabel`, `toolTip`, `accessibilityLabel`, `icon.symbol` or `icon.artwork`, `icon.size`, `icon.weight`, `selectable`, and an `action`. The selected item identifier is the same ID used by `model.select`, `model.perform`, and `model.onSelectionChange`. The toolbar exposes allowed, visible, and selectable IDs; `setItemVisible` updates the layout when an item is hidden or shown. The host supplies any persistence or configuration UI, if desired.
+
+Set `displayMode` to `IconAndLabel`, `IconOnly`, or `LabelOnly`. The style exposes label size and weight, spacing, corner radius, active/inactive/selected colors, tooltip delay and style, and a full `GlassStyleOverride` for selection. `model.config` controls height, inset, spacing, and visibility. The toolbar scales items proportionally to fit its frame. A `ToolbarItem::draw` callback can replace its default symbol and label painter.
+
+Call `input(event)` before other controls for captured pointer releases and shortcuts, `tick(dt)` each frame, `draw(ctx, out, &renderer)` when building the view, and `drawToolTip(ctx, out, renderer)` after drawing the pane. Ctrl-Tab and Ctrl-Shift-Tab cycle enabled selectable items. Command-1 to Command-9 select numbered items on macOS; Ctrl-1 to Ctrl-9 provide the equivalent on Windows and Linux. Pointer selections commit on release inside the captured item and cancel on release outside, focus loss, or Escape during capture. Host panes can use selection actions to update their content and window title or size.
+
+### Native desktop services
+
+A live `PlatformApp` window can request a native chooser with `showFileDialog(FileDialogOptions, completion)`. Choose `OpenFiles`, `OpenFolders`, or `SaveFile`; configure `title`, `acceptLabel`, `initialDirectory`, `suggestedName`, `multiple` for open requests, and extension filters (`FileTypeFilter`). The callback receives a `FileDialogResult` with status `Accepted`, `Cancelled`, `Unavailable`, or `Failed`, UTF-8 local paths, and an optional failure message. Requests are submitted on the UI thread, one at a time per window, then complete on the UI thread. `fileDialogPending()` reports an outstanding request and `cancelFileDialog()` requests cancellation. A false submission schedules no callback. Closing the owner cancels its outstanding request and suppresses its callback. On Linux, a desktop session implementing the XDG FileChooser portal is necessary; Linux builds link GIO. macOS displays the native open/save sheet, and Windows uses the common item dialog in a single-threaded COM apartment.
+
+`querySystemPreferences()` queries the current desktop preferences. Override `PlatformApp::onSystemPreferencesChanged` to receive changes and use `systemPreferences().reduceMotion` or `prefersReducedMotion()` to feed the existing view and animation APIs. The optional preference is unset on desktops that cannot report it.
+
+### Extended-range resting glass
+
+`PlatformApp::displayHeadroom()` reports linear SDR-relative headroom of the window's current display. Override `onDisplayHeadroomChanged(float)` to receive changes. Set `ElementContext::displayHeadroom` to that value when building glass commands. Set `hdrRestingExposure` to a linear exposure above 1, `hdrRestingRimStrength` to the desired narrow rim intensity, and optionally `hdrRestingSheenOpacity` to a small interior sheen opacity. These last three parameters can also be configured per surface via `GlassStyleOverride`. Resting emission is gated by actual headroom, active-window state, focus and `hdrMaxHeadroom`. Default exposure 1 retains the existing SDR renderer. The current X11 backend reports SDR headroom.
+
+`Renderer::measureNextFrameHDR` accepts a callback for `HDRFrameStats` (width, height, maximum extended-sRGB component, pixel count above SDR, validity), sampled before PNG conversion or swapchain output. It can be requested alongside `captureNextFrameToPNG` and executes on the render caller's thread. This measures the GPU's composited floating-point buffer; physical display output requires separate hardware verification.
+
+### Alerts and confirmations
+
+Retain an `AlertPresenter` in the host. Call `present(AlertOptions, completion)` to display a modal alert, pass events to `input(event, seconds)` before underlying controls, and call `draw(ctx, out, renderer)` after the host content. The alert returns exactly once for a button action or cancellation, including an optional action ID, prompt text and suppression state. The host owns any interpretation or persistence of those values. A second presentation is rejected while the first is open. `dismiss()` closes it and produces a cancelled result.
+
+Options include headline and informative text, severity, a symbol name or `Image` (`iconImage`) supplied by the host, action IDs and titles with normal/default/cancel/destructive roles and key equivalents, explicit default/cancel IDs, optional editable prompt and suppression checkbox, and a custom accessory painter/input hook. Return invokes the default action, Escape cancels when permitted, Tab cycles focus and Space activates the focused button or checkbox. Actions commit on release inside the pressed button. Appearance exposes spacing, typography, dimming, color overrides and the glass surface.
+
+### Indirect gesture input
+
+The existing `InputEvent::Magnify` and `Swipe` deltas and phases are unchanged. `InputEvent::SmartMagnify` is a discrete smart-zoom gesture where the OS exposes it. `InputEvent::GestureContacts` carries a physical indirect contact count/lifecycle on macOS independently of magnification phases. `contactCount` is -1 when unknown. `contactSource` distinguishes `PhysicalIndirect` from `GestureParticipants` (XInput2 gesture finger count) and `Unknown`. A gesture ending does not imply physical contacts were released; only physical-contact updates establish that. Windows gesture events continue to report an unknown contact count when the underlying API does not expose it.
+
+
+### Secure text entry
+
+Use `SecureTextField` in place of `TextField` for passwords or other
+confidential values. The field retains the normal editing, focus, selection,
+paste, validation and submit APIs. Rendering and measurement receive one
+bullet per UTF-8 Unicode scalar. Copy, cut, undo, redo and automatic completion
+are disabled. The owning application can still read `value()` and receive
+the usual edit/submit callbacks. The portable `ViewHost` accessibility
+metadata sets `secureEntry`, uses the `secureTextField` role and omits the
+value. A native accessibility adapter must respect this marker.
+
+Set `clearsOnDismiss = true` to discard the local value when `dismiss()` is
+called (including Escape). `clearSecret()` discards it explicitly. Ordinary
+focus transfers preserve the value. An existing text field or editor can
+enable protection with `enableSecureEntry()` before receiving sensitive
+text. `AlertPrompt::secure` enables the same behavior in an alert prompt.
+The application remains responsible for its credential store; discarding the
+field value does not guarantee memory zeroization.

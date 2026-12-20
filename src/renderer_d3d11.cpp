@@ -20,6 +20,7 @@
 #include "png_writer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -90,7 +91,7 @@ bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
            (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
 }
 
-std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(const std::vector<GlassCmdGPU>& cmds) {
+std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
     std::vector<std::vector<GlassCmdGPU>> layers;
     for (const auto& cmd : cmds) {
         if (layers.empty()) {
@@ -271,6 +272,41 @@ float queryWindowsSdrWhiteScale(HWND hwnd) {
     return 1.0f;
 }
 
+struct WindowsHDRDisplay {
+    bool enabled = false;
+    float whiteScale = 1.0f;
+    float headroom = 1.0f;
+};
+
+WindowsHDRDisplay queryWindowsHDRDisplay(HWND hwnd) {
+    WindowsHDRDisplay result;
+    HMONITOR monitor = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    if (!monitor) return result;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return result;
+    for (UINT ai = 0; ; ++ai) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(ai,&adapter))) break;
+        for (UINT oi = 0; ; ++oi) {
+            ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(oi,&output))) break;
+            ComPtr<IDXGIOutput6> advanced;
+            DXGI_OUTPUT_DESC1 desc{};
+            if (FAILED(output.As(&advanced)) || FAILED(advanced->GetDesc1(&desc)) || desc.Monitor != monitor) continue;
+            result.enabled = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            if (result.enabled) {
+                result.whiteScale = queryWindowsSdrWhiteScale(hwnd);
+                // Windows scRGB reference white is 80 nits. Express the output's
+                // reported peak relative to the user's configured SDR reference white.
+                if (std::isfinite(desc.MaxLuminance) && desc.MaxLuminance > 0)
+                    result.headroom = std::max(1.f,desc.MaxLuminance / (80.f * result.whiteScale));
+            }
+            return result;
+        }
+    }
+    return result;
+}
+
 std::string loadShaderSource() {
     wchar_t exeBuf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
@@ -300,6 +336,9 @@ struct MetalRenderer::Impl {
     HWND hwnd = nullptr;
     bool hdrSwapchain = false;
     float sdrWhiteScale = 1.0f;
+    float displayHeadroom = 1.0f;
+    HMONITOR displayMonitor = nullptr;
+    std::chrono::steady_clock::time_point lastDisplayQuery{};
 
     ComPtr<ID3D11Device>        device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -351,6 +390,7 @@ struct MetalRenderer::Impl {
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
+    HDRFrameCompletion pendingHDRCompletion;
 
     ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
         D3D11_BUFFER_DESC bd{};
@@ -392,6 +432,30 @@ struct MetalRenderer::Impl {
         return rt;
     }
 
+    bool configureSwapchain(bool requestedHDR) {
+        if (!swapchain) return false;
+        backbufferRTV.Reset();
+        ctx->OMSetRenderTargets(0,nullptr,nullptr);
+        unbindSRVs();
+        bool wantHDR = requestedHDR;
+        bool configured = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            DXGI_FORMAT format = wantHDR ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+            HRESULT hr = swapchain->ResizeBuffers(2,(UINT)pixelW,(UINT)pixelH,format,0);
+            if (SUCCEEDED(hr)) {
+                auto colorSpace = wantHDR ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+                configured = SUCCEEDED(swapchain->SetColorSpace1(colorSpace));
+                if (configured || !wantHDR) { hdrSwapchain = wantHDR; break; }
+            }
+            if (!wantHDR) break;
+            wantHDR = false; // Recover to an SDR swapchain if HDR is unsupported.
+        }
+        ComPtr<ID3D11Texture2D> backbuffer;
+        if (SUCCEEDED(swapchain->GetBuffer(0,IID_PPV_ARGS(&backbuffer))))
+            device->CreateRenderTargetView(backbuffer.Get(),nullptr,&backbufferRTV);
+        return configured && hdrSwapchain == requestedHDR;
+    }
+
     void rebuildTargets(int pw, int ph) {
         pixelW = std::max(2, pw);
         pixelH = std::max(2, ph);
@@ -408,19 +472,7 @@ struct MetalRenderer::Impl {
         blurSixteenthA = makeRT(pixelW / 16, pixelH / 16);
         blurSixteenthB = makeRT(pixelW / 16, pixelH / 16);
 
-        if (swapchain) {
-            backbufferRTV.Reset();
-            ctx->OMSetRenderTargets(0, nullptr, nullptr);
-            DXGI_FORMAT fmt = hdrSwapchain ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
-            swapchain->ResizeBuffers(2, (UINT)pixelW, (UINT)pixelH, fmt, 0);
-            ComPtr<ID3D11Texture2D> bb;
-            if (SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&bb)))) {
-                device->CreateRenderTargetView(bb.Get(), nullptr, &backbufferRTV);
-            }
-            if (hdrSwapchain) {
-                sdrWhiteScale = queryWindowsSdrWhiteScale(hwnd);
-            }
-        }
+        if (swapchain) configureSwapchain(hdrSwapchain);
     }
 
     void bindFullViewport(int w, int h) {
@@ -546,10 +598,10 @@ struct MetalRenderer::Impl {
     }
 
     void drawLayer(std::span<const UIRectCmdGPU> rects,
-                   const std::vector<ImageCall>& images, ImageLayer layer, Rect viewport) {
+                   std::span<const ImageCall> images, ImageLayer layer, Rect viewport, size_t rectOffset = 0) {
         detail::drawLayer(rects,images,layer,viewport,
             [&](auto batch) { drawUIRectsCulled(batch); },
-            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); });
+            [&](const Image& image, const detail::ImageUniforms& u) { drawImage(image,u); }, rectOffset);
     }
 
     void drawUIRectsCulled(std::span<const UIRectCmdGPU> rects) {
@@ -716,7 +768,7 @@ struct MetalRenderer::Impl {
         return textCache.emplace(key, run).first->second;
     }
 
-    void encodeTexts(const std::vector<DrawList::TextCall>& texts, int tier, float vpW, float vpH) {
+    void encodeTexts(std::span<const DrawList::TextCall> texts, int tier, float vpW, float vpH) {
         std::vector<const DrawList::TextCall*> filtered;
         for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
         if (filtered.empty()) return;
@@ -801,22 +853,22 @@ struct MetalRenderer::Impl {
         unbindSRVs();
     }
 
-    void saveTextureToPNG(ID3D11Texture2D* tex, const std::string& path) {
-        if (!tex) return;
+    HDRFrameStats captureTexture(ID3D11Texture2D* tex, const std::string& path) {
+        if (!tex) return {};
         D3D11_TEXTURE2D_DESC td{};
         tex->GetDesc(&td);
         td.Usage = D3D11_USAGE_STAGING;
         td.BindFlags = 0;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         ComPtr<ID3D11Texture2D> staging;
-        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return {};
         ctx->CopyResource(staging.Get(), tex);
 
         D3D11_MAPPED_SUBRESOURCE ms{};
-        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &ms))) return;
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &ms))) return {};
         int w = (int)td.Width, h = (int)td.Height;
         std::vector<uint8_t> rgba((size_t)w * h * 4);
-        float maxRGB = 0.0f;
+        HDRFrameStats stats{w,h,0,0,true};
         for (int y = 0; y < h; ++y) {
             const uint16_t* srcRow = (const uint16_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch);
             uint8_t* dstRow = rgba.data() + (size_t)y * w * 4;
@@ -824,7 +876,9 @@ struct MetalRenderer::Impl {
                 float r = halfToFloat(srcRow[x * 4 + 0]);
                 float g = halfToFloat(srcRow[x * 4 + 1]);
                 float b = halfToFloat(srcRow[x * 4 + 2]);
-                maxRGB = std::max(maxRGB, std::max(r, std::max(g, b)));
+                const float peak = std::max(r, std::max(g, b));
+                stats.maxRGB = std::max(stats.maxRGB, peak);
+                if (peak > 1.0f) ++stats.pixelsAboveSDR;
                 dstRow[x * 4 + 0] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
                 dstRow[x * 4 + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
                 dstRow[x * 4 + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
@@ -833,9 +887,10 @@ struct MetalRenderer::Impl {
         }
         ctx->Unmap(staging.Get(), 0);
         if (std::getenv("LG_LOG_HDR")) {
-            fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), maxRGB);
+            fprintf(stderr, "[LG_HDR] %s maxRGB=%.3f\n", path.c_str(), stats.maxRGB);
         }
-        writeRGBA8PNG(path, w, h, rgba.data());
+        if (!path.empty()) writeRGBA8PNG(path, w, h, rgba.data());
+        return stats;
     }
 };
 
@@ -866,23 +921,10 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
         ComPtr<IDXGIFactory4> factory;
         if (SUCCEEDED(impl_->device.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
             SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))) {
-            // Check whether monitor has Windows HDR enabled
-            impl_->hdrSwapchain = false;
-            HMONITOR hmon = MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST);
-            for (UINT oi = 0; ; ++oi) {
-                ComPtr<IDXGIOutput> out;
-                if (FAILED(adapter->EnumOutputs(oi, &out))) break;
-                ComPtr<IDXGIOutput6> out6;
-                if (SUCCEEDED(out.As(&out6))) {
-                    DXGI_OUTPUT_DESC1 od{};
-                    if (SUCCEEDED(out6->GetDesc1(&od)) && od.Monitor == hmon) {
-                        if (od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
-                            impl_->hdrSwapchain = true;
-                        }
-                        break;
-                    }
-                }
-            }
+            auto display = queryWindowsHDRDisplay(impl_->hwnd);
+            impl_->hdrSwapchain = display.enabled;
+            impl_->sdrWhiteScale = display.whiteScale;
+            impl_->displayHeadroom = display.headroom;
 
             RECT rc{};
             GetClientRect(impl_->hwnd, &rc);
@@ -1046,6 +1088,27 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
     impl_->rebuildTargets(pixelW, pixelH);
 }
 
+float MetalRenderer::refreshDisplayHeadroom() {
+    if (!impl_->hwnd || !impl_->swapchain) return 1.0f;
+    auto now = std::chrono::steady_clock::now();
+    HMONITOR monitor = MonitorFromWindow(impl_->hwnd,MONITOR_DEFAULTTONEAREST);
+    if (monitor != impl_->displayMonitor || now - impl_->lastDisplayQuery >= std::chrono::milliseconds(750)) {
+        impl_->displayMonitor = monitor;
+        impl_->lastDisplayQuery = now;
+        auto display = queryWindowsHDRDisplay(impl_->hwnd);
+        if (display.enabled != impl_->hdrSwapchain) impl_->configureSwapchain(display.enabled);
+        impl_->sdrWhiteScale = display.whiteScale;
+        impl_->displayHeadroom = display.enabled && impl_->hdrSwapchain ? display.headroom : 1.0f;
+    }
+    return impl_->displayHeadroom;
+}
+
+bool MetalRenderer::measureNextFrameHDR(HDRFrameCompletion completion) {
+    if (!completion || impl_->pendingHDRCompletion) return false;
+    impl_->pendingHDRCompletion = std::move(completion);
+    return true;
+}
+
 bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     impl_->pendingCapturePath = path;
     return true;
@@ -1128,33 +1191,23 @@ void MetalRenderer::render(const DrawList& list) {
     // --- PASS 3: Multi-layer Overlay Glass + Overlay UI ---
     bool hasTopLens = !list.glassTopLens.empty();
     RenderTarget2D* pass3Target = hasTopLens ? &impl_->sceneTex : &impl_->finalTex;
-    auto ovLayers = splitIntoDepthLayers(list.glassOverlay);
-    if (ovLayers.empty()) {
-        impl_->blitTex(overlaySrc->srv.Get(), pass3Target->rtv.Get(), impl_->pixelW, impl_->pixelH);
-        ID3D11RenderTargetView* rtv = pass3Target->rtv.Get();
+    RenderTarget2D* ovSrc = overlaySrc;
+    auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const auto& pass = passes[i];
+        bool isLast = i + 1 == passes.size();
+        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc);
+        RenderTarget2D* ovDst = isLast ? pass3Target :
+            (ovSrc == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex);
+        impl_->blitTex(ovSrc->srv.Get(), ovDst->rtv.Get(), impl_->pixelW, impl_->pixelH);
+        ID3D11RenderTargetView* rtv = ovDst->rtv.Get();
         impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 2, vpW, vpH);
-    } else {
-        RenderTarget2D* ovSrc = overlaySrc;
-        for (size_t li = 0; li < ovLayers.size(); ++li) {
-            bool isLast = (li + 1 == ovLayers.size());
-            impl_->runBlurPyramid(*ovSrc);
-            RenderTarget2D* ovDst = isLast
-                ? pass3Target
-                : ((ovSrc == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex);
-            impl_->blitTex(ovSrc->srv.Get(), ovDst->rtv.Get(), impl_->pixelW, impl_->pixelH);
-            ID3D11RenderTargetView* rtv = ovDst->rtv.Get();
-            impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
-            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-            impl_->drawGlassCulled(ovLayers[li], *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
-            if (isLast) {
-                impl_->drawLayer(list.uiOverlayRects, list.images, ImageLayer::Overlay, {0,0,vpW,vpH});
-                impl_->encodeTexts(list.texts, 2, vpW, vpH);
-            }
-            ovSrc = ovDst;
-        }
+        if (!pass.glass.empty())
+            impl_->drawGlassCulled(pass.glass, *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
+        impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
+        impl_->encodeTexts(pass.texts, 2, vpW, vpH);
+        ovSrc = ovDst;
     }
 
     // --- PASS 4: Top Lens -> finalTex ---
@@ -1189,9 +1242,11 @@ void MetalRenderer::render(const DrawList& list) {
         impl_->swapchain->Present(1, 0);
     }
 
-    if (!impl_->pendingCapturePath.empty()) {
-        impl_->saveTextureToPNG(impl_->finalTex.tex.Get(), impl_->pendingCapturePath);
-        impl_->pendingCapturePath.clear();
+    if (!impl_->pendingCapturePath.empty() || impl_->pendingHDRCompletion) {
+        auto path = std::exchange(impl_->pendingCapturePath, {});
+        auto stats = impl_->captureTexture(impl_->finalTex.tex.Get(),path);
+        auto complete = std::exchange(impl_->pendingHDRCompletion, {});
+        if (complete) complete(stats);
     }
 }
 

@@ -1,10 +1,17 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <UserNotifications/UserNotifications.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <LocalAuthenticationEmbeddedUI/LocalAuthenticationEmbeddedUI.h>
 
 #include "platform_macos.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <unordered_map>
+
+@class LGAccessibleElement;
 
 @interface GlassMetalView : NSView
 @property (nonatomic) lg::MetalRenderer* renderer;
@@ -12,10 +19,112 @@
 @property (nonatomic) NSInteger trackedButton;
 @property (nonatomic) BOOL focused;
 @property (nonatomic) BOOL focusKnown;
+@property (nonatomic) NSInteger indirectContactCount;
+- (void)observeIndirectContacts:(NSEvent*)event;
 @property (strong) NSMutableArray<NSEvent*>* firstClick;
+@property (strong) NSArray<LGAccessibleElement*>* a11yElements;
+- (void)updateAccessibilityNodes:(const std::vector<lg::AccessibilityNode>&)nodes;
 - (void)updateFocus;
 - (void)pointerDown:(NSEvent*)event;
 - (void)pointerMotion:(NSEvent*)event;
+@end
+
+@interface LGAccessibleElement : NSAccessibilityElement {
+@public
+    lg::AccessibilityNode _node;
+}
+@property (weak) GlassMetalView* ownerView;
+- (instancetype)initWithNode:(const lg::AccessibilityNode&)node owner:(GlassMetalView*)owner;
+@end
+
+@implementation LGAccessibleElement
+static NSAccessibilityRole mapA11yRole(const std::string& role) {
+    if (role == "button") return NSAccessibilityButtonRole;
+    if (role == "textField" || role == "secureTextField" || role == "searchField" || role == "textArea")
+        return NSAccessibilityTextFieldRole;
+    if (role == "checkBox" || role == "switch") return NSAccessibilityCheckBoxRole;
+    if (role == "radioButton") return NSAccessibilityRadioButtonRole;
+    if (role == "slider") return NSAccessibilitySliderRole;
+    if (role == "popUpButton") return NSAccessibilityPopUpButtonRole;
+    if (role == "table") return NSAccessibilityTableRole;
+    if (role == "outline") return NSAccessibilityOutlineRole;
+    if (role == "row") return NSAccessibilityRowRole;
+    if (role == "list") return NSAccessibilityListRole;
+    if (role == "link") return NSAccessibilityLinkRole;
+    if (role == "tab") return NSAccessibilityRadioButtonRole;
+    if (role == "staticText" || role == "label") return NSAccessibilityStaticTextRole;
+    if (role == "datePicker") return NSAccessibilityGroupRole;
+    return NSAccessibilityGroupRole;
+}
+static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) {
+    if (node.secureEntry || node.role == "secureTextField") return NSAccessibilitySecureTextFieldSubrole;
+    if (node.role == "searchField") return NSAccessibilitySearchFieldSubrole;
+    if (node.role == "switch") return NSAccessibilitySwitchSubrole;
+    if (node.role == "tab") return NSAccessibilityTabButtonSubrole;
+    return nil;
+}
+- (instancetype)initWithNode:(const lg::AccessibilityNode&)node owner:(GlassMetalView*)owner {
+    self = [super init];
+    if (self) {
+        _node = node;
+        if (_node.secureEntry || _node.role == "secureTextField") {
+            _node.secureEntry = true;
+            _node.value.clear();
+        }
+        _ownerView = owner;
+        self.accessibilityParent = owner;
+        self.accessibilityRole = mapA11yRole(_node.role);
+        NSAccessibilitySubrole sub = mapA11ySubrole(_node);
+        if (sub) self.accessibilitySubrole = sub;
+        if (!_node.identifier.empty())
+            self.accessibilityIdentifier = [NSString stringWithUTF8String:_node.identifier.c_str()] ?: @"";
+        if (!_node.label.empty())
+            self.accessibilityLabel = [NSString stringWithUTF8String:_node.label.c_str()] ?: @"";
+        if (!_node.hint.empty())
+            self.accessibilityHelp = [NSString stringWithUTF8String:_node.hint.c_str()] ?: @"";
+        self.accessibilityEnabled = _node.enabled ? YES : NO;
+        self.accessibilitySelected = _node.selected ? YES : NO;
+        self.accessibilityDisclosed = _node.expanded ? YES : NO;
+    }
+    return self;
+}
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSRect)accessibilityFrame {
+    GlassMetalView* v = self.ownerView;
+    if (!v || !v.window) return NSMakeRect(_node.frame.x, _node.frame.y, _node.frame.w, _node.frame.h);
+    NSRect local = NSMakeRect(_node.frame.x, _node.frame.y, _node.frame.w, _node.frame.h);
+    return [v.window convertRectToScreen:[v convertRect:local toView:nil]];
+}
+- (id)accessibilityValue {
+    if (_node.secureEntry) return @"";
+    if (_node.value.empty()) return nil;
+    return [NSString stringWithUTF8String:_node.value.c_str()] ?: @"";
+}
+- (BOOL)isAccessibilityFocused { return _node.focused ? YES : NO; }
+- (void)setAccessibilityFocused:(BOOL)focused {
+    if (focused && _node.onFocus) {
+        auto cb = _node.onFocus;
+        cb();
+    }
+}
+- (BOOL)accessibilityPerformPress {
+    if (!_node.enabled || !_node.onActivate) return NO;
+    auto cb = _node.onActivate;
+    cb();
+    return YES;
+}
+- (BOOL)accessibilityPerformIncrement {
+    if (!_node.enabled || !_node.onIncrement) return NO;
+    auto cb = _node.onIncrement;
+    cb();
+    return YES;
+}
+- (BOOL)accessibilityPerformDecrement {
+    if (!_node.enabled || !_node.onDecrement) return NO;
+    auto cb = _node.onDecrement;
+    cb();
+    return YES;
+}
 @end
 
 @implementation GlassMetalView
@@ -27,6 +136,9 @@
     if (self) {
         self.wantsLayer = YES;
         self.layer = [CAMetalLayer layer];
+        self.allowedTouchTypes = NSTouchTypeMaskIndirect;
+        self.wantsRestingTouches = YES;
+        self.indirectContactCount = -1;
         NSTrackingArea* ta = [[NSTrackingArea alloc] initWithRect:self.bounds
                                                           options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                             owner:self
@@ -102,6 +214,23 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
         default: return Phase::Unspecified;
     }
 }
+- (void)observeIndirectContacts:(NSEvent*)event {
+    if (!self.app || event.type != NSEventTypeGesture) return;
+    NSInteger count = 0;
+    for (NSTouch* touch in [event touchesMatchingPhase:NSTouchPhaseTouching inView:nil])
+        if (touch.type == NSTouchTypeIndirect) ++count;
+    NSInteger before = self.indirectContactCount;
+    if (before == count) return;
+    self.indirectContactCount = count;
+    auto input = lg::InputEvent::signal(lg::InputEvent::GestureContacts);
+    input.contactCount = (int)count;
+    input.contactSource = lg::GestureContactSource::PhysicalIndirect;
+    input.phase = count == 0 ? lg::ScrollPhase::Ended : before <= 0 ? lg::ScrollPhase::Began : lg::ScrollPhase::Changed;
+    auto p = [self ptFromEvent:event]; input.x = p.x; input.y = p.y;
+    input.precise = true;
+    self.app->onInput(input);
+}
+
 - (void)dispatchGesture:(NSEvent*)ev type:(lg::InputEvent::Type)type {
     auto p = [self ptFromEvent:ev];
     auto e = lg::InputEvent::signal(type);
@@ -117,11 +246,17 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
         e.dx = ev.scrollingDeltaX * (e.precise ? 1 : 12);
         e.dy = ev.scrollingDeltaY * (e.precise ? 1 : 12);
     } else if (type == lg::InputEvent::Magnify) e.magnification = ev.magnification;
+    else if (type == lg::InputEvent::SmartMagnify) e.phase = lg::ScrollPhase::Ended;
     else { e.dx = ev.deltaX; e.dy = ev.deltaY; }
+    if (type != lg::InputEvent::Scroll && self.indirectContactCount >= 0) {
+        e.contactCount = (int)self.indirectContactCount;
+        e.contactSource = lg::GestureContactSource::PhysicalIndirect;
+    }
     self.app->onInput(e);
 }
 - (void)scrollWheel:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Scroll]; }
 - (void)magnifyWithEvent:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Magnify]; }
+- (void)smartMagnifyWithEvent:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::SmartMagnify]; }
 - (void)swipeWithEvent:(NSEvent*)ev { [self dispatchGesture:ev type:lg::InputEvent::Swipe]; }
 - (BOOL)dispatchKeyEvent:(NSEvent*)ev {
     NSEventModifierFlags mods = ev.modifierFlags;
@@ -166,8 +301,14 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
     return YES;
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)ev {
-    if (ev.type == NSEventTypeKeyDown && (ev.modifierFlags & NSEventModifierFlagCommand)) {
-        return [self dispatchKeyEvent:ev];
+    if (ev.type == NSEventTypeKeyDown) {
+        if (NSApp.mainMenu && NSApp.mainMenu.numberOfItems > 0 &&
+            [NSApp.mainMenu performKeyEquivalent:ev]) {
+            return YES;
+        }
+        if (ev.modifierFlags & NSEventModifierFlagCommand) {
+            return [self dispatchKeyEvent:ev];
+        }
     }
     return [super performKeyEquivalent:ev];
 }
@@ -221,6 +362,14 @@ static NSInteger pointerButton(NSEvent* event) {
     if (!active) {
         self.firstClick = nil;
         self.trackedButton = 0;
+        if (self.indirectContactCount > 0) {
+            auto cancelled = E::signal(E::GestureContacts);
+            cancelled.phase = lg::ScrollPhase::Cancelled;
+            self.indirectContactCount = -1;
+            self.app->onInput(cancelled);
+            if (!self.app) return;
+        }
+        self.indirectContactCount = -1;
     }
     self.app->onInput(E::signal(active ? E::FocusGained : E::FocusLost));
     // A background application may finish activating after mouse-up.
@@ -291,6 +440,40 @@ static NSInteger pointerButton(NSEvent* event) {
 - (void)mouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
 - (void)rightMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
 - (void)otherMouseUp:(NSEvent*)ev { [self pointerMotion:ev]; }
+
+- (BOOL)isAccessibilityElement { return NO; }
+- (NSArray*)accessibilityChildren { return self.a11yElements ?: @[]; }
+- (id)accessibilityFocusedUIElement {
+    for (LGAccessibleElement* el in self.a11yElements) {
+        if (el.isAccessibilityFocused) return el;
+    }
+    return self;
+}
+- (id)accessibilityHitTest:(NSPoint)point {
+    if (self.window) {
+        NSPoint winPt = [self.window convertPointFromScreen:point];
+        NSPoint local = [self convertPoint:winPt fromView:nil];
+        for (NSInteger i = (NSInteger)self.a11yElements.count - 1; i >= 0; --i) {
+            LGAccessibleElement* el = self.a11yElements[(NSUInteger)i];
+            if (el->_node.frame.contains({(float)local.x, (float)local.y})) return el;
+        }
+    }
+    return [super accessibilityHitTest:point];
+}
+- (void)updateAccessibilityNodes:(const std::vector<lg::AccessibilityNode>&)nodes {
+    NSMutableArray<LGAccessibleElement*>* list = [NSMutableArray arrayWithCapacity:nodes.size()];
+    LGAccessibleElement* focusedEl = nil;
+    for (const auto& n : nodes) {
+        LGAccessibleElement* el = [[LGAccessibleElement alloc] initWithNode:n owner:self];
+        [list addObject:el];
+        if (n.focused) focusedEl = el;
+    }
+    self.a11yElements = list;
+    NSAccessibilityPostNotification(self, NSAccessibilityLayoutChangedNotification);
+    if (focusedEl && self.window.isKeyWindow) {
+        NSAccessibilityPostNotification(focusedEl, NSAccessibilityFocusedUIElementChangedNotification);
+    }
+}
 @end
 
 @interface GlassWindow : NSWindow
@@ -308,6 +491,292 @@ static NSInteger pointerButton(NSEvent* event) {
 - (void)sendEvent:(NSEvent*)event {
     if ([self handleTabShortcut:event]) return;
     [super sendEvent:event];
+}
+@end
+
+namespace {
+struct MacMenuItemBinding {
+    std::string id;
+    bool enabled = true;
+    std::function<void()> onAction;
+    std::function<void(lg::AppMenuItemState&)> onValidate;
+};
+struct MacDynamicMenuBinding {
+    std::function<void(std::vector<lg::AppMenuItem>&)> onWillOpen;
+    std::vector<lg::AppMenuItem> items;
+};
+} // namespace
+
+@interface LGMenuItemBox : NSObject
+@property (nonatomic) std::shared_ptr<MacMenuItemBinding> binding;
+@end
+@implementation LGMenuItemBox
+@end
+
+@interface LGMenuBarController : NSObject <NSMenuDelegate> {
+    std::unordered_map<void*, std::shared_ptr<MacDynamicMenuBinding>> _dynamicMenus;
+}
++ (instancetype)shared;
+- (void)applyMenuBar:(lg::AppMenuBar)menuBar;
+- (void)clearMenuBar;
+- (void)refreshMenuBar;
+@end
+
+@implementation LGMenuBarController
++ (instancetype)shared {
+    static LGMenuBarController* instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ instance = [[LGMenuBarController alloc] init]; });
+    return instance;
+}
+
+static NSString* nsStringUtf8(const std::string& s) {
+    return [NSString stringWithUTF8String:s.c_str()] ?: @"";
+}
+
+static void defaultRoleShortcut(lg::MenuBarRole role, NSString* __strong& key, NSEventModifierFlags& mods) {
+    using R = lg::MenuBarRole;
+    switch (role) {
+        case R::HideApp:          key = @"h"; mods = NSEventModifierFlagCommand; break;
+        case R::HideOthers:       key = @"h"; mods = NSEventModifierFlagCommand | NSEventModifierFlagOption; break;
+        case R::QuitApp:          key = @"q"; mods = NSEventModifierFlagCommand; break;
+        case R::CloseWindow:      key = @"w"; mods = NSEventModifierFlagCommand; break;
+        case R::MinimizeWindow:   key = @"m"; mods = NSEventModifierFlagCommand; break;
+        case R::ToggleFullScreen: key = @"f"; mods = NSEventModifierFlagCommand | NSEventModifierFlagControl; break;
+        case R::Undo:             key = @"z"; mods = NSEventModifierFlagCommand; break;
+        case R::Redo:             key = @"Z"; mods = NSEventModifierFlagCommand | NSEventModifierFlagShift; break;
+        case R::Cut:              key = @"x"; mods = NSEventModifierFlagCommand; break;
+        case R::Copy:             key = @"c"; mods = NSEventModifierFlagCommand; break;
+        case R::Paste:            key = @"v"; mods = NSEventModifierFlagCommand; break;
+        case R::SelectAll:        key = @"a"; mods = NSEventModifierFlagCommand; break;
+        default: break;
+    }
+}
+
+static void roleSelectorAndTarget(lg::MenuBarRole role, SEL& sel, id __strong& target) {
+    using R = lg::MenuBarRole;
+    sel = nil;
+    target = nil;
+    switch (role) {
+        case R::About:            sel = @selector(orderFrontStandardAboutPanel:); target = NSApp; break;
+        case R::HideApp:          sel = @selector(hide:); target = NSApp; break;
+        case R::HideOthers:       sel = @selector(hideOtherApplications:); target = NSApp; break;
+        case R::ShowAll:          sel = @selector(unhideAllApplications:); target = NSApp; break;
+        case R::QuitApp:          sel = @selector(terminate:); target = NSApp; break;
+        case R::CloseWindow:      sel = @selector(performClose:); break;
+        case R::MinimizeWindow:   sel = @selector(performMiniaturize:); break;
+        case R::ZoomWindow:       sel = @selector(performZoom:); break;
+        case R::MergeAllWindows:  sel = @selector(mergeAllWindows:); break;
+        case R::BringAllToFront:  sel = @selector(arrangeInFront:); target = NSApp; break;
+        case R::ToggleFullScreen: sel = @selector(toggleFullScreen:); break;
+        case R::Undo:             sel = @selector(undo:); break;
+        case R::Redo:             sel = @selector(redo:); break;
+        case R::Cut:              sel = @selector(cut:); break;
+        case R::Copy:             sel = @selector(copy:); break;
+        case R::Paste:            sel = @selector(paste:); break;
+        case R::SelectAll:        sel = @selector(selectAll:); break;
+        default: break;
+    }
+}
+
+static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state) {
+    nsItem.title = nsStringUtf8(state.title);
+    nsItem.enabled = state.enabled ? YES : NO;
+    nsItem.hidden = state.hidden ? YES : NO;
+    if (state.mixed) nsItem.state = NSControlStateValueMixed;
+    else nsItem.state = state.checked ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (NSMenuItem*)buildItem:(const lg::AppMenuItem&)item {
+    if (item.separator) return [NSMenuItem separatorItem];
+
+    NSString* keyEq = @"";
+    NSEventModifierFlags modMask = 0;
+    bool hasCustomMods = false;
+    if (!item.shortcut.key.empty()) {
+        keyEq = nsStringUtf8(item.shortcut.key);
+        hasCustomMods = true;
+        if (item.shortcut.explicitModifiers) {
+            if (item.shortcut.cmd || item.shortcut.primary) modMask |= NSEventModifierFlagCommand;
+            if (item.shortcut.shift) modMask |= NSEventModifierFlagShift;
+            if (item.shortcut.alt)   modMask |= NSEventModifierFlagOption;
+            if (item.shortcut.ctrl)  modMask |= NSEventModifierFlagControl;
+        } else if (item.shortcut.primary) {
+            modMask = NSEventModifierFlagCommand;
+        }
+    } else if (item.role != lg::MenuBarRole::None) {
+        defaultRoleShortcut(item.role, keyEq, modMask);
+        if (keyEq.length > 0) hasCustomMods = true;
+    }
+
+    SEL actionSel = nil;
+    id actionTarget = nil;
+    bool hasSubmenu = !item.submenu.empty() || item.onWillOpen || item.role == lg::MenuBarRole::ServicesSubmenu;
+    if (!hasSubmenu) {
+        if (item.onAction) {
+            actionSel = @selector(invokeMenuItem:);
+            actionTarget = self;
+        } else if (item.role != lg::MenuBarRole::None) {
+            roleSelectorAndTarget(item.role, actionSel, actionTarget);
+        }
+    }
+
+    NSMenuItem* nsItem = [[NSMenuItem alloc] initWithTitle:nsStringUtf8(item.title)
+                                                    action:actionSel
+                                             keyEquivalent:keyEq];
+    if (hasCustomMods) nsItem.keyEquivalentModifierMask = modMask;
+    nsItem.target = actionTarget;
+    nsItem.indentationLevel = std::max(0, item.indentationLevel);
+    if (!item.symbol.empty()) {
+        if (@available(macOS 11.0, *)) {
+            nsItem.image = [NSImage imageWithSystemSymbolName:nsStringUtf8(item.symbol) accessibilityDescription:nil];
+        }
+    }
+
+    lg::AppMenuItemState st;
+    st.title = item.title;
+    st.enabled = item.enabled;
+    st.checked = item.checked;
+    st.mixed = item.mixed;
+    st.hidden = item.hidden;
+    applyItemState(nsItem, st);
+
+    auto binding = std::make_shared<MacMenuItemBinding>();
+    binding->id = item.id;
+    binding->enabled = item.enabled;
+    binding->onAction = item.onAction;
+    binding->onValidate = item.onValidate;
+    LGMenuItemBox* box = [[LGMenuItemBox alloc] init];
+    box.binding = std::move(binding);
+    nsItem.representedObject = box;
+
+    if (hasSubmenu) {
+        NSMenu* sub = [[NSMenu alloc] initWithTitle:nsStringUtf8(item.title)];
+        sub.delegate = self;
+        sub.autoenablesItems = YES;
+        for (const auto& child : item.submenu) {
+            [sub addItem:[self buildItem:child]];
+        }
+        if (item.onWillOpen) {
+            auto dyn = std::make_shared<MacDynamicMenuBinding>();
+            dyn->onWillOpen = item.onWillOpen;
+            dyn->items = item.submenu;
+            _dynamicMenus[(__bridge void*)sub] = std::move(dyn);
+        }
+        nsItem.submenu = sub;
+        if (item.role == lg::MenuBarRole::ServicesSubmenu) {
+            NSApp.servicesMenu = sub;
+        }
+    }
+    return nsItem;
+}
+
+- (void)validateItemsInMenu:(NSMenu*)menu {
+    for (NSMenuItem* nsItem in menu.itemArray) {
+        if (nsItem.isSeparatorItem) continue;
+        LGMenuItemBox* box = [nsItem.representedObject isKindOfClass:[LGMenuItemBox class]]
+            ? (LGMenuItemBox*)nsItem.representedObject : nil;
+        if (box && box.binding && box.binding->onValidate) {
+            lg::AppMenuItemState st;
+            st.title = nsItem.title ? std::string(nsItem.title.UTF8String) : std::string{};
+            st.enabled = box.binding->enabled;
+            st.checked = (nsItem.state == NSControlStateValueOn);
+            st.mixed = (nsItem.state == NSControlStateValueMixed);
+            st.hidden = nsItem.isHidden ? true : false;
+            auto validate = box.binding->onValidate;
+            validate(st);
+            box.binding->enabled = st.enabled;
+            applyItemState(nsItem, st);
+        }
+    }
+}
+
+- (void)menuNeedsUpdate:(NSMenu*)menu {
+    auto it = _dynamicMenus.find((__bridge void*)menu);
+    if (it != _dynamicMenus.end() && it->second && it->second->onWillOpen) {
+        auto dyn = it->second;
+        auto cb = dyn->onWillOpen;
+        cb(dyn->items);
+        // Remove stale dynamic child menu entries before rebuilding
+        for (NSMenuItem* existing in menu.itemArray) {
+            if (existing.submenu) _dynamicMenus.erase((__bridge void*)existing.submenu);
+        }
+        [menu removeAllItems];
+        for (const auto& item : dyn->items) {
+            [menu addItem:[self buildItem:item]];
+        }
+    }
+    [self validateItemsInMenu:menu];
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)menuItem {
+    LGMenuItemBox* box = [menuItem.representedObject isKindOfClass:[LGMenuItemBox class]]
+        ? (LGMenuItemBox*)menuItem.representedObject : nil;
+    if (!box || !box.binding) return menuItem.isEnabled;
+    if (box.binding->onValidate) {
+        lg::AppMenuItemState st;
+        st.title = menuItem.title ? std::string(menuItem.title.UTF8String) : std::string{};
+        st.enabled = box.binding->enabled;
+        st.checked = (menuItem.state == NSControlStateValueOn);
+        st.mixed = (menuItem.state == NSControlStateValueMixed);
+        st.hidden = menuItem.isHidden ? true : false;
+        auto validate = box.binding->onValidate;
+        validate(st);
+        box.binding->enabled = st.enabled;
+        applyItemState(menuItem, st);
+    }
+    return box.binding->enabled ? YES : NO;
+}
+
+- (void)invokeMenuItem:(NSMenuItem*)sender {
+    LGMenuItemBox* box = [sender.representedObject isKindOfClass:[LGMenuItemBox class]]
+        ? (LGMenuItemBox*)sender.representedObject : nil;
+    if (!box || !box.binding || !box.binding->onAction) return;
+    auto cb = box.binding->onAction;
+    if (NSThread.isMainThread) cb();
+    else dispatch_async(dispatch_get_main_queue(), ^{ cb(); });
+}
+
+- (void)applyMenuBar:(lg::AppMenuBar)menuBar {
+    _dynamicMenus.clear();
+    NSMenu* mainMenu = [[NSMenu alloc] initWithTitle:@""];
+    NSMenu* windowsMenu = nil;
+    NSMenu* helpMenu = nil;
+    for (const auto& top : menuBar.menus) {
+        NSMenuItem* topItem = [[NSMenuItem alloc] initWithTitle:nsStringUtf8(top.title) action:nil keyEquivalent:@""];
+        NSMenu* sub = [[NSMenu alloc] initWithTitle:nsStringUtf8(top.title)];
+        sub.delegate = self;
+        sub.autoenablesItems = YES;
+        for (const auto& item : top.items) {
+            [sub addItem:[self buildItem:item]];
+        }
+        if (top.onWillOpen) {
+            auto dyn = std::make_shared<MacDynamicMenuBinding>();
+            dyn->onWillOpen = top.onWillOpen;
+            dyn->items = top.items;
+            _dynamicMenus[(__bridge void*)sub] = std::move(dyn);
+        }
+        topItem.submenu = sub;
+        [mainMenu addItem:topItem];
+        if (top.role == lg::MenuBarRole::WindowsMenu) windowsMenu = sub;
+        if (top.role == lg::MenuBarRole::HelpMenu) helpMenu = sub;
+    }
+    NSApplication* app = [NSApplication sharedApplication];
+    app.mainMenu = mainMenu;
+    if (windowsMenu) app.windowsMenu = windowsMenu;
+    if (helpMenu) app.helpMenu = helpMenu;
+}
+
+- (void)clearMenuBar {
+    _dynamicMenus.clear();
+    if (NSApp) NSApp.mainMenu = nil;
+}
+
+- (void)refreshMenuBar {
+    if (!NSApp || !NSApp.mainMenu) return;
+    for (NSMenuItem* top in NSApp.mainMenu.itemArray) {
+        if (top.submenu) [self validateItemsInMenu:top.submenu];
+    }
 }
 @end
 
@@ -338,12 +807,57 @@ static NSInteger pointerButton(NSEvent* event) {
 
 static NSMutableSet* activeHosts;
 
+namespace {
+struct MacLifecycleState {
+    lg::AppLifecycleConfig config;
+    bool running = false;
+    bool terminated = false;
+    NSTimer* backgroundTimer = nil;
+    std::chrono::steady_clock::time_point lastBackgroundTick = std::chrono::steady_clock::now();
+};
+static MacLifecycleState& macLifecycle() {
+    static MacLifecycleState state;
+    return state;
+}
+} // namespace
+
+@interface LGSharePickerDelegate : NSObject <NSSharingServicePickerDelegate>
+@property (nonatomic) lg::ShareCompletion completion;
+@property (nonatomic) bool completed;
+@end
+@implementation LGSharePickerDelegate
+- (void)sharingServicePicker:(NSSharingServicePicker*)picker didChooseSharingService:(NSSharingService*)service {
+    if (self.completed) return;
+    self.completed = true;
+    auto cb = std::exchange(_completion, {});
+    if (!cb) return;
+    lg::ShareResult res;
+    if (service) {
+        res.status = lg::ShareStatus::Shared;
+        res.serviceName = service.title ? service.title.UTF8String : "";
+    } else {
+        res.status = lg::ShareStatus::Cancelled;
+    }
+    if (NSThread.isMainThread) cb(std::move(res));
+    else dispatch_async(dispatch_get_main_queue(), ^{ cb(std::move(res)); });
+}
+@end
+
 @interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) GlassWindow* window;
 - (BOOL)showWithParent:(NSWindow*)parent;
+- (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app;
+- (void)startBackgroundTimerIfNeeded;
+- (void)runIdempotentShutdown;
 @property (strong) GlassPopupPanel* popup;
 @property (strong) GlassMetalView* metalView;
 @property (strong) CADisplayLink* displayLink;
+@property (strong) NSSavePanel* filePanel;
+@property (strong) LAContext* embeddedAuthContext;
+@property (strong) NSView* embeddedAuthView;
+@property (strong) LAContext* activeAuthContext;
+@property (strong) LGSharePickerDelegate* shareDelegate;
+@property (strong) id gestureMonitor;
 @property (nonatomic) lg::PlatformApp* app;
 @end
 
@@ -354,9 +868,110 @@ static NSMutableSet* activeHosts;
     std::chrono::steady_clock::time_point _lastTime;
 }
 
+- (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app {
+    _retainedApp = std::move(app);
+    self.app = _retainedApp.get();
+}
+
+- (void)startBackgroundTimerIfNeeded {
+    auto& lc = macLifecycle();
+    if (lc.backgroundTimer) {
+        [lc.backgroundTimer invalidate];
+        lc.backgroundTimer = nil;
+    }
+    if (!lc.config.onBackgroundTick) return;
+    double interval = lc.config.backgroundTickIntervalSeconds;
+    if (!std::isfinite(interval) || interval < 0.01) interval = 0.01;
+    lc.lastBackgroundTick = std::chrono::steady_clock::now();
+    lc.backgroundTimer = [NSTimer timerWithTimeInterval:interval repeats:YES block:^(NSTimer* _Nonnull) {
+        auto& st = macLifecycle();
+        if (st.terminated || !st.config.onBackgroundTick) return;
+        auto now = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(now - st.lastBackgroundTick).count();
+        st.lastBackgroundTick = now;
+        auto cb = st.config.onBackgroundTick;
+        cb(dt);
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:lc.backgroundTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)runIdempotentShutdown {
+    auto& lc = macLifecycle();
+    if (lc.terminated) return;
+    lc.terminated = true;
+    lc.running = false;
+    if (lc.backgroundTimer) {
+        [lc.backgroundTimer invalidate];
+        lc.backgroundTimer = nil;
+    }
+    NSArray* hosts = activeHosts ? [activeHosts allObjects] : @[];
+    for (LiquidGlassHostDelegate* host in hosts) {
+        if (host.window && host.app) {
+            [host.window close];
+        }
+    }
+    auto cb = std::exchange(lc.config.onWillTerminate, {});
+    if (cb) cb();
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
     activeHosts = [NSMutableSet set];
-    if (![self showWithParent:nil]) [NSApp terminate:nil];
+    macLifecycle().running = true;
+    macLifecycle().terminated = false;
+    if (![self showWithParent:nil]) {
+        [self runIdempotentShutdown];
+        [NSApp terminate:nil];
+        return;
+    }
+    [self startBackgroundTimerIfNeeded];
+}
+
+- (BOOL)showFileDialog:(const lg::FileDialogOptions&)options completion:(lg::FileDialogCompletion)completion {
+    if (!self.window || self.window.attachedSheet || self.filePanel) return NO;
+    auto string = [](const std::string& value) { return [NSString stringWithUTF8String:value.c_str()]; };
+    NSSavePanel* panel = nil;
+    if (options.mode == lg::FileDialogMode::SaveFile) {
+        panel = [NSSavePanel savePanel];
+        if (!options.suggestedName.empty()) panel.nameFieldStringValue = string(options.suggestedName) ?: @"";
+    } else {
+        NSOpenPanel* open = [NSOpenPanel openPanel];
+        open.canChooseFiles = options.mode == lg::FileDialogMode::OpenFiles;
+        open.canChooseDirectories = options.mode == lg::FileDialogMode::OpenFolders;
+        open.allowsMultipleSelection = options.multiple;
+        panel = open;
+    }
+    if (!options.title.empty()) panel.title = string(options.title) ?: @"";
+    if (!options.acceptLabel.empty()) panel.prompt = string(options.acceptLabel) ?: @"";
+    if (!options.initialDirectory.empty()) {
+        NSString* directory = string(options.initialDirectory);
+        if (directory) panel.directoryURL = [NSURL fileURLWithPath:directory isDirectory:YES];
+    }
+    if (options.mode != lg::FileDialogMode::OpenFolders) {
+        NSMutableArray<UTType*>* types = [NSMutableArray array];
+        for (const auto& filter : options.filters) for (const auto& extension : filter.extensions) {
+            NSString* ext = string(extension);
+            if (!ext) continue;
+            UTType* type = [UTType typeWithFilenameExtension:ext];
+            if (type && ![types containsObject:type]) [types addObject:type];
+        }
+        if (types.count) panel.allowedContentTypes = types;
+    }
+    self.filePanel = panel;
+    __weak LiquidGlassHostDelegate* weakSelf = self;
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        LiquidGlassHostDelegate* owner = weakSelf;
+        if (owner.filePanel == panel) owner.filePanel = nil;
+        lg::FileDialogResult result;
+        result.status = response == NSModalResponseOK ? lg::FileDialogStatus::Accepted : lg::FileDialogStatus::Cancelled;
+        if (response == NSModalResponseOK) {
+            NSArray<NSURL*>* urls = [panel isKindOfClass:NSOpenPanel.class] ? [(NSOpenPanel*)panel URLs] : (panel.URL ? @[panel.URL] : @[]);
+            for (NSURL* url in urls) {
+                if (const char* path = url.path.UTF8String) result.paths.emplace_back(path);
+            }
+        }
+        completion(std::move(result));
+    }];
+    return YES;
 }
 
 - (BOOL)showWithParent:(NSWindow*)parent {
@@ -380,7 +995,7 @@ static NSMutableSet* activeHosts;
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
     self.window.movable = NO;
     self.window.movableByWindowBackground = NO;
-    self.window.minSize = NSMakeSize(wc.minWidth, wc.minHeight);
+    self.window.minSize = wc.resizable ? NSMakeSize(wc.minWidth, wc.minHeight) : NSMakeSize(1, 1);
     [[self.window standardWindowButton:NSWindowCloseButton] setHidden:YES];
     [[self.window standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
     [[self.window standardWindowButton:NSWindowZoomButton] setHidden:YES];
@@ -392,10 +1007,17 @@ static NSMutableSet* activeHosts;
     self.window.contentView = self.metalView;
     self.window.delegate = self;
     [self.window makeFirstResponder:self.metalView];
+    __weak GlassWindow* gestureWindow = self.window;
+    __weak GlassMetalView* gestureView = self.metalView;
+    self.gestureMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskGesture handler:^NSEvent*(NSEvent* event) {
+        if (event.window == gestureWindow) [gestureView observeIndirectContacts:event];
+        return event;
+    }];
 
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
     if (!_renderer.init((__bridge void*)self.metalView.layer, (float)scale)) {
         fprintf(stderr, "MetalRenderer init failed!\n");
+        if (self.gestureMonitor) { [NSEvent removeMonitor:self.gestureMonitor]; self.gestureMonitor = nil; }
         return NO;
     }
     self.app->setViewport(wc.defaultWidth, wc.defaultHeight);
@@ -413,6 +1035,251 @@ static NSMutableSet* activeHosts;
             if (w.sheetParent) [w.sheetParent endSheet:w];
             else [w close];
         });
+    __weak LiquidGlassHostDelegate* weakHost = self;
+    lg::detail::WindowAccess::attachWindowManagement(*self.app,
+        [weakWin, weakHost](float widthPt, float heightPt, lg::WindowResizeOptions options) -> bool {
+            NSWindow* w = weakWin;
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!w || !host || !host.app) return false;
+            NSRect targetContentRect = NSMakeRect(0, 0, widthPt, heightPt);
+            NSSize newFrameSize = [w frameRectForContentRect:targetContentRect].size;
+            if (!host.app->windowConfig().resizable) {
+                w.minSize = NSMakeSize(1, 1);
+            }
+            NSRect currentFrame = w.frame;
+            CGFloat newOriginY = options.preserveTopEdge
+                ? (NSMaxY(currentFrame) - newFrameSize.height)
+                : currentFrame.origin.y;
+            NSRect newFrame = NSMakeRect(currentFrame.origin.x, newOriginY,
+                                         newFrameSize.width, newFrameSize.height);
+            if (std::fabs(currentFrame.size.width - newFrame.size.width) < 0.5 &&
+                std::fabs(currentFrame.size.height - newFrame.size.height) < 0.5) {
+                return true;
+            }
+            BOOL shouldAnimate = options.animated && w.isVisible && !host.app->prefersReducedMotion();
+            if (shouldAnimate) {
+                NSTimeInterval dur = options.durationSeconds > 0.0f
+                    ? (NSTimeInterval)options.durationSeconds
+                    : [w animationResizeTime:newFrame];
+                [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
+                    ctx.duration = dur;
+                    ctx.allowsImplicitAnimation = YES;
+                    [[w animator] setFrame:newFrame display:YES];
+                } completionHandler:nil];
+            } else {
+                [w setFrame:newFrame display:w.isVisible animate:NO];
+            }
+            return true;
+        },
+        [weakWin](const std::string& title) {
+            NSWindow* w = weakWin;
+            if (!w) return;
+            w.title = [NSString stringWithUTF8String:title.c_str()] ?: @"";
+        },
+        [weakWin, weakHost](bool bringAppToFront) {
+            NSWindow* w = weakWin;
+            if (!w) return;
+            if (w.isMiniaturized) [w deminiaturize:nil];
+            [w makeKeyAndOrderFront:nil];
+            if (bringAppToFront) [NSApp activateIgnoringOtherApps:YES];
+            LiquidGlassHostDelegate* host = weakHost;
+            if (host && host.metalView) [host.metalView updateFocus];
+        });
+    lg::detail::WindowAccess::attachDialogs(*self.app,
+        [weakHost](lg::FileDialogOptions options, lg::FileDialogCompletion completion) {
+            LiquidGlassHostDelegate* host = weakHost;
+            return host && [host showFileDialog:options completion:std::move(completion)];
+        }, [weakHost] {
+            LiquidGlassHostDelegate* host = weakHost;
+            NSSavePanel* panel = host.filePanel;
+            if (panel && host.window.attachedSheet == panel)
+                [host.window endSheet:panel returnCode:NSModalResponseCancel];
+        });
+    lg::detail::WindowAccess::attachDeviceAuth(*self.app,
+        [weakHost](lg::DeviceAuthRequest req, lg::DeviceAuthCompletion completion) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.window) return false;
+            auto caps = lg::queryDeviceAuthCapabilities();
+            bool usePassword = req.allowPasswordFallback || !caps.biometricsOrCompanion;
+            LAContext* ctx = nil;
+            LAPolicy bioPolicy;
+            if (@available(macOS 15.0, *)) bioPolicy = LAPolicyDeviceOwnerAuthenticationWithBiometricsOrCompanion;
+            else bioPolicy = LAPolicyDeviceOwnerAuthenticationWithBiometricsOrWatch;
+            LAPolicy policy = usePassword ? LAPolicyDeviceOwnerAuthentication : bioPolicy;
+            if (usePassword) {
+                if (host.activeAuthContext && host.activeAuthContext != host.embeddedAuthContext) {
+                    [host.activeAuthContext invalidate];
+                }
+                ctx = [[LAContext alloc] init];
+                if (!req.cancelTitle.empty()) ctx.localizedCancelTitle = nsStringUtf8(req.cancelTitle);
+                host.activeAuthContext = ctx;
+            } else {
+                if (!host.embeddedAuthContext) {
+                    host.embeddedAuthContext = [[LAContext alloc] init];
+                }
+                ctx = host.embeddedAuthContext;
+                if (!req.fallbackTitle.empty()) ctx.localizedFallbackTitle = nsStringUtf8(req.fallbackTitle);
+                if (!req.cancelTitle.empty()) ctx.localizedCancelTitle = nsStringUtf8(req.cancelTitle);
+                host.activeAuthContext = ctx;
+            }
+            NSError* canErr = nil;
+            if (![ctx canEvaluatePolicy:policy error:&canErr]) {
+                std::string msg = canErr && canErr.localizedDescription ? canErr.localizedDescription.UTF8String : "Authentication unavailable";
+                if (!usePassword) {
+                    [host.embeddedAuthContext invalidate];
+                    host.embeddedAuthContext = nil;
+                    [host.embeddedAuthView removeFromSuperview];
+                    host.embeddedAuthView = nil;
+                }
+                host.activeAuthContext = nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion({lg::DeviceAuthStatus::Unavailable, msg});
+                });
+                return true;
+            }
+            NSString* reason = nsStringUtf8(req.reason.empty() ? "Authenticate to continue" : req.reason);
+            [ctx evaluatePolicy:policy localizedReason:reason reply:^(BOOL success, NSError* error) {
+                lg::DeviceAuthResult res;
+                if (success) {
+                    res.status = lg::DeviceAuthStatus::Matched;
+                } else {
+                    std::string msg = error && error.localizedDescription ? error.localizedDescription.UTF8String : "";
+                    if (error && [error.domain isEqualToString:LAErrorDomain]) {
+                        switch ((LAError)error.code) {
+                            case LAErrorUserCancel:
+                            case LAErrorAppCancel:
+                            case LAErrorSystemCancel:
+                            case LAErrorInvalidContext:
+                            case LAErrorNotInteractive:
+                                res.status = lg::DeviceAuthStatus::Cancelled;
+                                break;
+                            case LAErrorUserFallback:
+                                res.status = lg::DeviceAuthStatus::FallbackRequested;
+                                break;
+                            case LAErrorBiometryNotAvailable:
+                            case LAErrorBiometryNotEnrolled:
+                            case LAErrorBiometryLockout:
+                            case LAErrorPasscodeNotSet:
+                                res.status = lg::DeviceAuthStatus::Unavailable;
+                                res.message = msg;
+                                break;
+                            default:
+                                res.status = lg::DeviceAuthStatus::Failed;
+                                res.message = msg;
+                                break;
+                        }
+                    } else {
+                        res.status = lg::DeviceAuthStatus::Failed;
+                        res.message = msg;
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LiquidGlassHostDelegate* strongHost = weakHost;
+                    if (strongHost && strongHost.activeAuthContext == ctx) {
+                        strongHost.activeAuthContext = nil;
+                        if (!usePassword && (res.status == lg::DeviceAuthStatus::Unavailable)) {
+                            [strongHost.embeddedAuthContext invalidate];
+                            strongHost.embeddedAuthContext = nil;
+                            [strongHost.embeddedAuthView removeFromSuperview];
+                            strongHost.embeddedAuthView = nil;
+                        }
+                    }
+                    completion(std::move(res));
+                });
+            }];
+            return true;
+        },
+        [weakHost] {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host) return;
+            if (host.activeAuthContext) {
+                [host.activeAuthContext invalidate];
+                if (host.activeAuthContext == host.embeddedAuthContext) {
+                    host.embeddedAuthContext = nil;
+                    [host.embeddedAuthView removeFromSuperview];
+                    host.embeddedAuthView = nil;
+                }
+                host.activeAuthContext = nil;
+            }
+        },
+        [weakHost](std::optional<lg::Rect> boundsPt) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.metalView) return false;
+            if (!boundsPt) {
+                [host.embeddedAuthView removeFromSuperview];
+                host.embeddedAuthView = nil;
+                if (host.embeddedAuthContext) {
+                    [host.embeddedAuthContext invalidate];
+                    host.embeddedAuthContext = nil;
+                }
+                return true;
+            }
+            if (!lg::queryDeviceAuthCapabilities().biometricsOrCompanion) return false;
+            if (!host.embeddedAuthContext || !host.embeddedAuthView) {
+                LAContext* ctx = [[LAContext alloc] init];
+                ctx.localizedFallbackTitle = @"Use Password…";
+                LAAuthenticationView* authView = [[LAAuthenticationView alloc] initWithContext:ctx controlSize:NSControlSizeRegular];
+                host.embeddedAuthContext = ctx;
+                host.embeddedAuthView = authView;
+                [host.metalView addSubview:authView];
+            }
+            host.embeddedAuthView.frame = NSMakeRect(boundsPt->x, boundsPt->y, boundsPt->w, boundsPt->h);
+            return true;
+        });
+    lg::detail::WindowAccess::attachSharing(*self.app,
+        [weakHost](lg::ShareRequest req, lg::ShareCompletion completion) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.metalView || req.items.empty()) return false;
+            NSMutableArray* nsItems = [NSMutableArray arrayWithCapacity:req.items.size()];
+            for (const auto& item : req.items) {
+                if (item.value.empty()) continue;
+                if (item.kind == lg::ShareItemKind::URL) {
+                    NSURL* u = [NSURL URLWithString:nsStringUtf8(item.value)];
+                    if (u) [nsItems addObject:u];
+                } else if (item.kind == lg::ShareItemKind::FilePath) {
+                    NSURL* u = [NSURL fileURLWithPath:nsStringUtf8(item.value)];
+                    if (u) [nsItems addObject:u];
+                } else {
+                    [nsItems addObject:nsStringUtf8(item.value)];
+                }
+            }
+            if (nsItems.count == 0) return false;
+            NSSharingServicePicker* picker = [[NSSharingServicePicker alloc] initWithItems:nsItems];
+            LGSharePickerDelegate* del = [[LGSharePickerDelegate alloc] init];
+            del.completion = std::move(completion);
+            picker.delegate = del;
+            host.shareDelegate = del;
+            NSRectEdge edge = NSRectEdgeMaxY;
+            switch (req.preferredEdge) {
+                case lg::SharePreferredEdge::MinY: edge = NSRectEdgeMinY; break;
+                case lg::SharePreferredEdge::MaxY: edge = NSRectEdgeMaxY; break;
+                case lg::SharePreferredEdge::MinX: edge = NSRectEdgeMinX; break;
+                case lg::SharePreferredEdge::MaxX: edge = NSRectEdgeMaxX; break;
+            }
+            NSRect anchor = NSMakeRect(req.anchorRect.x, req.anchorRect.y,
+                                       std::max(1.0f, req.anchorRect.w), std::max(1.0f, req.anchorRect.h));
+            [picker showRelativeToRect:anchor ofView:host.metalView preferredEdge:edge];
+            return true;
+        });
+    lg::detail::WindowAccess::attachAccessibility(*self.app,
+        [weakHost](const std::vector<lg::AccessibilityNode>& nodes) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.metalView) return false;
+            [host.metalView updateAccessibilityNodes:nodes];
+            return true;
+        },
+        [weakHost](const std::string& message) -> bool {
+            LiquidGlassHostDelegate* host = weakHost;
+            if (!host || !host.window || message.empty()) return false;
+            NSDictionary* info = @{
+                NSAccessibilityAnnouncementKey: nsStringUtf8(message),
+                NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)
+            };
+            NSAccessibilityPostNotificationWithUserInfo(host.window, NSAccessibilityAnnouncementRequestedNotification, info);
+            return true;
+        });
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(accessibilityPreferencesChanged:)
+        name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
     self.app->setWindowActionCallback([weakWin](int action) {
         NSWindow* w = weakWin;
         if (!w) return;
@@ -445,6 +1312,7 @@ static NSMutableSet* activeHosts;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applicationDidResignActive:)
              name:NSApplicationDidResignActiveNotification object:nil];
     }
+    if (self.app) lg::detail::WindowAccess::updatePreferences(*self.app, lg::querySystemPreferences());
     return YES;
 }
 
@@ -453,6 +1321,9 @@ static NSMutableSet* activeHosts;
     [self.displayLink invalidate];
     self.displayLink = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    if (self.gestureMonitor) { [NSEvent removeMonitor:self.gestureMonitor]; self.gestureMonitor = nil; }
+    lg::detail::WindowAccess::detachDialogs(*self.app);
     if (self.window.attachedSheet) [self.window endSheet:self.window.attachedSheet];
     if (self.window.sheetParent) [self.window.sheetParent endSheet:self.window];
     [self.popup orderOut:nil];
@@ -463,6 +1334,17 @@ static NSMutableSet* activeHosts;
     self.app = nullptr;
     // Allow the input callback that requested close to unwind.
     dispatch_async(dispatch_get_main_queue(), ^{ [activeHosts removeObject:self]; });
+}
+
+- (void)accessibilityPreferencesChanged:(NSNotification*)note {
+    // NSWorkspace normally posts on the main thread. Deliver the public hook
+    // on that thread even if this changes in a future OS release.
+    if (NSThread.isMainThread) {
+        if (self.app) lg::detail::WindowAccess::updatePreferences(*self.app, lg::querySystemPreferences());
+    } else {
+        __weak LiquidGlassHostDelegate* weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf accessibilityPreferencesChanged:nil]; });
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification*)note { [self.metalView updateFocus]; }
@@ -482,6 +1364,9 @@ static NSMutableSet* activeHosts;
     auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - _lastTime).count();
     _lastTime = now;
+    NSScreen* display = self.window.screen;
+    lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
+    if (!self.app) return;
     self.app->tick(dt);
     if (!self.app) return;
     _popupList.clear();
@@ -522,7 +1407,93 @@ static NSMutableSet* activeHosts;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
+    return macLifecycle().config.keepAliveWithoutWindows ? NO : YES;
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag {
+    auto cb = macLifecycle().config.onReopen;
+    if (cb) cb(flag ? true : false);
     return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender {
+    auto& lc = macLifecycle();
+    if (!lc.terminated && lc.config.onQuitRequested) {
+        auto cb = lc.config.onQuitRequested;
+        if (!cb()) return NSTerminateCancel;
+    }
+    return NSTerminateNow;
+}
+
+- (void)applicationWillTerminate:(NSNotification*)note {
+    [self runIdempotentShutdown];
+}
+@end
+
+namespace {
+static bool isMacAppBundle() {
+    NSURL* url = NSBundle.mainBundle.bundleURL;
+    return url && [url.pathExtension.lowercaseString isEqualToString:@"app"];
+}
+static lg::NotificationPermission mapUNAuthStatus(UNAuthorizationStatus st) {
+    switch (st) {
+        case UNAuthorizationStatusNotDetermined: return lg::NotificationPermission::NotDetermined;
+        case UNAuthorizationStatusDenied:        return lg::NotificationPermission::Denied;
+        case UNAuthorizationStatusAuthorized:    return lg::NotificationPermission::Authorized;
+        case UNAuthorizationStatusProvisional:   return lg::NotificationPermission::Provisional;
+        default:                                 return lg::NotificationPermission::Unavailable;
+    }
+}
+} // namespace
+
+@interface LGNotificationDelegate : NSObject <UNUserNotificationCenterDelegate> {
+    lg::ForegroundNotificationPolicy _policy;
+    std::function<void(lg::DesktopNotificationActivation)> _onActivate;
+    bool _installed;
+}
++ (instancetype)shared;
+- (void)ensureInstalled;
+- (void)setPolicy:(lg::ForegroundNotificationPolicy)policy;
+- (void)setActivationCallback:(std::function<void(lg::DesktopNotificationActivation)>)cb;
+@end
+
+@implementation LGNotificationDelegate
++ (instancetype)shared {
+    static LGNotificationDelegate* inst = nil;
+    static dispatch_once_t tok;
+    dispatch_once(&tok, ^{ inst = [[LGNotificationDelegate alloc] init]; });
+    return inst;
+}
+- (void)ensureInstalled {
+    if (_installed || !isMacAppBundle()) return;
+    _installed = true;
+    UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+}
+- (void)setPolicy:(lg::ForegroundNotificationPolicy)policy { _policy = policy; }
+- (void)setActivationCallback:(std::function<void(lg::DesktopNotificationActivation)>)cb {
+    _onActivate = std::move(cb);
+    [self ensureInstalled];
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+       willPresentNotification:(UNNotification*)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))completionHandler {
+    UNNotificationPresentationOptions opts = 0;
+    if (_policy.showBanner) opts |= UNNotificationPresentationOptionBanner;
+    if (_policy.showInList) opts |= UNNotificationPresentationOptionList;
+    if (_policy.playSound)  opts |= UNNotificationPresentationOptionSound;
+    completionHandler(opts);
+}
+- (void)userNotificationCenter:(UNUserNotificationCenter*)center
+didReceiveNotificationResponse:(UNNotificationResponse*)response
+         withCompletionHandler:(void (^)(void))completionHandler {
+    std::string nid = response.notification.request.identifier ? response.notification.request.identifier.UTF8String : "";
+    std::string aid = response.actionIdentifier ? response.actionIdentifier.UTF8String : "";
+    auto cb = _onActivate;
+    if (cb) {
+        if (NSThread.isMainThread) cb({nid, aid});
+        else dispatch_async(dispatch_get_main_queue(), ^{ cb({nid, aid}); });
+    }
+    completionHandler();
 }
 @end
 
@@ -547,16 +1518,312 @@ void setClipboardText(const std::string& text) {
     }
 }
 
-int runPlatformApp(PlatformApp& app) {
+SystemPreferences querySystemPreferences() {
+    return {bool(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)};
+}
+
+namespace {
+struct MacMenuBarSettings {
+    MenuBarVisibility visibility = MenuBarVisibility::AutoToggle;
+    MenuBarToggleBinding toggleBinding = MenuBarToggleBinding::altKey();
+    MenuBarStyleConfig style{};
+    bool revealed = false;
+};
+static MacMenuBarSettings& macMenuSettings() {
+    static MacMenuBarSettings s;
+    return s;
+}
+} // namespace
+
+MenuBarCapabilities queryMenuBarCapabilities() {
+    return {true, true, true, true, false, false, false};
+}
+
+bool setApplicationMenuBar(AppMenuBar menuBar) {
     @autoreleasepool {
+        [[LGMenuBarController shared] applyMenuBar:std::move(menuBar)];
+    }
+    return true;
+}
+
+void clearApplicationMenuBar() {
+    @autoreleasepool {
+        [[LGMenuBarController shared] clearMenuBar];
+    }
+}
+
+void refreshApplicationMenuBar() {
+    @autoreleasepool {
+        [[LGMenuBarController shared] refreshMenuBar];
+    }
+}
+
+void setMenuBarVisibility(MenuBarVisibility visibility) {
+    macMenuSettings().visibility = visibility;
+}
+
+MenuBarVisibility menuBarVisibility() {
+    return macMenuSettings().visibility;
+}
+
+void setMenuBarToggleBinding(MenuBarToggleBinding binding) {
+    macMenuSettings().toggleBinding = binding;
+}
+
+MenuBarToggleBinding menuBarToggleBinding() {
+    return macMenuSettings().toggleBinding;
+}
+
+void setMenuBarStyle(MenuBarStyleConfig style) {
+    macMenuSettings().style = std::move(style);
+}
+
+const MenuBarStyleConfig& menuBarStyle() {
+    return macMenuSettings().style;
+}
+
+void setMenuBarRevealed(bool revealed) {
+    macMenuSettings().revealed = revealed;
+}
+
+bool isMenuBarRevealed() {
+    return true; // macOS system menu bar is always available at screen top
+}
+
+void toggleMenuBar() {
+    macMenuSettings().revealed = !macMenuSettings().revealed;
+}
+
+NotificationCapabilities queryNotificationCapabilities() {
+    @autoreleasepool {
+        bool bundled = isMacAppBundle();
+        return {bundled, bundled, bundled, bundled, bundled};
+    }
+}
+
+void queryNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    if (!completion) return;
+    @autoreleasepool {
+        if (!isMacAppBundle()) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NotificationPermission::Unavailable, "macOS desktop notifications require an .app bundle");
+            });
+            return;
+        }
+        [[LGNotificationDelegate shared] ensureInstalled];
+        [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings* settings) {
+            auto perm = mapUNAuthStatus(settings.authorizationStatus);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(perm, {});
+            });
+        }];
+    }
+}
+
+void requestNotificationPermission(std::function<void(NotificationPermission, std::string)> completion) {
+    @autoreleasepool {
+        if (!isMacAppBundle()) {
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NotificationPermission::Unavailable, "macOS desktop notifications require an .app bundle");
+                });
+            }
+            return;
+        }
+        [[LGNotificationDelegate shared] ensureInstalled];
+        UNAuthorizationOptions opts = UNAuthorizationOptionAlert | UNAuthorizationOptionSound;
+        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:opts completionHandler:^(BOOL granted, NSError* error) {
+            std::string msg = error ? std::string(error.localizedDescription.UTF8String ?: "") : "";
+            NotificationPermission perm = granted ? NotificationPermission::Authorized
+                : (error ? NotificationPermission::Unavailable : NotificationPermission::Denied);
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(perm, msg);
+                });
+            }
+        }];
+    }
+}
+
+void setForegroundNotificationPolicy(ForegroundNotificationPolicy policy) {
+    @autoreleasepool {
+        [[LGNotificationDelegate shared] setPolicy:policy];
+    }
+}
+
+void setNotificationActivationCallback(std::function<void(DesktopNotificationActivation)> callback) {
+    @autoreleasepool {
+        [[LGNotificationDelegate shared] setActivationCallback:std::move(callback)];
+    }
+}
+
+void postDesktopNotification(DesktopNotificationRequest request,
+                             std::function<void(DesktopNotificationResult)> completion) {
+    @autoreleasepool {
+        if (!isMacAppBundle()) {
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion({NotificationPostStatus::Unavailable, request.id,
+                                "macOS desktop notifications require an .app bundle"});
+                });
+            }
+            return;
+        }
+        [[LGNotificationDelegate shared] ensureInstalled];
+        NSString* ident = request.id.empty() ? NSUUID.UUID.UUIDString : nsStringUtf8(request.id);
+        std::string finalId = ident ? std::string(ident.UTF8String) : request.id;
+        UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
+        [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings* settings) {
+            if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+                if (completion) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion({NotificationPostStatus::Denied, finalId, "Notifications are denied in System Settings"});
+                    });
+                }
+                return;
+            }
+            UNMutableNotificationContent* content = [[UNMutableNotificationContent alloc] init];
+            content.title = nsStringUtf8(request.title);
+            if (!request.subtitle.empty()) content.subtitle = nsStringUtf8(request.subtitle);
+            content.body = nsStringUtf8(request.body);
+            if (request.playSound) content.sound = UNNotificationSound.defaultSound;
+            UNNotificationRequest* unReq = [UNNotificationRequest requestWithIdentifier:ident content:content trigger:nil];
+            [center addNotificationRequest:unReq withCompletionHandler:^(NSError* error) {
+                if (!completion) return;
+                DesktopNotificationResult res;
+                res.id = finalId;
+                if (error) {
+                    res.status = NotificationPostStatus::Failed;
+                    res.message = error.localizedDescription ? error.localizedDescription.UTF8String : "Failed to post notification";
+                } else {
+                    res.status = NotificationPostStatus::Posted;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{ completion(std::move(res)); });
+            }];
+        }];
+    }
+}
+
+void removeDesktopNotification(const std::string& id) {
+    if (id.empty()) return;
+    @autoreleasepool {
+        if (!isMacAppBundle()) return;
+        NSArray<NSString*>* ids = @[nsStringUtf8(id)];
+        UNUserNotificationCenter* center = UNUserNotificationCenter.currentNotificationCenter;
+        [center removePendingNotificationRequestsWithIdentifiers:ids];
+        [center removeDeliveredNotificationsWithIdentifiers:ids];
+    }
+}
+
+DeviceAuthCapabilities queryDeviceAuthCapabilities() {
+    @autoreleasepool {
+        DeviceAuthCapabilities caps;
+        LAContext* bioCtx = [[LAContext alloc] init];
+        NSError* err = nil;
+        LAPolicy bioPolicy;
+        if (@available(macOS 15.0, *)) bioPolicy = LAPolicyDeviceOwnerAuthenticationWithBiometricsOrCompanion;
+        else bioPolicy = LAPolicyDeviceOwnerAuthenticationWithBiometricsOrWatch;
+        caps.biometricsOrCompanion = [bioCtx canEvaluatePolicy:bioPolicy error:&err] ? true : false;
+        caps.embeddedViewSupported = caps.biometricsOrCompanion;
+        switch (bioCtx.biometryType) {
+            case LABiometryTypeTouchID: caps.biometryLabel = "Touch ID"; break;
+            case LABiometryTypeFaceID:  caps.biometryLabel = "Face ID"; break;
+            case LABiometryTypeOpticID: caps.biometryLabel = "Optic ID"; break;
+            default: break;
+        }
+        LAContext* ownerCtx = [[LAContext alloc] init];
+        err = nil;
+        caps.deviceOwnerAuth = [ownerCtx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err] ? true : false;
+        return caps;
+    }
+}
+
+ShareCapabilities queryShareCapabilities() {
+    return {true, true, true};
+}
+
+AccessibilityCapabilities queryAccessibilityCapabilities() {
+    return {true, true, true, true, true};
+}
+
+int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
+    @autoreleasepool {
+        auto& lc = macLifecycle();
+        lc.config = std::move(lifecycle);
+        lc.terminated = false;
+        lc.running = false;
         NSApplication* nsApp = [NSApplication sharedApplication];
         [nsApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         __attribute__((objc_precise_lifetime)) LiquidGlassHostDelegate* delegate = [[LiquidGlassHostDelegate alloc] init];
         delegate.app = &app;
         nsApp.delegate = delegate;
         [nsApp run];
+        [delegate runIdempotentShutdown];
+        nsApp.delegate = nil;
+        lc.config = {};
     }
     return 0;
+}
+
+int runPlatformApp(PlatformApp& app) {
+    return runPlatformApp(app, AppLifecycleConfig{});
+}
+
+bool openApplicationWindow(std::shared_ptr<PlatformApp> window) {
+    if (!window) return false;
+    auto& lc = macLifecycle();
+    if (!lc.running || lc.terminated) return false;
+    if (!activeHosts) activeHosts = [NSMutableSet set];
+    LiquidGlassHostDelegate* host = [[LiquidGlassHostDelegate alloc] init];
+    [host setRetainedApp:std::move(window)];
+    return bool([host showWithParent:nil]);
+}
+
+void requestApplicationQuit() {
+    auto& lc = macLifecycle();
+    if (lc.terminated) return;
+    if (lc.config.onQuitRequested) {
+        auto cb = lc.config.onQuitRequested;
+        if (!cb()) return;
+    }
+    if (NSApp && [NSApp.delegate isKindOfClass:[LiquidGlassHostDelegate class]]) {
+        [(LiquidGlassHostDelegate*)NSApp.delegate runIdempotentShutdown];
+    } else {
+        lc.terminated = true;
+        lc.running = false;
+        auto cb = std::exchange(lc.config.onWillTerminate, {});
+        if (cb) cb();
+    }
+    if (NSApp) {
+        [NSApp stop:nil];
+        NSEvent* wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:0
+                                                data1:0
+                                                data2:0];
+        if (wakeup) [NSApp postEvent:wakeup atStart:YES];
+    }
+}
+
+void triggerApplicationReopen() {
+    auto cb = macLifecycle().config.onReopen;
+    if (!cb) return;
+    bool hasVisible = liveWindowCount() > 0;
+    if (NSThread.isMainThread) cb(hasVisible);
+    else dispatch_async(dispatch_get_main_queue(), ^{ cb(liveWindowCount() > 0); });
+}
+
+size_t liveWindowCount() {
+    if (!activeHosts) return 0;
+    size_t count = 0;
+    for (LiquidGlassHostDelegate* host in activeHosts) {
+        if (host.app && host.displayLink) ++count;
+    }
+    return count;
 }
 
 int runHeadlessSession(PlatformApp& app, float scaleFactor,
