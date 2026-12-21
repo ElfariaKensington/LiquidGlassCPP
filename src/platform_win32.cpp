@@ -14,6 +14,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <wincred.h>
+#include <ole2.h>
 #ifdef small
 #undef small
 #endif
@@ -129,6 +130,17 @@ struct Win32Host {
     HWND hwnd = nullptr;
     float scale = 1.0f;
     bool resizable = true;
+    bool oleDropRegistered = false;
+    bool oleDragActive = false;
+    bool oleDragTicking = false;
+    struct QueuedDrag {
+        DragData data;
+        uint32_t allowedOps;
+        Image image;
+        Vec2 hotspot;
+        DragSourceCompletion completion;
+    };
+    std::optional<QueuedDrag> queuedDrag;
     int cornerRegionWidth = 0;
     int cornerRegionHeight = 0;
     int cornerRegionRadius = 0;
@@ -142,9 +154,12 @@ struct Win32Host {
     double zoomDistance = 0;
     POINT panPoint{};
     bool momentum = false;
+    bool nativeGestureActive = false;
+    std::chrono::steady_clock::time_point nativeGestureDeadline{};
     bool wheelGesture = false;
     InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
     std::chrono::steady_clock::time_point wheelDeadline{};
+    std::chrono::steady_clock::time_point lastWheelTime{};
     std::optional<QueuedFileDialog> queuedDialog;
     IFileDialog* activeDialog = nullptr;
     struct Win32AuthJob {
@@ -189,6 +204,8 @@ struct Win32Host {
 
 // DWM only exposes a fixed system corner radius. Use the configured logical
 // radius for restored client windows, with a rectangular region when maximized.
+#include "platform_win32_drag.inl"
+
 static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
     if (!host.app || !hwnd || IsIconic(hwnd)) return;
     RECT bounds{};
@@ -692,6 +709,39 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!host || !host->app) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
+        case kBeginOleDrag: {
+            if (!host->queuedDrag || host->oleDragActive) return 0;
+            auto drag = std::move(*host->queuedDrag);
+            host->queuedDrag.reset();
+            auto* object = new NativeDataObject(drag.data);
+            if (object->empty()) {
+                object->Release();
+                if (drag.completion) drag.completion(DragOperation::None);
+                return 0;
+            }
+            auto* source = new NativeDropSource();
+            configureNativeDragImage(object, drag.image, drag.hotspot, host->scale);
+            host->trackedButton = 0;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            host->oleDragActive = true;
+            SetTimer(hwnd, kOleDragTick, 16, nullptr);
+            DWORD effect = DROPEFFECT_NONE;
+            const HRESULT result = DoDragDrop(object, source, toDropEffects(drag.allowedOps), &effect);
+            KillTimer(hwnd, kOleDragTick);
+            host->oleDragActive = false;
+            source->Release(); object->Release();
+            if (drag.completion) drag.completion(result == DRAGDROP_S_DROP ? fromDropEffects(effect) : DragOperation::None);
+            return 0;
+        }
+        case WM_TIMER:
+            if (wp == kOleDragTick && host->oleDragActive && !host->oleDragTicking) {
+                host->oleDragTicking = true;
+                host->app->tick(0.016f);
+                if (host->hwnd) host->app->requestImmediateFrame();
+                host->oleDragTicking = false;
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case kFileDialogMessage: {
             if (host->queuedDialog) {
                 auto request = std::move(*host->queuedDialog);
@@ -863,6 +913,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_KILLFOCUS:
             finishWheelGesture(*host, ScrollPhase::Cancelled);
+            host->nativeGestureActive = false;
             host->altDownSolo = false;
             host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
             cancelCapture(*host, hwnd);
@@ -971,12 +1022,14 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_GESTURE: {
-            finishWheelGesture(*host);
             GESTUREINFO info{};
             info.cbSize = sizeof(info);
             auto handle = reinterpret_cast<HGESTUREINFO>(lp);
             if (!GetGestureInfo(handle,&info) || (info.dwID != GID_ZOOM && info.dwID != GID_PAN))
                 return DefWindowProcW(hwnd,msg,wp,lp);
+            if (info.dwFlags & GF_BEGIN) finishWheelGesture(*host);
+            host->nativeGestureActive = !(info.dwFlags & GF_END);
+            host->nativeGestureDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
             POINT pt{info.ptsLocation.x,info.ptsLocation.y};
             ScreenToClient(hwnd,&pt);
             auto ie = InputEvent::signal(info.dwID == GID_ZOOM ? InputEvent::Magnify : InputEvent::Scroll);
@@ -1027,7 +1080,18 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             fillMods(ie);
             INPUT_MESSAGE_SOURCE source{};
             const bool touchpad = GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_TOUCHPAD;
-            ie.precise = touchpad || delta % WHEEL_DELTA != 0 || (ie.ctrl && msg == WM_MOUSEWHEEL);
+            const auto now = std::chrono::steady_clock::now();
+            if (host->nativeGestureActive && now < host->nativeGestureDeadline) return 0;
+            host->nativeGestureActive = false;
+            if (host->wheelGesture && now >= host->wheelDeadline) finishWheelGesture(*host);
+            const bool continuing = host->wheelGesture;
+            const bool rapidStream = host->lastWheelTime.time_since_epoch().count() != 0 &&
+                now - host->lastWheelTime < std::chrono::milliseconds(45);
+            host->lastWheelTime = now;
+            // Some virtualized precision touchpads report alternating whole and
+            // fractional deltas or identify as a mouse. Keep the current stream
+            // stable instead of changing its phase classification per message.
+            ie.precise = touchpad || continuing || rapidStream || delta % WHEEL_DELTA != 0 || (ie.ctrl && msg == WM_MOUSEWHEEL);
             // InputEvent uses logical pixels for precise scrolling and wheel
             // steps for discrete scrolling. The browser scales steps itself.
             const float steps = float(delta) / WHEEL_DELTA;
@@ -1050,7 +1114,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 ie.phase = ScrollPhase::Changed;
                 host->lastWheelEvent = ie;
-                host->wheelDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+                host->wheelDeadline = now + std::chrono::milliseconds(160);
             } else {
                 finishWheelGesture(*host);
             }
@@ -1153,6 +1217,15 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY:
+            if (host->oleDropRegistered) {
+                RevokeDragDrop(hwnd);
+                host->oleDropRegistered = false;
+            }
+            if (host->queuedDrag) {
+                auto done = std::move(host->queuedDrag->completion);
+                host->queuedDrag.reset();
+                if (done) done(DragOperation::None);
+            }
             destroyWin32Popup(*host);
             unregisterWin32SessionWindow(*host, hwnd);
             detail::WindowAccess::detachDialogs(*host->app);
@@ -1902,6 +1975,9 @@ size_t liveWindowCount() {
 
 int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HRESULT oleStatus = OleInitialize(nullptr);
+    const bool nativeDragAvailable = SUCCEEDED(oleStatus);
+    struct OleLifetime { bool initialized; ~OleLifetime() { if (initialized) OleUninitialize(); } } ole{nativeDragAvailable};
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW wcex{};
@@ -1977,6 +2053,8 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                                     posX, posY, winW, winH, owner, nullptr, hInst, &host);
         if (!hwnd) return false;
         host.hwnd = hwnd;
+        // Register after the renderer and platform callbacks exist, avoiding
+        // duplicate WM_DROPFILES delivery for OLE file drops.
         DragAcceptFiles(hwnd, TRUE);
         if (!wc.animateWindowVisibility) {
             const BOOL disableTransitions = TRUE;
@@ -2050,6 +2128,22 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             [&host](bool enable) -> bool {
                 return setWin32WindowFullscreen(host, enable);
             });
+        if (nativeDragAvailable) {
+            auto* dropTarget = new NativeDropTarget(host);
+            host.oleDropRegistered = SUCCEEDED(RegisterDragDrop(hwnd, dropTarget));
+            dropTarget->Release();
+            if (host.oleDropRegistered) DragAcceptFiles(hwnd, FALSE);
+            detail::WindowAccess::attachDragSource(app,
+                [&host](const DragData& data, uint32_t allowedOps, const Image* image,
+                        Vec2 hotspot, DragSourceCompletion completion) {
+                    if (!host.hwnd || host.queuedDrag || host.oleDragActive || !toDropEffects(allowedOps)) return false;
+                    if (data.text.empty() && data.url.empty() && data.html.empty() && data.filePaths.empty()) return false;
+                    host.queuedDrag = Win32Host::QueuedDrag{data, allowedOps, image ? *image : Image{}, hotspot, std::move(completion)};
+                    if (PostMessageW(host.hwnd, kBeginOleDrag, 0, 0)) return true;
+                    host.queuedDrag.reset();
+                    return false;
+                });
+        }
         detail::WindowAccess::attachDialogs(app,
             [&host](FileDialogOptions options, FileDialogCompletion completion) {
                 if (!host.hwnd || host.queuedDialog || host.activeDialog || !IsWindowEnabled(host.hwnd)) return false;
