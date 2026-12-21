@@ -87,24 +87,24 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             break;
 
         case GlassVariant::Menu:
-            // Matched 1:1 to native video (00:01..00:02):
-            // Silky translucent Liquid Glass (lets dock/colors bleed softly through), crisp white rim, deep soft shadow
-            p.refractionAmount   = 20.0f;
+            // Silky translucent Liquid Glass: lets blurred page colors glow softly through
+            // with crisp optical specular rim and smooth elevation shadow.
+            p.refractionAmount   = 22.0f;
             p.refractionHeight   = 11.0f;
-            p.blurMix            = 0.88f;
-            p.saturation         = darkMode ? 1.15f : 1.18f;
-            p.faceWhite          = darkMode ? 0.92f : 1.00f;
-            p.faceBlack          = darkMode ? 0.05f : 0.42f;
-            p.maxLuma            = darkMode ? 0.50f : 0.98f;
-            p.rimHighlightAmount = darkMode ? 0.45f : 0.68f;
+            p.blurMix            = 0.94f;
+            p.saturation         = darkMode ? 1.42f : 1.24f;
+            p.faceWhite          = darkMode ? 0.96f : 1.00f;
+            p.faceBlack          = darkMode ? 0.03f : 0.16f;
+            p.maxLuma            = darkMode ? 0.48f : 0.99f;
+            p.rimHighlightAmount = darkMode ? 0.58f : 0.76f;
             p.rimSpreadRad       = 2.0943951f;
-            p.bleedAmount        = 0.10f;
+            p.bleedAmount        = darkMode ? 0.16f : 0.14f;
             p.dispersion         = 0.0f;
-            p.shadowOffsetY      = 5.0f;
+            p.shadowOffsetY      = 6.0f;
             p.shadowBlur         = 18.0f;
             p.shadowAlpha        = darkMode ? 0.24f : 0.095f;
-            p.fillColor          = darkMode ? Vec4::rgba(0.15f, 0.15f, 0.17f, 0.48f)
-                                            : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.48f);
+            p.fillColor          = darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
+                                            : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
             break;
 
         case GlassVariant::Dock:
