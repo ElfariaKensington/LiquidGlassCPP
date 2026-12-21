@@ -12,11 +12,16 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
     if (!local.glassOverlay.empty()) {
         auto &panel = local.glassOverlay.back();
         panel.menuSurface = 1u;
-        panel.blurMix = clampf(0.96f * ctx.optBlur, 0.0f, 1.0f);
-        panel.refractionAmount = 20.0f * xf.scale * ctx.optRefract;
-        panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
-        panel.fillColor = ctx.darkMode ? Vec4::hex(0x202024, .56f)
-                                       : Vec4::hex(0xfbfbfc, .56f);
+        panel.blurMix = clampf(0.94f * ctx.optBlur, 0.0f, 1.0f);
+        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
+        panel.saturation = ctx.darkMode ? 1.42f : 1.24f;
+        panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
+        panel.faceBlack = ctx.darkMode ? 0.03f : 0.16f;
+        panel.maxLuma = ctx.darkMode ? 0.48f : 0.99f;
+        panel.bleedAmount = (ctx.darkMode ? 0.16f : 0.14f) * ctx.optRefract;
+        panel.rimHighlightAmount = (ctx.darkMode ? 0.58f : 0.76f) * ctx.optRim;
+        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
+                                       : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
         panel.shadowOffsetY = 6.0f * xf.scale;
         panel.shadowBlur = 18.0f * xf.scale;
         panel.shadowAlpha = (ctx.darkMode ? 0.24f : 0.095f) * ctx.optShadow * xf.opacity;
