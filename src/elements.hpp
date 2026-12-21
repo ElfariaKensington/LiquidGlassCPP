@@ -1188,6 +1188,9 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
     GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {},
                                  effHover, effPress, clampf(focusAmt, 0.0f, 1.0f), effScale);
+    g.shadowOffsetY = 0.f;
+    g.shadowBlur = 0.f;
+    g.shadowAlpha = 0.f;
     if (cfg) applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
     if (cfg && cfg->focusRingWidth <= 0) g.focusAmount = 0;
     if (cfg && cfg->focusRingColor && cfg->focusRingWidth > 0 && focusAmt > 0) {
@@ -1327,7 +1330,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
     float rightPad = trailing + (cfg ? std::max(0.f, cfg->padX) : 10.f) + (showClear ? 19.f : 0.f);
     if (leftPad + rightPad >= r.w) return {};
     if (!leadingIcon.empty()) {
-        Vec4 icCol = focused ? tc.accentBlue : tc.textSecondary;
+        Vec4 icCol = (focused && (!cfg || cfg->showFocusRing)) ? tc.accentBlue : tc.textSecondary;
         putTextCmd(ctx, out, leadingIcon, r.x + leading + 17.0f, r.center().y, 12.5f, FontWeight::Medium, icCol, 1, tier, clip);
     }
 

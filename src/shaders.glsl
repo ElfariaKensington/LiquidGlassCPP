@@ -412,7 +412,7 @@ void main() {
             float dShadow = evalGlassGroupSDF(pt - vec2(0.0, cmd.shadowOffsetY));
             // Integrated Gaussian across the offset silhouette, with a continuous
             // falloff around the entire shape.
-            float z = 2.0 * dShadow / cmd.shadowBlur;
+            float z = clamp(2.0 * dShadow / cmd.shadowBlur, -6.0, 6.0);
             float shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
             float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = vec4(0.0, 0.0, 0.0, shA);
@@ -618,11 +618,12 @@ void main() {
     }
 
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(max(0.0, 1.0 - u), 2.35) : pow(max(0.0, 1.0 - u), 1.80);
-    float interactBoost = 1.0 + cmd.pressAmount * 0.22 + cmd.hoverAmount * 0.04;
+    float pressGate = (cmd.hdrPressShine > 0.0005) ? 1.0 : 0.0;
+    float interactBoost = 1.0 + cmd.pressAmount * pressGate * 0.22 + cmd.hoverAmount * 0.04;
     vec2 refractPt = -n * bevelSlope * cmd.refractionAmount * interactBoost;
     vec2 refractUV = vec2(refractPt.x, -refractPt.y) / viewport;
 
-    float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * 0.35);
+    float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     vec2 dispUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
 
     float rimBlurFloor = (cmd.blurMix > 0.75) ? 0.88 : 0.32;

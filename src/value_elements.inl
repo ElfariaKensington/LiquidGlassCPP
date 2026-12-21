@@ -95,15 +95,16 @@ template<class D, class T, class Config> class ValueControl {
         }
         if (t < .96f) {
             color.w *= 1 - t;
-            auto& layer = t > .02f ? out.uiOverlayRects : out.uiMainRects;
+            auto& layer = (overlay || t > .02f) ? out.uiOverlayRects : out.uiMainRects;
             layer.push_back(makeRectCmd(c, r, std::min(r.h, r.w) / 2, ink(color), {}, 0,
-                                        Vec4::hex(0, .16f * color.w), 5, 1));
+                                        Vec4::hex(0, .12f * color.w), 3.5f, 1.f));
         }
     }
 
   public:
     Config config;
     Rect frame{};
+    bool overlay = false;
     bool animated = false;
     std::optional<Playback> transition; // Otherwise use the configured spring.
     bool showsFocusRing = true;
@@ -337,20 +338,21 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
         auto theme = themeFor(c);
         auto color = lerp4(config.offTrackColor.value_or(theme.controlOffIdle),
                            config.onTrackColor.value_or(theme.systemGreen), t);
+        auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         if (drawTrack) drawTrack(c, out, r, state());
-        else out.uiMainRects.push_back(makeRectCmd(c, r, resolveCornerRadius(config.trackRadius, r.h), ink(color)));
+        else rects.push_back(makeRectCmd(c, r, resolveCornerRadius(config.trackRadius, r.h), ink(color)));
         if (config.showOnOffLabels) {
             if (t > 0.15f) {
                 const float barH = std::max(6.f, r.h * 0.38f);
                 const float barX = r.x + std::max(7.f, (r.w - config.knobWidth) * 0.45f);
-                out.uiMainRects.push_back(makeRectCmd(
+                rects.push_back(makeRectCmd(
                     c, {barX - 0.75f, r.center().y - barH * 0.5f, 1.5f, barH}, 0.75f,
                     Vec4::rgba(1.f, 1.f, 1.f, 0.85f * t)));
             }
             if (t < 0.85f) {
                 const float ringD = std::max(6.f, r.h * 0.36f);
                 const float ringX = r.right() - std::max(7.f, (r.w - config.knobWidth) * 0.45f);
-                out.uiMainRects.push_back(makeRectCmd(
+                rects.push_back(makeRectCmd(
                     c, {ringX - ringD * 0.5f, r.center().y - ringD * 0.5f, ringD, ringD}, ringD * 0.5f,
                     {}, Vec4::rgba(c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f,
                                    (c.darkMode ? 0.42f : 0.28f) * (1.f - t)), 1.35f));

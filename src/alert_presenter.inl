@@ -50,7 +50,7 @@ using AlertCompletion = std::function<void(AlertResult)>;
 struct AlertAppearance {
     float width = 420, margin = 16, padding = 24, gap = 14;
     float headlineSize = 16, messageSize = 13, iconSize = 27, buttonHeight = 30;
-    float dimOpacity = .36f;
+    float dimOpacity = .28f;
     GlassStyleOverride surface;
     std::optional<Vec4> headlineColor, messageColor, iconColor, destructiveColor;
 };
@@ -69,6 +69,10 @@ class AlertPresenter {
     Rect frame_{}, viewport_{}, promptRect_{}, suppressionRect_{}, accessoryRect_{};
     std::vector<Rect> buttons_;
     float scroll_ = 0, maxScroll_ = 0;
+    bool closing_ = false;
+    float openedAt_ = -1.f, closedAt_ = -1.f, closeStartP_ = 1.f, lastP_ = 0.f, lastTime_ = 0.f;
+    AlertOptions closingOptions_;
+    bool closingSuppression_ = false;
 
     static std::vector<std::string> wrap(Renderer& renderer, const std::string& value, float size, FontWeight weight, float width) {
         std::vector<std::string> lines;
@@ -131,6 +135,16 @@ class AlertPresenter {
             if (index != cancelIndex() && options_.actions[index].role != AlertActionRole::Cancel) result.kind = AlertResultKind::Action;
         }
         auto completion = std::exchange(completion_,{});
+        closing_ = lastP_ > 0.02f;
+        closeStartP_ = std::max(0.05f, lastP_);
+        closedAt_ = lastTime_;
+        openedAt_ = -1.f;
+        if (closing_) {
+            closingOptions_ = options_;
+            closingOptions_.accessory.draw = {};
+            closingOptions_.accessory.input = {};
+            closingSuppression_ = suppressionChecked_;
+        }
         session_.reset();
         field_.blur(); field_.setValue({});
         field_.frame = {}; frame_ = {}; viewport_ = {};
@@ -210,6 +224,7 @@ class AlertPresenter {
 public:
     AlertAppearance appearance;
     bool isOpen() const { return bool(completion_); }
+    bool isRendered() const { return bool(completion_) || closing_; }
     Rect frame() const { return frame_; }
     bool suppressionChecked() const { return suppressionChecked_; }
     std::string promptText() const { return options_.prompt ? field_.value() : std::string{}; }
@@ -229,6 +244,7 @@ public:
         };
         if (!validID(options.defaultActionID) || !validID(options.cancelActionID)) return false;
         options_ = std::move(options); completion_ = std::move(completion);
+        closing_ = false; openedAt_ = -1.f; closingOptions_ = {};
         session_ = std::make_shared<char>();
         suppressionChecked_ = options_.suppression && options_.suppression->checked;
         field_.blur(); field_.editor = TextEditState{}; field_.frame = {};
@@ -324,88 +340,142 @@ public:
     }
 
     void draw(const ElementContext& ctx, DrawList& out, Renderer& renderer) {
-        if (!isOpen()) return;
+        lastTime_ = ctx.time;
+        if (!isOpen() && !closing_) return;
+        float p = 1.f;
+        if (isOpen()) {
+            if (openedAt_ < 0.f) openedAt_ = ctx.time;
+            constexpr float openDuration = 0.22f;
+            float u = clampf((ctx.time - openedAt_) / openDuration, 0.f, 1.f);
+            float inv = 1.f - u;
+            p = 1.f - inv * inv * inv;
+            lastP_ = p;
+        } else {
+            constexpr float closeDuration = 0.20f;
+            float u = clampf((ctx.time - closedAt_) / closeDuration, 0.f, 1.f);
+            if (u >= 1.f) {
+                closing_ = false;
+                lastP_ = 0.f;
+                closingOptions_ = {};
+                return;
+            }
+            float inv = 1.f - u;
+            float ease = 1.f - inv * inv * inv;
+            p = closeStartP_ * (1.f - ease);
+            lastP_ = p;
+        }
+        const bool live = isOpen();
+        const AlertOptions& opts = live ? options_ : closingOptions_;
+        const bool suppChecked = live ? suppressionChecked_ : closingSuppression_;
         float margin=std::max(0.f,appearance.margin), width=std::min(appearance.width,std::max(0.f,ctx.vpW-2*margin));
         float pad=clampf(appearance.padding,0,width*.25f), contentWidth=width-2*pad;
         if (contentWidth<=0 || ctx.vpH<=2*margin) { frame_ = {}; viewport_ = {}; return; }
         float gap=std::max(0.f,appearance.gap), iconSize=std::min(appearance.iconSize,contentWidth*.2f);
         float headingWidth=std::max(1.f,contentWidth-iconSize-gap);
-        auto headline=wrap(renderer,options_.headline,appearance.headlineSize,FontWeight::Semibold,headingWidth);
-        auto message=wrap(renderer,options_.informativeText,appearance.messageSize,FontWeight::Regular,contentWidth);
-        auto suppression=options_.suppression?wrap(renderer,options_.suppression->title,appearance.messageSize,FontWeight::Regular,std::max(1.f,contentWidth-25)):std::vector<std::string>{};
+        auto headline=wrap(renderer,opts.headline,appearance.headlineSize,FontWeight::Semibold,headingWidth);
+        auto message=wrap(renderer,opts.informativeText,appearance.messageSize,FontWeight::Regular,contentWidth);
+        auto suppression=opts.suppression?wrap(renderer,opts.suppression->title,appearance.messageSize,FontWeight::Regular,std::max(1.f,contentWidth-25)):std::vector<std::string>{};
         float headingLine=appearance.headlineSize+5, messageLine=appearance.messageSize+5;
         float headingHeight=std::max(iconSize,float(headline.size())*headingLine);
         float messageHeight=float(message.size())*messageLine;
-        float suppressionHeight=options_.suppression?std::max(18.f,float(suppression.size())*messageLine):0;
-        float accessoryHeight=options_.accessory.draw?std::max(0.f,options_.accessory.height):0;
+        float suppressionHeight=opts.suppression?std::max(18.f,float(suppression.size())*messageLine):0;
+        float accessoryHeight=opts.accessory.draw?std::max(0.f,opts.accessory.height):0;
         float buttonHeight=std::max(20.f,appearance.buttonHeight), total=0;
         std::vector<float> widths;
-        for (const auto& action:options_.actions) {
+        for (const auto& action:opts.actions) {
             float w=std::min(contentWidth,std::max(76.f,renderer.measureTextWidth(action.title,13,FontWeight::Medium)+26));
             total+=w+ (widths.empty()?0:8);widths.push_back(w);
         }
         bool stacked=total>contentWidth;
         float actionsHeight=stacked?float(widths.size())*buttonHeight+float(widths.size()-1)*6:buttonHeight;
-        float natural=headingHeight+(messageHeight?gap+messageHeight:0)+(options_.prompt?gap+30:0)+
+        float natural=headingHeight+(messageHeight?gap+messageHeight:0)+(opts.prompt?gap+30:0)+
             (accessoryHeight?gap+accessoryHeight:0)+(suppressionHeight?gap+suppressionHeight:0)+gap+actionsHeight;
         float height=std::min(natural+2*pad,ctx.vpH-2*margin);
         if (height<=2*pad) { frame_ = {}; viewport_ = {}; return; }
-        frame_={(ctx.vpW-width)*.5f,(ctx.vpH-height)*.5f,width,height};viewport_=frame_.inset(pad);
-        maxScroll_=std::max(0.f,natural-viewport_.h);scroll_=clampf(scroll_,0,maxScroll_);
-        auto theme=themeFor(ctx);Vec4 clip{viewport_.x,viewport_.y,viewport_.w,viewport_.h};
-        Rect ringBounds=viewport_.inset(-std::min(3.f,pad));
+        const float targetY = std::round((ctx.vpH - height) * .5f);
+        Rect drawFrame{std::round((ctx.vpW - width) * .5f), std::round(targetY - 18.f * (1.f - p)), width, height};
+        if (live) { frame_ = drawFrame; viewport_ = frame_.inset(pad); }
+        Rect drawViewport = drawFrame.inset(pad);
+        maxScroll_=std::max(0.f,natural-drawViewport.h);scroll_=clampf(scroll_,0,maxScroll_);
+        auto theme=themeFor(ctx);Vec4 clip{drawViewport.x,drawViewport.y,drawViewport.w,drawViewport.h};
+        Rect ringBounds=drawViewport.inset(-std::min(3.f,pad));
         Vec4 controlClip{ringBounds.x,ringBounds.y,ringBounds.w,ringBounds.h};
         DrawList::ScopedOverlayGroup alertScope(out, DrawList::OverlayLayer::Alert);
         if (appearance.dimOpacity>0) {
-            out.uiOverlayRects.push_back(makeRectCmd(ctx,{0,0,ctx.vpW,ctx.vpH},0,Vec4::hex(0,clampf(appearance.dimOpacity,0,1))));
+            const float effDim = clampf(appearance.dimOpacity + (ctx.darkMode ? 0.14f : 0.f), 0.f, 1.f) * p;
+            out.uiOverlayRects.push_back(makeRectCmd(ctx,{0,0,ctx.vpW,ctx.vpH},0,Vec4::hex(0,effDim)));
         }
-        drawFloatingPanel(ctx,out,frame_,appearance.surface);
-        float x=viewport_.x,y=viewport_.y-scroll_;
-        std::string symbol=options_.icon.empty()?(options_.severity==AlertSeverity::Informational?"sf:info.circle":"sf:exclamationmark.triangle"):options_.icon;
-        Vec4 iconColor=appearance.iconColor.value_or(options_.severity==AlertSeverity::Critical?Vec4::hex(0xe34f43):options_.severity==AlertSeverity::Warning?Vec4::hex(0xd38f17):theme.accentBlue);
-        if (options_.iconImage) {
+        const size_t glassStart = out.glassOverlay.size();
+        const size_t rectStart = out.uiOverlayRects.size();
+        const size_t textStart = out.texts.size();
+        const size_t imageStart = out.images.size();
+        drawFloatingPanel(ctx,out,drawFrame,appearance.surface);
+        float x=drawViewport.x,y=drawViewport.y-scroll_;
+        std::string symbol=opts.icon.empty()?(opts.severity==AlertSeverity::Informational?"sf:info.circle":"sf:exclamationmark.triangle"):opts.icon;
+        Vec4 iconColor=appearance.iconColor.value_or(opts.severity==AlertSeverity::Critical?Vec4::hex(0xe34f43):opts.severity==AlertSeverity::Warning?Vec4::hex(0xd38f17):theme.accentBlue);
+        if (opts.iconImage) {
             ImageStyle style; style.layer=ImageLayer::Overlay; style.clipRect=clip;
-            out.drawImage(options_.iconImage,{x,y,iconSize,iconSize},style);
+            out.drawImage(opts.iconImage,{x,y,iconSize,iconSize},style);
         } else putTextCmd(ctx,out,symbol,x+iconSize*.5f,y+iconSize*.5f,iconSize,FontWeight::Regular,iconColor,1,2,clip);
         for(size_t i=0;i<headline.size();++i)
             putTextCmd(ctx,out,headline[i],x+iconSize+gap,y+(float(i)+.5f)*headingLine,appearance.headlineSize,FontWeight::Semibold,appearance.headlineColor.value_or(theme.textPrimary),0,2,clip);
         y+=headingHeight;
         if(messageHeight){ y+=gap;for(const auto& line:message){putTextCmd(ctx,out,line,x,y+messageLine*.5f,appearance.messageSize,FontWeight::Regular,appearance.messageColor.value_or(theme.textPrimary),0,2,clip);y+=messageLine;} }
-        promptRect_=suppressionRect_=accessoryRect_={};
-        if(options_.prompt){
-            y+=gap;promptRect_={x,y,contentWidth,30};field_.frame=promptRect_;
-            if(pendingFocus_){field_.focus();if(options_.prompt->selectOnOpen)field_.editor.selectAll(ctx.time);pendingFocus_=false;}
-            if(intersects(promptRect_,viewport_))paintClipped(out,viewport_,[&]{field_.draw(ctx,out,renderer);});
+        if (live) promptRect_=suppressionRect_=accessoryRect_={};
+        if(opts.prompt){
+            y+=gap; Rect pr{x,y,contentWidth,30};
+            if (live) {
+                promptRect_ = pr; field_.frame = promptRect_;
+                if(pendingFocus_){field_.focus();if(opts.prompt->selectOnOpen)field_.editor.selectAll(ctx.time);pendingFocus_=false;}
+                if(intersects(promptRect_,drawViewport))paintClipped(out,drawViewport,[&]{field_.draw(ctx,out,renderer);});
+            }
             y+=30;
         }
-        if(accessoryHeight){
+        if(accessoryHeight && live){
             y+=gap;accessoryRect_={x,y,contentWidth,accessoryHeight};
-            if(intersects(accessoryRect_,viewport_)){
-                auto draw=options_.accessory.draw; auto frame=accessoryRect_; std::weak_ptr<char> session=session_;
-                paintClipped(out,viewport_,[&]{draw(ctx,out,frame,{});});
+            if(intersects(accessoryRect_,drawViewport)){
+                auto draw=opts.accessory.draw; auto frame=accessoryRect_; std::weak_ptr<char> session=session_;
+                paintClipped(out,drawViewport,[&]{draw(ctx,out,frame,{});});
                 if(session.expired())return;
             }
             y+=accessoryHeight;
         }
-        if(options_.suppression){
-            y+=gap;suppressionRect_={x,y,contentWidth,suppressionHeight};ControlState state;
-            state.focused=ctx.windowActive&&focused_==suppressionTarget;state.pressed=pressed_==suppressionTarget&&suppressionRect_.contains(ctx.mouse);
-            drawCheckbox(ctx,out,theme,x,y+(messageLine-16)*.5f,suppressionChecked_,suppression.empty()?std::string{}:suppression.front(),controlClip,nullptr,state,false,true);
+        if(opts.suppression){
+            y+=gap; Rect sr{x,y,contentWidth,suppressionHeight};
+            if (live) suppressionRect_ = sr;
+            ControlState state;
+            state.focused=live && ctx.windowActive&&focused_==suppressionTarget;state.pressed=live && pressed_==suppressionTarget&&sr.contains(ctx.mouse);
+            drawCheckbox(ctx,out,theme,x,y+(messageLine-16)*.5f,suppChecked,suppression.empty()?std::string{}:suppression.front(),controlClip,nullptr,state,false,true);
             for(size_t i=1;i<suppression.size();++i)putTextCmd(ctx,out,suppression[i],x+24,y+(float(i)+.5f)*messageLine,appearance.messageSize,FontWeight::Regular,theme.textPrimary,0,2,clip);
             y+=suppressionHeight;
         }
-        y+=gap;buttons_.clear();float right=viewport_.right();
+        y+=gap; if (live) buttons_.clear(); float right=drawViewport.right();
         for(size_t i=0;i<widths.size();++i){
             Rect r=stacked?Rect{x,y+float(i)*(buttonHeight+6),contentWidth,buttonHeight}:Rect{right-widths[i],y,widths[i],buttonHeight};
-            if(!stacked)right=r.x-8;buttons_.push_back(r);
-            if(!intersects(r,viewport_))continue;
-            const auto& action=options_.actions[i];ControlState state;
-            state.enabled=action.enabled;state.hovered=ctx.windowActive&&r.contains(ctx.mouse);state.pressed=pressed_==int(i)&&state.hovered;state.focused=ctx.windowActive&&focused_==int(i);
-            bool destructive=action.role==AlertActionRole::Destructive, primary=int(i)==defaultIndex();
+            if(!stacked)right=r.x-8; if (live) buttons_.push_back(r);
+            if(!intersects(r,drawViewport))continue;
+            const auto& action=opts.actions[i];ControlState state;
+            state.enabled=action.enabled;state.hovered=live && ctx.windowActive&&r.contains(ctx.mouse);state.pressed=live && pressed_==int(i)&&state.hovered;state.focused=live && ctx.windowActive&&focused_==int(i);
+            bool destructive=action.role==AlertActionRole::Destructive, primary=live ? (int(i)==defaultIndex()) : (action.role==AlertActionRole::Default);
             Vec4 bg=destructive?appearance.destructiveColor.value_or(Vec4::hex(0xd9483e)):primary?theme.accentBlue:theme.borderedIdle;
             if(state.pressed)bg=destructive?lerp4(bg,Vec4::hex(0),.14f):primary?theme.accentBlueClicked:theme.borderedClicked;
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);
+        }
+        if (p < 0.999f) {
+            for (size_t i = glassStart; i < out.glassOverlay.size(); ++i) {
+                auto& g = out.glassOverlay[i];
+                g.transparency = clampf(1.f - (1.f - g.transparency) * p, 0.f, 1.f);
+                g.shadowAlpha *= p;
+            }
+            for (size_t i = rectStart; i < out.uiOverlayRects.size(); ++i) {
+                auto& r = out.uiOverlayRects[i];
+                r.fillColor.w *= p;
+                r.borderColor.w *= p;
+                r.shadowColor.w *= p;
+            }
+            for (size_t i = textStart; i < out.texts.size(); ++i) out.texts[i].color.w *= p;
+            for (size_t i = imageStart; i < out.images.size(); ++i) out.images[i].style.opacity *= p;
         }
     }
 };

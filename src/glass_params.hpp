@@ -52,9 +52,9 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimSpreadRad       = 2.15f;
             p.bleedAmount        = 0.0f;
             p.dispersion         = 0.0f;
-            p.shadowOffsetY      = 4.0f;
-            p.shadowBlur         = 14.0f;
-            p.shadowAlpha        = darkMode ? 0.20f : 0.06f;
+            p.shadowOffsetY      = 3.0f;
+            p.shadowBlur         = 12.0f;
+            p.shadowAlpha        = darkMode ? 0.16f : 0.045f;
             p.fillColor          = darkMode ? Vec4::rgba(0.16f, 0.18f, 0.22f, 0.16f)
                                             : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.18f);
             break;
@@ -73,9 +73,9 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimSpreadRad       = 1.60f;
             p.bleedAmount        = 0.0f;
             p.dispersion         = 0.0f;
-            p.shadowOffsetY      = 4.0f;
-            p.shadowBlur         = 14.0f;
-            p.shadowAlpha        = darkMode ? 0.18f : 0.06f;
+            p.shadowOffsetY      = 3.0f;
+            p.shadowBlur         = 12.0f;
+            p.shadowAlpha        = darkMode ? 0.15f : 0.045f;
             p.fillColor          = darkMode ? Vec4::rgba(0.0f, 0.0f, 0.0f, 0.06f)
                                             : Vec4::rgba(1.0f, 1.0f, 1.0f, 0.03f);
             break;
@@ -101,8 +101,8 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.bleedAmount        = 0.10f;
             p.dispersion         = 0.0f;
             p.shadowOffsetY      = 5.0f;
-            p.shadowBlur         = 20.0f;
-            p.shadowAlpha        = darkMode ? 0.26f : 0.12f;
+            p.shadowBlur         = 18.0f;
+            p.shadowAlpha        = darkMode ? 0.24f : 0.095f;
             p.fillColor          = darkMode ? Vec4::rgba(0.15f, 0.15f, 0.17f, 0.48f)
                                             : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.48f);
             break;
@@ -120,9 +120,9 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimSpreadRad       = 2.15f;
             p.bleedAmount        = 0.12f;
             p.dispersion         = 0.70f;
-            p.shadowOffsetY      = 6.0f;
-            p.shadowBlur         = 20.0f;
-            p.shadowAlpha        = darkMode ? 0.26f : 0.10f;
+            p.shadowOffsetY      = 5.0f;
+            p.shadowBlur         = 16.0f;
+            p.shadowAlpha        = darkMode ? 0.22f : 0.08f;
             p.fillColor          = darkMode ? Vec4::rgba(0.14f, 0.14f, 0.16f, 0.36f)
                                             : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.34f);
             break;
@@ -161,9 +161,9 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimSpreadRad       = 2.0943951f;
             p.bleedAmount        = darkMode ? 0.74f : 0.14f;
             p.dispersion         = 0.0f;
-            p.shadowOffsetY      = darkMode ? 2.0f : 1.0f;
-            p.shadowBlur         = darkMode ? 7.0f : 5.0f;
-            p.shadowAlpha        = darkMode ? 0.08f : 0.025f;
+            p.shadowOffsetY      = darkMode ? 1.5f : 1.0f;
+            p.shadowBlur         = darkMode ? 5.0f : 4.0f;
+            p.shadowAlpha        = darkMode ? 0.06f : 0.02f;
             p.fillColor          = darkMode ? Vec4::rgba(0.20f, 0.20f, 0.24f, 0.28f)
                                             : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.22f);
             break;
@@ -182,8 +182,8 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.bleedAmount        = 0.0f;
             p.dispersion         = 0.0f;
             p.shadowOffsetY      = 1.0f;
-            p.shadowBlur         = 4.0f;
-            p.shadowAlpha        = darkMode ? 0.14f : 0.04f;
+            p.shadowBlur         = 3.0f;
+            p.shadowAlpha        = darkMode ? 0.10f : 0.025f;
             p.fillColor          = darkMode ? Vec4::rgba(0.18f, 0.18f, 0.19f, 0.78f)
                                             : Vec4::rgba(0.95f, 0.95f, 0.96f, 0.82f);
             break;

@@ -271,10 +271,11 @@ inline void drawToolbarBadge(const ElementContext &c, DrawList &out, Vec2 pt, co
 
 inline void drawFloatingPanel(const ElementContext &c, DrawList &out, Rect box,
                               const GlassStyleOverride &panelStyle = {}) {
-    auto cmd = makeGlassCmd(c, box, 26.f, panelStyle.variant.value_or(GlassVariant::Menu));
-    cmd.shadowOffsetY = 8.f;
-    cmd.shadowBlur = 26.f;
-    cmd.shadowAlpha = (c.darkMode ? 0.26f : 0.14f) * c.optShadow;
+    auto cmd = makeGlassCmd(c, box, 24.f, panelStyle.variant.value_or(GlassVariant::Menu));
+    cmd.menuSurface = 1u;
+    cmd.shadowOffsetY = 6.f;
+    cmd.shadowBlur = 18.f;
+    cmd.shadowAlpha = (c.darkMode ? 0.24f : 0.095f) * c.optShadow;
     if (!c.darkMode) cmd.fillColor = Vec4::hex(0xfefefe, .88f);
     applyGlassOverride(cmd, panelStyle);
     out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
