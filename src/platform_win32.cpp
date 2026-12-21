@@ -142,6 +142,9 @@ struct Win32Host {
     double zoomDistance = 0;
     POINT panPoint{};
     bool momentum = false;
+    bool wheelGesture = false;
+    InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
+    std::chrono::steady_clock::time_point wheelDeadline{};
     std::optional<QueuedFileDialog> queuedDialog;
     IFileDialog* activeDialog = nullptr;
     struct Win32AuthJob {
@@ -215,6 +218,15 @@ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
         host.cornerRegionHeight = previousHeight;
         host.cornerRegionRadius = previousRadius;
     }
+}
+
+static void finishWheelGesture(Win32Host& host, ScrollPhase phase = ScrollPhase::Ended) {
+    if (!host.wheelGesture) return;
+    host.wheelGesture = false;
+    auto end = host.lastWheelEvent;
+    end.phase = phase;
+    end.dx = end.dy = end.magnification = 0;
+    if (host.app) host.app->onInput(end);
 }
 
 static bool setWin32WindowFullscreen(Win32Host& host, bool enable) {
@@ -850,6 +862,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             host->app->onInput(InputEvent::signal(InputEvent::FocusGained));
             return 0;
         case WM_KILLFOCUS:
+            finishWheelGesture(*host, ScrollPhase::Cancelled);
             host->altDownSolo = false;
             host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
             cancelCapture(*host, hwnd);
@@ -958,6 +971,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_GESTURE: {
+            finishWheelGesture(*host);
             GESTUREINFO info{};
             info.cbSize = sizeof(info);
             auto handle = reinterpret_cast<HGESTUREINFO>(lp);
@@ -1011,10 +1025,35 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ie.x = (float)pt.x / host->scale;
             ie.y = (float)pt.y / host->scale;
             fillMods(ie);
-            ie.precise = delta % WHEEL_DELTA != 0;
-            float distance = float(delta) / WHEEL_DELTA * 48.0f;
+            INPUT_MESSAGE_SOURCE source{};
+            const bool touchpad = GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_TOUCHPAD;
+            ie.precise = touchpad || delta % WHEEL_DELTA != 0 || (ie.ctrl && msg == WM_MOUSEWHEEL);
+            // InputEvent uses logical pixels for precise scrolling and wheel
+            // steps for discrete scrolling. The browser scales steps itself.
+            const float steps = float(delta) / WHEEL_DELTA;
+            const float distance = ie.precise ? steps * 40.0f : steps;
             if (msg == WM_MOUSEHWHEEL) ie.dx = -distance;
             else ie.dy = distance;
+            if (ie.precise && ie.ctrl && msg == WM_MOUSEWHEEL) {
+                ie.type = InputEvent::Magnify;
+                ie.magnification = steps * .10f;
+                ie.dx = ie.dy = 0.f;
+            }
+            if (ie.precise) {
+                if (host->wheelGesture && host->lastWheelEvent.type != ie.type) finishWheelGesture(*host);
+                if (!host->wheelGesture) {
+                    auto begin = ie;
+                    begin.phase = ScrollPhase::Began;
+                    begin.dx = begin.dy = begin.magnification = 0.f;
+                    host->wheelGesture = true;
+                    host->app->onInput(begin);
+                }
+                ie.phase = ScrollPhase::Changed;
+                host->lastWheelEvent = ie;
+                host->wheelDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            } else {
+                finishWheelGesture(*host);
+            }
             host->app->onInput(ie);
             return 0;
         }
@@ -2316,6 +2355,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             float dt = std::chrono::duration<float>(now - lastTime).count();
             lastTime = now;
             detail::WindowAccess::FrameScope frameScope(&app);
+            if (host.wheelGesture && now >= host.wheelDeadline) finishWheelGesture(host);
             stepResizeAnimation(host, now);
             stepAlphaAnimation(host, now);
             syncWin32MenuBar(host, host.menuRevealRevision);
