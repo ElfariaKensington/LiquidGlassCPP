@@ -225,7 +225,8 @@ struct MetalRenderer::Impl {
     id<MTLTexture> midSceneTex = nil;
     id<MTLTexture> chromeSceneTex = nil;
     struct BlurTargets {
-        id<MTLTexture> halfA, halfB, quarterA, quarterB, eighthA, eighthB, sixteenthA, sixteenthB;
+        id<MTLTexture> halfA, halfB, quarterA, quarterB, eighthA, eighthB, sixteenthA, sixteenthB,
+            thirtySecondA, thirtySecondB;
     };
     BlurTargets sceneBlur{}, popupBlur{};
     id<MTLTexture> popupSource = nil;
@@ -256,7 +257,8 @@ struct MetalRenderer::Impl {
         return {makeTexture(w / 2, h / 2),   makeTexture(w / 2, h / 2),
                 makeTexture(w / 4, h / 4),   makeTexture(w / 4, h / 4),
                 makeTexture(w / 8, h / 8),   makeTexture(w / 8, h / 8),
-                makeTexture(w / 16, h / 16), makeTexture(w / 16, h / 16)};
+                makeTexture(w / 16, h / 16), makeTexture(w / 16, h / 16),
+                makeTexture(w / 32, h / 32), makeTexture(w / 32, h / 32)};
     }
 
     void rebuildTargets(int pw, int ph) {
@@ -446,7 +448,8 @@ struct MetalRenderer::Impl {
 
     void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex, const BlurTargets& blur) {
         const auto& [blurHalfA, blurHalfB, blurQuarterA, blurQuarterB,
-                     blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB] = blur;
+                     blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB,
+                     blur32A, blur32B] = blur;
         auto encodePass = [&](id<MTLTexture> dst, id<MTLTexture> src, id<MTLRenderPipelineState> pipe, float offset) {
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = dst;
@@ -461,17 +464,21 @@ struct MetalRenderer::Impl {
             [enc endEncoding];
         };
 
-        // 1. Half-res blur (~6pt radius: Regular-Small toolbar pills & Clear)
+        // 1. Half-res blur (~3pt radius: Regular-Small toolbar pills & Clear)
         encodePass(blurHalfA, sourceTex, pipeKawaseDown, 1.5f);
         encodePass(blurHalfB, blurHalfA, pipeKawaseUp,   1.5f);
 
-        // 2. Deep 4-level Kawase pyramid (~28-30pt radius: Regular-Large, Menus, Sidebar)
+        // 2. Deep 5-level Kawase pyramid (~36-40pt silky Gaussian radius at 2x Retina:
+        //    macOS 27 NSGlassEffectView popovers, menus, panels, sidebars)
         encodePass(blurQuarterA,   blurHalfB,      pipeKawaseDown, 1.8f);
         encodePass(blurEighthA,    blurQuarterA,   pipeKawaseDown, 2.0f);
         encodePass(blurSixteenthA, blurEighthA,    pipeKawaseDown, 2.0f);
-        encodePass(blurSixteenthB, blurSixteenthA, pipeKawaseUp,   2.0f);
+        encodePass(blur32A,        blurSixteenthA, pipeKawaseDown, 2.0f);
+        encodePass(blur32B,        blur32A,        pipeKawaseUp,   2.0f);
+        encodePass(blur32A,        blur32B,        pipeKawaseUp,   2.2f);
+        encodePass(blurSixteenthB, blur32A,        pipeKawaseUp,   2.2f);
         encodePass(blurEighthB,    blurSixteenthB, pipeKawaseUp,   2.0f);
-        encodePass(blurQuarterB,   blurEighthB,    pipeKawaseUp,   2.0f);
+        encodePass(blurQuarterB,   blurEighthB,    pipeKawaseUp,   1.8f);
     }
 
     void encodeTexts(id<MTLRenderCommandEncoder> enc,

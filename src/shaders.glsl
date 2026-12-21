@@ -626,7 +626,7 @@ void main() {
     float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     vec2 dispUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
 
-    float rimBlurFloor = (cmd.blurMix > 0.75) ? 0.88 : 0.32;
+    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
     vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur);
@@ -637,7 +637,8 @@ void main() {
     vec3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (14.0 / viewport), 0.42);
+        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
+        outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (14.0 / viewport), bleedBlur);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
     }

@@ -87,23 +87,23 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             break;
 
         case GlassVariant::Menu:
-            // Silky translucent Liquid Glass: lets blurred page colors glow softly through
-            // with crisp optical specular rim and smooth elevation shadow.
+            // Silky translucent Liquid Glass matched to macOS 27 NSGlassEffectView:
+            // 100% deep Gaussian blur (zero sharp ghosting), smooth frosted lift, crisp rim.
             p.refractionAmount   = 22.0f;
             p.refractionHeight   = 11.0f;
-            p.blurMix            = 0.94f;
-            p.saturation         = darkMode ? 1.42f : 1.24f;
-            p.faceWhite          = darkMode ? 0.96f : 1.00f;
-            p.faceBlack          = darkMode ? 0.03f : 0.16f;
-            p.maxLuma            = darkMode ? 0.48f : 0.99f;
-            p.rimHighlightAmount = darkMode ? 0.58f : 0.76f;
+            p.blurMix            = 1.00f;
+            p.saturation         = darkMode ? 1.24f : 1.24f;
+            p.faceWhite          = darkMode ? 0.78f : 1.00f;
+            p.faceBlack          = darkMode ? 0.22f : 0.18f;
+            p.maxLuma            = darkMode ? 0.44f : 0.99f;
+            p.rimHighlightAmount = darkMode ? 0.68f : 0.78f;
             p.rimSpreadRad       = 2.0943951f;
-            p.bleedAmount        = darkMode ? 0.16f : 0.14f;
+            p.bleedAmount        = darkMode ? 0.14f : 0.14f;
             p.dispersion         = 0.0f;
-            p.shadowOffsetY      = 6.0f;
-            p.shadowBlur         = 18.0f;
-            p.shadowAlpha        = darkMode ? 0.24f : 0.095f;
-            p.fillColor          = darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
+            p.shadowOffsetY      = 8.0f;
+            p.shadowBlur         = 24.0f;
+            p.shadowAlpha        = darkMode ? 0.30f : 0.11f;
+            p.fillColor          = darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
                                             : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
             break;
 
