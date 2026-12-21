@@ -50,7 +50,7 @@ using AlertCompletion = std::function<void(AlertResult)>;
 struct AlertAppearance {
     float width = 420, margin = 16, padding = 24, gap = 14;
     float headlineSize = 16, messageSize = 13, iconSize = 27, buttonHeight = 30;
-    float dimOpacity = .20f;
+    float dimOpacity = .36f;
     GlassStyleOverride surface;
     std::optional<Vec4> headlineColor, messageColor, iconColor, destructiveColor;
 };

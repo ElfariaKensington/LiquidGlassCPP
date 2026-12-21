@@ -33,8 +33,13 @@ struct GridLayout {
 // The host owns the content and can veto dismissal while validation is pending.
 class ModalSheet {
     bool visible_ = false;
+    bool closing_ = false;
     Rect frame_{};
     float openedAt_ = -1.f;
+    float closedAt_ = -1.f;
+    float closeStartP_ = 1.f;
+    float lastP_ = 0.f;
+    float lastTime_ = 0.f;
 public:
     Vec2 size{420,280};
     float margin = 16;
@@ -47,16 +52,22 @@ public:
     std::function<void()> onDismiss;
 
     bool isOpen() const { return visible_; }
+    bool isRendered() const { return visible_ || closing_; }
     Rect frame() const { return frame_; }
     void open() {
-        if (!visible_) openedAt_ = -1.f;
+        if (!visible_) {
+            openedAt_ = -1.f;
+            closing_ = false;
+        }
         visible_ = true;
     }
     bool dismiss() {
         if (!visible_ || (shouldDismiss && !shouldDismiss())) return false;
         visible_ = false;
+        closing_ = true;
+        closeStartP_ = std::max(0.05f, lastP_);
+        closedAt_ = lastTime_;
         openedAt_ = -1.f;
-        frame_ = {};
         if (auto notify = onDismiss) notify();
         return true;
     }
@@ -71,27 +82,67 @@ public:
         return !lifecycle;
     }
     void draw(const ElementContext& ctx, DrawList& out) {
-        if (!visible_) return;
+        lastTime_ = ctx.time;
+        if (!visible_ && !closing_) return;
         float pad = std::max(0.f,margin);
         float w = clampf(size.x,0,std::max(0.f,ctx.vpW-2*pad));
         float h = clampf(size.y,0,std::max(0.f,ctx.vpH-2*pad));
-        if (w<=0 || h<=0) return;
-        if (openedAt_ < 0.f) openedAt_ = ctx.time;
-        constexpr float duration = 0.24f;
-        float u = clampf((ctx.time - openedAt_) / duration, 0.f, 1.f);
-        float inv = 1.f - u;
-        float p = 1.f - inv * inv * inv;
+        if (w<=0 || h<=0) { closing_ = false; return; }
+        float p = 1.f;
+        if (visible_) {
+            if (openedAt_ < 0.f) openedAt_ = ctx.time;
+            constexpr float openDuration = 0.24f;
+            float u = clampf((ctx.time - openedAt_) / openDuration, 0.f, 1.f);
+            float inv = 1.f - u;
+            p = 1.f - inv * inv * inv;
+            lastP_ = p;
+        } else {
+            constexpr float closeDuration = 0.18f;
+            float u = clampf((ctx.time - closedAt_) / closeDuration, 0.f, 1.f);
+            if (u >= 1.f) {
+                closing_ = false;
+                lastP_ = 0.f;
+                frame_ = {};
+                return;
+            }
+            float ease = 1.f - (1.f - u) * (1.f - u);
+            p = closeStartP_ * (1.f - ease);
+            lastP_ = p;
+        }
         const float targetY = std::max(pad, std::round((ctx.vpH - h) * 0.42f));
         const float y = std::round(targetY - 22.f * (1.f - p));
         frame_ = {std::round((ctx.vpW - w) * .5f), y, w, h};
         DrawList::ScopedOverlayGroup sheetScope(out, DrawList::OverlayLayer::Panel);
         if (dimBackdrop) {
-            const float scrimAlpha = (ctx.darkMode ? 0.36f : 0.24f) * p;
+            const float scrimAlpha = (ctx.darkMode ? 0.44f : 0.36f) * p;
             out.uiOverlayRects.push_back(makeRectCmd(ctx, {0.f, 0.f, ctx.vpW, ctx.vpH}, 0.f,
                                                      Vec4::rgba(0.f, 0.f, 0.f, scrimAlpha)));
         }
+        const size_t glassStart = out.glassOverlay.size();
+        const size_t rectStart = out.uiOverlayRects.size();
+        const size_t textStart = out.texts.size();
+        const size_t imageStart = out.images.size();
         drawFloatingPanel(ctx,out,frame_,style);
         if (content) content(ctx,out,frame_,{});
+        if (p < 0.999f) {
+            for (size_t i = glassStart; i < out.glassOverlay.size(); ++i) {
+                auto& g = out.glassOverlay[i];
+                g.transparency = clampf(1.f - (1.f - g.transparency) * p, 0.f, 1.f);
+                g.shadowAlpha *= p;
+            }
+            for (size_t i = rectStart; i < out.uiOverlayRects.size(); ++i) {
+                auto& r = out.uiOverlayRects[i];
+                r.fillColor.w *= p;
+                r.borderColor.w *= p;
+                r.shadowColor.w *= p;
+            }
+            for (size_t i = textStart; i < out.texts.size(); ++i) {
+                out.texts[i].color.w *= p;
+            }
+            for (size_t i = imageStart; i < out.images.size(); ++i) {
+                out.images[i].style.opacity *= p;
+            }
+        }
     }
 };
 } // namespace lg

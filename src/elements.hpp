@@ -991,7 +991,7 @@ public:
         // Standard primary editing shortcuts (Cmd on macOS, Ctrl or Cmd on Windows/Linux)
 #if defined(__APPLE__)
         const bool primaryMod = ev.cmd && !ev.ctrl;
-        const bool wordMod    = ev.alt;
+        const bool wordMod    = ev.alt || ev.ctrl;
         const bool lineMod    = ev.cmd;
 #else
         const bool primaryMod = (ev.ctrl || ev.cmd) && !ev.alt;
@@ -1070,7 +1070,8 @@ public:
                 replaceRange(low == 'u' ? 0 : prevWord(caret), caret, {}, nowTime);
                 return TextEditAction::Handled;
             }
-            if (low == 'h' || low == 'd') {
+            if (low == 'h' || low == 'd' ||
+                ev.keyCode == KeyCode::Backspace || ev.keyCode == KeyCode::ForwardDelete) {
                 // Fall through to backspace / forward delete below
             } else {
                 return TextEditAction::None;
@@ -1269,17 +1270,22 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
         auto variant = cfg ? cfg->glass.variant.value_or(GlassVariant::ControlPill) : GlassVariant::ControlPill;
         // Keep the focused outline, text and selection aligned with the input surface.
         if (cfg) effScale = 1.f;
-        auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, cfg ? 0 : fa, effScale);
+        const float glassFocus = (cfg && !cfg->showFocusRing) ? 0.f : (cfg ? 0.f : fa);
+        auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, glassFocus, effScale);
         if (!cfg || !cfg->glass.variant) {
             g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
             g.refractionHeight = std::min(7.5f, cr * .65f) * ctx.optBevel;
             g.blurMix = clampf(.46f * ctx.optBlur, 0.f, 1.f);
             g.rimHighlightAmount = (ctx.darkMode ? .46f : .68f) * ctx.optRim;
-            g.shadowOffsetY = 2.f;
-            g.shadowBlur = 9.f;
-            g.shadowAlpha = (ctx.darkMode ? .26f : .07f) * ctx.optShadow;
+            g.shadowOffsetY = 0.f;
+            g.shadowBlur = 0.f;
+            g.shadowAlpha = 0.f;
             g.fillColor = ctx.darkMode ? Vec4::rgba(.18f, .19f, .22f, lerpf(.46f, .62f, fa))
                                        : Vec4::rgba(1.f, 1.f, 1.f, lerpf(.62f, .84f, fa));
+        } else {
+            g.shadowOffsetY = 0.f;
+            g.shadowBlur = 0.f;
+            g.shadowAlpha = 0.f;
         }
         if (cfg) {
             if (cfg->fillColor) g.fillColor = *cfg->fillColor;
@@ -1293,6 +1299,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
     int tier = overlay ? 2 : 1;
 
     // Subtle crisp hairline frame (transitions smoothly to inner Apple Blue focus accent)
+    const float ringFa = (cfg && !cfg->showFocusRing) ? 0.f : fa;
     Vec4 idleBorder = ctx.darkMode ? Vec4::rgba(1.0f, 1.0f, 1.0f, lerpf(0.11f, 0.18f, effHover))
                                    : Vec4::rgba(0.0f, 0.0f, 0.0f, lerpf(0.09f, 0.15f, effHover));
     Vec4 focusBorder = Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.58f);
@@ -1302,9 +1309,15 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
         if (!cfg->useGlassSurface) fill = cfg->fillColor.value_or(tc.fieldBg);
         idleBorder = cfg->borderColor.value_or(idleBorder);
         focusBorder = cfg->focusBorderColor.value_or(focusBorder);
-        width = std::max(0.f, lerpf(cfg->borderWidth, cfg->focusBorderWidth, fa));
+        width = std::max(0.f, lerpf(cfg->borderWidth, cfg->focusBorderWidth, ringFa));
     }
-    dstRects.push_back(makeRectCmd(ctx, r, cr, fill, lerp4(idleBorder, focusBorder, fa), width,
+    if (cfg && cfg->showFocusRing && cfg->focusHaloWidth > 0.f && ringFa > 0.01f) {
+        Vec4 halo = cfg->focusHaloColor.value_or(Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.28f));
+        halo.w *= ringFa;
+        float hw = cfg->focusHaloWidth;
+        dstRects.push_back(makeRectCmd(ctx, r.inset(-hw), cr + hw, {}, halo, hw, {}, 0.0f, 0.0f, clip));
+    }
+    dstRects.push_back(makeRectCmd(ctx, r, cr, fill, lerp4(idleBorder, focusBorder, ringFa), width,
                                    {}, 0.0f, 0.0f, clip));
 
     float leading = cfg ? std::max(0.f, cfg->leadingInset) : 0.f;
@@ -1473,9 +1486,9 @@ inline Rect computePopUpMenuRect(const Rect& popBtn, int itemCount, int selected
 // Keep explicit global overrides and scale the footprint with the reveal.
 inline void applyMenuShadow(const ElementContext& ctx, GlassCmdGPU& cmd, float scale = 1.f) {
     const auto* style = ctx.custom ? &ctx.custom->globalGlass : nullptr;
-    if (!style || !style->shadowAlpha) cmd.shadowAlpha *= .92f;
-    if (!style || !style->shadowBlur) cmd.shadowBlur = 32.f;
-    if (!style || !style->shadowOffsetY) cmd.shadowOffsetY = 10.f;
+    if (!style || !style->shadowAlpha) cmd.shadowAlpha *= .62f;
+    if (!style || !style->shadowBlur) cmd.shadowBlur = 22.f;
+    if (!style || !style->shadowOffsetY) cmd.shadowOffsetY = 5.f;
     cmd.shadowBlur *= scale;
     cmd.shadowOffsetY *= scale;
 }

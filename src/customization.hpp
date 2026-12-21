@@ -491,6 +491,7 @@ struct SwitchConfig {
     std::optional<Vec4> onTrackColor;
     std::optional<Vec4> offTrackColor;
     std::optional<Vec4> knobColor;
+    bool showOnOffLabels = false;
     GlassStyleOverride lensGlass;
     SpringConfig spring;
 };
@@ -538,6 +539,9 @@ struct TextFieldConfig {
     std::optional<Vec4> caretColor;
     float borderWidth      = 1.0f;
     float focusBorderWidth = 2.0f;
+    bool  showFocusRing    = true;
+    float focusHaloWidth   = 0.0f;
+    std::optional<Vec4> focusHaloColor;
     bool  useGlassSurface  = false;
     GlassStyleOverride glass;
     std::optional<Vec4> selectionColor{};

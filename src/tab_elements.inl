@@ -308,6 +308,7 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     tab.shadowAlpha = (dark ? .08f : .011f) * c.optShadow;
     tab.shadowOffsetY = 3;
     tab.shadowBlur = 6;
+    tab.hdrPressShine = 0.0f;
     if (lifted) {
         tab.shadowAlpha *= 3;
         tab.shadowBlur = 7;
