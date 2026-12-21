@@ -248,11 +248,38 @@ static void preferenceSymbols() {
     sficons::rasterizeSymbol("unknown",19,2,generic,w,h);
     const char* symbols[]={"gearshape","square.on.square","rectangle.and.pencil.and.ellipsis",
         "magnifyingglass","lock","hand.raised","sparkles","globe","puzzlepiece.extension",
-        "gearshape.2","wrench.and.screwdriver"};
+        "gearshape.2","wrench.and.screwdriver","shield.lefthalf.filled"};
     for (auto symbol : symbols) {
         sficons::rasterizeSymbol(symbol,19,2,alpha,w,h);
         assert(alpha!=generic && *std::max_element(alpha.begin(),alpha.end())>180);
     }
 }
 
-int main() { toolbarBackdrop(); toolbarModel(); preferenceToolbar(); preferenceSymbols(); }
+static void toolbarSymbolInkMetrics() {
+    constexpr float pointSize = 16.f;
+    constexpr float scale = 2.f;
+    struct Expected { const char* symbol; float width, height; };
+    const Expected symbols[] = {{"sidebar.left", 1.156f, .906f},
+        {"chevron.down", .844f, .469f}, {"shield.lefthalf.filled", .813f, .969f},
+        {"square.and.arrow.up", .875f, 1.094f}, {"arrow.down.circle", 1.f, 1.f}};
+    for (const auto& expected : symbols) {
+        std::vector<uint8_t> alpha;
+        int width = 0, height = 0;
+        sficons::rasterizeSymbol(expected.symbol, pointSize, scale, alpha, width, height, true);
+        int left = width, right = -1, top = height, bottom = -1;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                if (alpha[static_cast<size_t>(y) * width + x] < 128) continue;
+                left = std::min(left, x); right = std::max(right, x);
+                top = std::min(top, y); bottom = std::max(bottom, y);
+            }
+        }
+        assert(right >= left && bottom >= top);
+        const float inkWidth = (right - left + 1) / (pointSize * scale);
+        const float inkHeight = (bottom - top + 1) / (pointSize * scale);
+        assert(inkWidth <= expected.width + .08f && inkHeight <= expected.height + .08f);
+        assert(std::max(inkWidth / expected.width, inkHeight / expected.height) >= .9f);
+    }
+}
+
+int main() { toolbarBackdrop(); toolbarModel(); preferenceToolbar(); preferenceSymbols(); toolbarSymbolInkMetrics(); }

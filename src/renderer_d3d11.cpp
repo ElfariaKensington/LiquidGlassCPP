@@ -797,7 +797,7 @@ struct MetalRenderer::Impl {
         if (text.size() > 3 && (text.compare(0, 3, "sf:") == 0 || text.compare(0, 3, "lg:") == 0)) {
             std::vector<uint8_t> alpha;
             int pw = 0, ph = 0;
-            sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, pw, ph);
+            sficons::rasterizeSymbol(text.substr(3), sizePt, scale, alpha, pw, ph, text.compare(0, 3, "sf:") == 0);
             CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)pw / scale);
             return textCache.emplace(key, run).first->second;
         }

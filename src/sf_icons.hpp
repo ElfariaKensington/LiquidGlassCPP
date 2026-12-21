@@ -78,11 +78,16 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float triangle=std::fabs(sdTri(x,y,0,-.78f,-.77f,.62f,.77f,.62f))-.065f;
         return std::min({triangle,sdSeg(x,y,0,-.28f,0,.14f,.085f),sdCircle(x,y,0,.36f,.075f)});
     }
-    if (name == "shield.fill") {
+    if (name == "shield.fill" || name == "shield.lefthalf.filled") {
         float half = std::fabs(x);
         float top = -.63f-.11f*std::max(0.f,1.f-half*1.55f);
         float bottom = .775f - .8f * half * half - .24f * half;
-        return std::max({half-.69f, top-y, y-bottom});
+        const float shield = std::max({half-.69f, top-y, y-bottom});
+        if (name == "shield.lefthalf.filled") {
+            const float outline = std::fabs(shield + .065f) - .065f;
+            return std::min(outline, std::max(shield, x));
+        }
+        return shield;
     }
     if (name == "appearance") {
         float r = std::hypot(x,y);
@@ -462,17 +467,56 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
 
 // Rasterizes an `sf:*` icon into an R8 alpha bitmap (`outW x outH` pixels).
 inline void rasterizeSymbol(const std::string& sfName, float sizePt, float scale,
-                            std::vector<uint8_t>& outAlpha, int& outW, int& outH) {
+                            std::vector<uint8_t>& outAlpha, int& outW, int& outH,
+                            bool matchNativeMetrics = false) {
     int side = std::max(12, (int)std::ceil(sizePt * 1.32f * scale));
+    float centerX = 0.0f, centerY = 0.0f;
+    float invHalf = 2.0f / (float)side;
+    if (matchNativeMetrics && sizePt > 0.f && scale > 0.f) {
+        // Measured regular-weight native symbol ink extents relative to point size.
+        // Match the toolbar symbol's optical size while preserving the analytic artwork.
+        struct Metric { const char* name; float width, height; };
+        static constexpr Metric metrics[] = {
+            {"sidebar.left", 1.156f, .906f}, {"chevron.down", .844f, .469f},
+            {"chevron.left", .469f, .844f}, {"chevron.right", .469f, .844f},
+            {"shield.lefthalf.filled", .813f, .969f}, {"arrow.down.circle", 1.f, 1.f},
+            {"square.and.arrow.up", .875f, 1.094f}, {"plus", .813f, .813f},
+            {"square.on.square", 1.031f, 1.031f}, {"line.3.horizontal.decrease", 1.f, .594f},
+            {"arrow.clockwise", .875f, 1.031f}, {"xmark", .781f, .781f},
+            {"magnifyingglass", .938f, .969f}
+        };
+        for (const auto& metric : metrics) {
+            if (sfName != metric.name) continue;
+            float minX = 1.f, minY = 1.f, maxX = -1.f, maxY = -1.f;
+            constexpr int resolution = 64;
+            for (int y = 0; y < resolution; ++y) {
+                for (int x = 0; x < resolution; ++x) {
+                    const float px = (x + .5f) * 2.f / resolution - 1.f;
+                    const float py = (y + .5f) * 2.f / resolution - 1.f;
+                    if (evalSymbolSDF(sfName, px, py) > 0.f) continue;
+                    minX = std::min(minX, px); maxX = std::max(maxX, px);
+                    minY = std::min(minY, py); maxY = std::max(maxY, py);
+                }
+            }
+            if (maxX > minX && maxY > minY) {
+                const float unitsPerPoint = std::max((maxX - minX + 2.f / resolution) / metric.width,
+                                                     (maxY - minY + 2.f / resolution) / metric.height) / sizePt;
+                side = std::max(12, static_cast<int>(std::ceil((sizePt * std::max(metric.width, metric.height) + 4.f) * scale)));
+                invHalf = unitsPerPoint / scale;
+                centerX = (minX + maxX) * .5f;
+                centerY = (minY + maxY) * .5f;
+            }
+            break;
+        }
+    }
     outW = side;
     outH = side;
     outAlpha.assign((size_t)side * side, 0);
-    float invHalf = 2.0f / (float)side;
     float aa = 1.6f * invHalf;
     for (int py = 0; py < side; ++py) {
-        float y = ((py + 0.5f) * invHalf) - 1.0f;
+        float y = (py + 0.5f - side * .5f) * invHalf + centerY;
         for (int px = 0; px < side; ++px) {
-            float x = ((px + 0.5f) * invHalf) - 1.0f;
+            float x = (px + 0.5f - side * .5f) * invHalf + centerX;
             float d = evalSymbolSDF(sfName, x, y);
             float cov = 1.0f - smoothstep(-aa * 0.5f, aa * 0.5f, d);
             outAlpha[(size_t)py * side + px] = (uint8_t)std::clamp(cov * 255.0f + 0.5f, 0.0f, 255.0f);
