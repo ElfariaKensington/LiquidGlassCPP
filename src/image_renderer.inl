@@ -1,6 +1,6 @@
 // Shared by the three renderer implementations.
 #pragma once
-#include "renderer.hpp"
+#include "blur_plan.hpp"
 #include <map>
 
 namespace lg::detail {
@@ -132,24 +132,6 @@ struct OverlayPass {
     bool usesPopoverBlur() const { return glass.size() == 1 && glass.front().menuSurface == 2u; }
 };
 
-// Finish a floating panel's frost at a consistent size in points. At 2x use
-// one deeper mip, keeping offsets small enough to avoid sparse taps on text.
-// The half-resolution texture stays intact for the material's lighter blur.
-template<class Pass, class Pipeline, class Texture>
-void finishPopoverBlur(float scale, Pass pass, Pipeline down, Pipeline up,
-                       const Texture& eighthA, const Texture& eighthB, const Texture& sixteenthA,
-                       const Texture& sixteenthB, const Texture& quarterB) {
-    if (scale >= 1.5f) {
-        pass(down, eighthA, sixteenthA, 1.6f);
-        pass(up, sixteenthA, sixteenthB, .68f * scale);
-        pass(up, sixteenthB, eighthB, .77f * scale);
-        pass(up, eighthB, quarterB, 1.3f);
-    } else {
-        pass(up, eighthA, eighthB, 1.50f * scale);
-        pass(up, eighthB, quarterB, 1.65f * scale);
-    }
-}
-
 template<class Split>
 std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
     std::vector<OverlayPass> passes;
@@ -184,6 +166,40 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
     emitLens();
     if (passes.empty()) passes.emplace_back();
     return passes;
+}
+
+// Only a glass layer samples the completed scene. Keep all intervening UI on
+// the current target, and write the last sampling pass directly to the output.
+// In particular, a frame without glass needs just the backdrop pass.
+template<class Backdrop, class Glass, class UI>
+void compositeScene(const DrawList& list, Backdrop backdrop, Glass glass, UI ui) {
+    auto main = splitIntoDepthLayers(list.glassMain);
+    auto overlays = overlayPasses(list, splitIntoDepthLayers);
+    size_t remaining = main.size() + !list.glassChrome.empty();
+    for (const auto& pass : overlays) remaining += !pass.glass.empty();
+
+    // Only a single glass layer leaves its input and pyramid intact. An
+    // overlay with preceding overlay UI does not have a simple input tier.
+    GlassInput input = GlassInput::None;
+    if (remaining == 1) {
+        if (!main.empty()) input = GlassInput::Backdrop;
+        else if (!list.glassChrome.empty() || !overlays.front().glass.empty()) input = GlassInput::Main;
+    }
+    const bool reused = backdrop(remaining == 0, input);
+    for (auto& layer : main) {
+        ToolbarFrost frost(layer);
+        glass(layer, &frost, false, --remaining == 0);
+    }
+    if (!reused || input != GlassInput::Main)
+        ui(list.uiMainRects, list.images, list.texts, ImageLayer::Main, 1, 0);
+    if (!list.glassChrome.empty())
+        glass(list.glassChrome, nullptr, false, --remaining == 0);
+    for (const auto& pass : overlays) {
+        if (!pass.glass.empty())
+            glass(pass.glass, nullptr, pass.usesPopoverBlur(), --remaining == 0);
+        if (!pass.rects.empty() || !pass.images.empty() || !pass.texts.empty())
+            ui(pass.rects, pass.images, pass.texts, ImageLayer::Overlay, 2, pass.rectOffset);
+    }
 }
 
 // Preserve submission order with rectangles in each tier. Text follows both.

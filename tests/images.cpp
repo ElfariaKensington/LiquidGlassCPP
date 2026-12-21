@@ -1,5 +1,6 @@
 #include "elements.hpp"
 #include "image_renderer.inl"
+#include "frame_history.hpp"
 #include "png_writer.hpp"
 #include <cassert>
 #include <chrono>
@@ -131,4 +132,67 @@ static void overlappingPanels() {
     assert(out.overlayStarts.empty() && detail::overlayGroups(out).empty());
 }
 
-int main() { storage(); composition(); overlappingPanels(); }
+static void frameReuse() {
+    detail::FrameHistory history;
+    DrawList list;
+    ElementContext ctx;
+    auto image = Image::fromPixels(2,2,colors);
+    list.drawImage(image,{0,0,20,20});
+    putTextCmd(ctx,list,"Page",20,10,12,FontWeight::Regular,Vec4::hex(0),0,2);
+    list.glassMain.push_back({});
+    assert(!history.matches(list));
+    history.remember(list);
+    list.backdrop.time += 1;
+    assert(history.matches(list));
+    list.glassMain[0].pressAmount = .01f;
+    assert(!history.matches(list));
+    history.remember(list);
+    list.texts[0].snapToPixels = false;
+    assert(!history.matches(list));
+    history.remember(list);
+    list.beginOverlayGroup();
+    assert(!history.matches(list));
+    history.remember(list);
+    list.images[0].style.opacity = .9f;
+    assert(!history.matches(list));
+    history.remember(list);
+    assert(!image.update({}) && history.matches(list));
+    assert(image.update(colors) && !history.matches(list));
+    history.remember(list);
+    list.images[0].image = Image::fromPixels(2,2,colors);
+    assert(!history.matches(list));
+    list.backdrop.style = 3;
+    history.remember(list);
+    list.backdrop.time += .01f;
+    assert(!history.matches(list));
+    history.remember(list);
+    history.invalidate();
+    assert(!history.matches(list));
+
+    auto& g = list.glassMain[0];
+    g.blurMix = .42f;
+    assert(!detail::needsDeepBlur(list.glassMain));
+    g.menuSurface = 1;
+    assert(detail::needsDeepBlur(list.glassMain));
+    g.menuSurface = 0;
+    g.shapeCount = 2;
+    g.shapes[1].radius = -1.f;
+    assert(detail::needsDeepBlur(list.glassMain));
+    g.shapeCount = 1;
+    g.blurMix = .5f;
+    assert(detail::needsDeepBlur(list.glassMain));
+#ifdef _WIN32
+    std::vector<uint8_t> pixels(std::begin(colors),std::end(colors));
+    auto* buffer = pixels.data();
+    auto alias = image;
+    auto revision = image.revision();
+    assert(image.exchangeBGRA(2,2,pixels));
+    assert(alias.bgraPixels().data() == buffer && alias.revision() != revision);
+    assert(alias.pixels()[2] == 255 && alias.pixels()[0] == 0);
+    assert(!image.exchangeBGRA(1,1,pixels) && image.bgraPixels().data() == buffer);
+    pixels.resize(4);
+    assert(image.exchangeBGRA(1,1,pixels) && alias.width() == 2);
+#endif
+}
+
+int main() { storage(); composition(); overlappingPanels(); frameReuse(); }

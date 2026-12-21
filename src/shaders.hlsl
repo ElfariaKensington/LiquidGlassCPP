@@ -253,10 +253,12 @@ float3 adjustSaturation(float3 c, float sat) {
 float3 sampleDualBlur(float2 uv, float bMix) {
     float2 cuv = clamp(uv, float2(0.001, 0.001), float2(0.999, 0.999));
     if (bMix <= 0.001) return sharpTex.Sample(linearClamp, cuv).rgb;
-    float3 c0 = sharpTex.Sample(linearClamp, cuv).rgb;
     float3 c1 = blurMedTex.Sample(linearClamp, cuv).rgb;
+    if (bMix < 0.5) {
+        float3 c0 = sharpTex.Sample(linearClamp, cuv).rgb;
+        return lerp(c0, c1, bMix * 2.0);
+    }
     float3 c2 = blurHeavyTex.Sample(linearClamp, cuv).rgb;
-    if (bMix < 0.5) return lerp(c0, c1, bMix * 2.0);
     return lerp(c1, c2, (bMix - 0.5) * 2.0);
 }
 
@@ -626,10 +628,14 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     float rimBlurFloor = (menu || popover || blurMix > 0.95) ? 1.0 : ((blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = blurMix * lerp(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
-    float3 colR = sampleDualBlur(inp.uv + refractUV + dispUV, localBlur);
-    float3 colG = sampleDualBlur(inp.uv + refractUV,          localBlur);
-    float3 colB = sampleDualBlur(inp.uv + refractUV - dispUV, localBlur);
-    float3 refracted = float3(colR.r, colG.g, colB.b);
+    // With zero dispersion the three color channels have identical UVs.
+    float3 refracted = sampleDualBlur(inp.uv + refractUV, localBlur);
+    if (dispersion != 0.0) {
+        float3 colR = sampleDualBlur(inp.uv + refractUV + dispUV, localBlur);
+        float3 colB = sampleDualBlur(inp.uv + refractUV - dispUV, localBlur);
+        refracted.r = colR.r;
+        refracted.b = colB.b;
+    }
 
     float3 outwardCol = refracted;
     if (bleedAmount > 0.001) {

@@ -16,6 +16,7 @@
 
 #include "renderer.hpp"
 #include "image_renderer.inl"
+#include "frame_history.hpp"
 #include <wincodec.h>
 #include "sf_icons.hpp"
 #include "png_writer.hpp"
@@ -63,54 +64,11 @@ Image loadImage(std::span<const uint8_t> encoded) {
     dst.height = int(h);
     dst.pixels.resize(w*h*4);
     if (FAILED(converter->CopyPixels(nullptr,w*4,UINT(dst.pixels.size()),dst.pixels.data()))) return {};
-    ++dst.revision;
+    dst.revision = detail::nextImageRevision();
     return image;
 }
 
 namespace {
-
-void glassCmdBounds(const GlassCmdGPU& g, float& x0, float& y0, float& x1, float& y1) {
-    x0 = 1e9f; y0 = 1e9f; x1 = -1e9f; y1 = -1e9f;
-    uint32_t n = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
-    if (n == 0) { x0 = y0 = x1 = y1 = 0.0f; return; }
-    for (uint32_t i = 0; i < n; ++i) {
-        const auto& s = g.shapes[i];
-        float hw = s.hx * std::max(s.scale, 1.0f) * std::max(s.stretchX, 1.0f);
-        float hh = s.hy * std::max(s.scale, 1.0f) * std::max(s.stretchY, 1.0f);
-        x0 = std::min(x0, s.cx - hw);
-        y0 = std::min(y0, s.cy - hh);
-        x1 = std::max(x1, s.cx + hw);
-        y1 = std::max(y1, s.cy + hh);
-    }
-}
-
-bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
-    float ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
-    glassCmdBounds(a, ax0, ay0, ax1, ay1);
-    glassCmdBounds(b, bx0, by0, bx1, by1);
-    return (ax0 < bx1 + 2.0f) && (ax1 + 2.0f > bx0) &&
-           (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
-}
-
-std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
-    std::vector<std::vector<GlassCmdGPU>> layers;
-    for (const auto& cmd : cmds) {
-        if (layers.empty()) {
-            layers.push_back({cmd});
-            continue;
-        }
-        bool overlapsCurrent = false;
-        for (const auto& prev : layers.back()) {
-            if (glassBoundsOverlap(prev, cmd)) {
-                overlapsCurrent = true;
-                break;
-            }
-        }
-        if (overlapsCurrent) layers.push_back({cmd});
-        else                 layers.back().push_back(cmd);
-    }
-    return layers;
-}
 
 float halfToFloat(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
@@ -334,6 +292,8 @@ std::string loadShaderSource() {
 } // namespace
 
 struct MetalRenderer::Impl {
+    detail::FrameHistory history;
+    detail::GlassInputCache inputCache;
     HWND hwnd = nullptr;
     bool hdrSwapchain = false;
     float sdrWhiteScale = 1.0f;
@@ -523,41 +483,37 @@ struct MetalRenderer::Impl {
         unbindSRVs();
     }
 
-    void runBlurPyramid(const RenderTarget2D& src, bool popover = false) {
-        auto pass = [&](ID3D11PixelShader* ps, const RenderTarget2D& inRT, const RenderTarget2D& outRT, float offset) {
-            unbindSRVs();
+    void runBlurPyramid(const RenderTarget2D& src, detail::BlurRegion region, bool popover) {
+        const detail::BlurPlan plan(pixelW, pixelH, scale, region, popover, false);
+        const RenderTarget2D* textures[] = {&src, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
+                                  &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
+        unbindSRVs();
+        ctx->OMSetBlendState(blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, cbBlur.GetAddressOf());
+        ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
+        for (const auto& p : plan.steps()) {
+            const auto& inRT = *textures[p.src];
+            const auto& outRT = *textures[p.dst];
             ID3D11RenderTargetView* rtv = outRT.rtv.Get();
             ctx->OMSetRenderTargets(1, &rtv, nullptr);
-            ctx->OMSetBlendState(blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
-            bindFullViewport(outRT.w, outRT.h);
-            BlurParamsCB bp{1.0f / (float)inRT.w, 1.0f / (float)inRT.h, offset, 0.0f};
+            D3D11_VIEWPORT vp{0, 0, float(outRT.w), float(outRT.h), 0, 1};
+            ctx->RSSetViewports(1, &vp);
+            BlurParamsCB bp{1.f / inRT.w, 1.f / inRT.h, p.offset, 0.f};
             updateCB(cbBlur.Get(), &bp, sizeof(bp));
-            ctx->IASetInputLayout(nullptr);
-            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
-            ctx->PSSetShader(ps, nullptr, 0);
-            ctx->PSSetConstantBuffers(0, 1, cbBlur.GetAddressOf());
+            ctx->PSSetShader(p.up ? psKawaseUp.Get() : psKawaseDown.Get(), nullptr, 0);
             ID3D11ShaderResourceView* srv = inRT.srv.Get();
             ctx->PSSetShaderResources(0, 1, &srv);
-            ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
-            ctx->Draw(3, 0);
-            unbindSRVs();
-        };
-
-        pass(psKawaseDown.Get(), src,            blurHalfA,      1.5f);
-        pass(psKawaseUp.Get(),   blurHalfA,      blurHalfB,      1.5f);
-        pass(psKawaseDown.Get(), blurHalfB,      blurQuarterA,   1.8f);
-        pass(psKawaseDown.Get(), blurQuarterA,   blurEighthA,    2.0f);
-        if (popover) {
-            detail::finishPopoverBlur(scale, pass, psKawaseDown.Get(), psKawaseUp.Get(), blurEighthA, blurEighthB,
-                                      blurSixteenthA, blurSixteenthB, blurQuarterB);
-            return;
+            p.drawRegions([&](int x0, int y0, int x1, int y1) {
+                D3D11_RECT sc{x0, y0, x1, y1};
+                ctx->RSSetScissorRects(1, &sc);
+                ctx->Draw(3, 0);
+            });
+            srv = nullptr;
+            ctx->PSSetShaderResources(0, 1, &srv);
         }
-        pass(psKawaseDown.Get(), blurEighthA,    blurSixteenthA, 2.0f);
-        pass(psKawaseUp.Get(),   blurSixteenthA, blurSixteenthB, 2.2f);
-        pass(psKawaseUp.Get(),   blurSixteenthB, blurSixteenthA, 2.5f);
-        pass(psKawaseUp.Get(),   blurSixteenthA, blurEighthB,    2.2f);
-        pass(psKawaseUp.Get(),   blurEighthB,    blurQuarterB,   2.0f);
     }
 
     void runPopupBlurPyramid(const RenderTarget2D& src) {
@@ -747,19 +703,8 @@ struct MetalRenderer::Impl {
         ctx->PSSetShaderResources(0, 3, srvs);
         ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
         for (const auto& g : cmds) {
-            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-            uint32_t cnt = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
-            for (uint32_t i = 0; i < cnt; ++i) {
-                const auto& s = g.shapes[i];
-                float sx = std::max(0.5f, s.scale * s.stretchX);
-                float sy = std::max(0.5f, s.scale * s.stretchY);
-                x0 = std::min(x0, s.cx - s.hx * sx);
-                x1 = std::max(x1, s.cx + s.hx * sx);
-                y0 = std::min(y0, s.cy - s.hy * sy);
-                y1 = std::max(y1, s.cy + s.hy * sy);
-            }
-            float pad = std::max({g.shadowBlur * 2.3f + std::fabs(g.shadowOffsetY) + 10.0f, g.mergeSmoothness + 12.0f, 12.0f});
-            if (!setScissorBounds(x0 - pad, y0 - pad, x1 + pad, y1 + pad, g.clipRect)) continue;
+            const auto b = detail::rasterBounds(g);
+            if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
             updateCB(cbGlass.Get(), &g, sizeof(g));
             ctx->Draw(3, 0);
         }
@@ -1193,6 +1138,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
+    invalidateFrame();
     if (std::fabs(impl_->scale - scaleFactor) > 0.05f && scaleFactor > 0.0f) {
         impl_->scale = scaleFactor;
         impl_->textCache.clear();
@@ -1205,10 +1151,13 @@ float MetalRenderer::refreshDisplayHeadroom() {
     if (!impl_->hwnd || !impl_->swapchain) return 1.0f;
     auto now = std::chrono::steady_clock::now();
     HMONITOR monitor = MonitorFromWindow(impl_->hwnd,MONITOR_DEFAULTTONEAREST);
-    if (monitor != impl_->displayMonitor || now - impl_->lastDisplayQuery >= std::chrono::milliseconds(750)) {
+    const bool monitorChanged = monitor != impl_->displayMonitor;
+    if (monitorChanged || now - impl_->lastDisplayQuery >= std::chrono::milliseconds(750)) {
         impl_->displayMonitor = monitor;
         impl_->lastDisplayQuery = now;
         auto display = queryWindowsHDRDisplay(impl_->hwnd);
+        if (display.enabled != impl_->hdrSwapchain || display.whiteScale != impl_->sdrWhiteScale ||
+            monitorChanged) invalidateFrame();
         if (display.enabled != impl_->hdrSwapchain) impl_->configureSwapchain(display.enabled);
         impl_->sdrWhiteScale = display.whiteScale;
         impl_->displayHeadroom = display.enabled && impl_->hdrSwapchain ? display.headroom : 1.0f;
@@ -1233,6 +1182,23 @@ float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, Fon
     return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
 }
 
+void MetalRenderer::invalidateFrame() { impl_->history.invalidate(); }
+
+bool MetalRenderer::hasPendingCapture() const {
+    return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
+}
+
+bool MetalRenderer::renderIfChanged(const DrawList& list) {
+    // Overflow panels use intermediate targets left by this exact frame.
+    const bool reusable = !hasPendingCapture() && !(list.popupTarget && list.popupTarget->popupFrame.w > 0);
+    if (reusable && impl_->history.matches(list)) return false;
+    impl_->inputCache.ready = reusable && impl_->history.matchesInput(list, impl_->inputCache.source);
+    impl_->nextPresentImmediate = false;
+    if (!renderImmediate(list, false, {})) return false;
+    if (reusable) impl_->history.remember(list);
+    return true;
+}
+
 void MetalRenderer::render(const DrawList& list) {
     impl_->nextPresentImmediate = false;
     renderImmediate(list, false, {});
@@ -1241,6 +1207,8 @@ void MetalRenderer::render(const DrawList& list) {
 bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
+    const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
+    invalidateFrame();
     bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
     impl_->imageCache.prune();
     if (!impl_->device || !impl_->ctx || impl_->pixelW < 2 || impl_->pixelH < 2) {
@@ -1251,10 +1219,19 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     float vpH = list.backdrop.viewportH;
     impl_->ctx->RSSetState(impl_->rastScissor.Get());
 
-    // --- PASS 1: Backdrop + Base Content -> sceneTex ---
-    {
+    RenderTarget2D* current = nullptr;
+    auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
+                  std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
+        impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
+        impl_->encodeTexts(texts, tier, vpW, vpH);
+    };
+    auto backdrop = [&](bool last, detail::GlassInput input) {
+        // Overflow windows sample the unadorned backdrop, even without main glass.
+        const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
+        current = last && !preserve ? &impl_->finalTex : &impl_->sceneTex;
+        if (impl_->inputCache.begin(input, reuseInput)) return true;
         impl_->unbindSRVs();
-        ID3D11RenderTargetView* rtv = impl_->sceneTex.rtv.Get();
+        ID3D11RenderTargetView* rtv = current->rtv.Get();
         impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
         impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
@@ -1266,81 +1243,34 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbBackdrop.GetAddressOf());
         impl_->ctx->Draw(3, 0);
 
-        impl_->drawLayer(list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 0, vpW, vpH);
-    }
-
-    // --- PASS 2: Multi-layer Main Liquid Glass + Main UI ---
-    auto mainLayers = splitIntoDepthLayers(list.glassMain);
-    RenderTarget2D* curRT = &impl_->midSceneTex;
-    if (mainLayers.empty()) {
-        impl_->blitTex(impl_->sceneTex.srv.Get(), impl_->midSceneTex.rtv.Get(), impl_->pixelW, impl_->pixelH);
-        ID3D11RenderTargetView* rtv = impl_->midSceneTex.rtv.Get();
-        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 1, vpW, vpH);
-    } else {
-        RenderTarget2D* srcRT = &impl_->sceneTex;
-        for (size_t li = 0; li < mainLayers.size(); ++li) {
-            bool isLast = (li + 1 == mainLayers.size());
-            detail::ToolbarFrost frost(mainLayers[li]);
-            if (!mainLayers[li].empty()) impl_->runBlurPyramid(*srcRT);
-            if (!frost.horizontal.empty()) {
-                ID3D11RenderTargetView* scratch = impl_->finalTex.rtv.Get();
-                impl_->ctx->OMSetRenderTargets(1, &scratch, nullptr);
-                impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-                impl_->drawGlassCulled(frost.horizontal, *srcRT, *srcRT, *srcRT);
-            }
-            RenderTarget2D* dstRT = (srcRT == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex;
-            impl_->blitTex(srcRT->srv.Get(), dstRT->rtv.Get(), impl_->pixelW, impl_->pixelH);
-            ID3D11RenderTargetView* rtv = dstRT->rtv.Get();
+        ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
+        if (preserve) {
+            auto target = last ? &impl_->finalTex : &impl_->midSceneTex;
+            impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
+            current = target;
+        }
+        return false;
+    };
+    auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
+                     bool popover, bool last) {
+        const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
+        if (impl_->inputCache.needsBlur(region, popover)) impl_->runBlurPyramid(*current, region, popover);
+        auto other = current == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex;
+        auto target = last ? &impl_->finalTex : other;
+        auto scratch = last ? other : &impl_->finalTex;
+        if (frost && !frost->horizontal.empty() && impl_->inputCache.needsHorizontal(frost->horizontal)) {
+            ID3D11RenderTargetView* rtv = scratch->rtv.Get();
             impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-            impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
-            impl_->drawGlassCulled(frost.vertical, *srcRT, impl_->finalTex, *srcRT);
-            if (isLast) {
-                impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
-                impl_->encodeTexts(list.texts, 1, vpW, vpH);
-            }
-            srcRT = dstRT;
+            impl_->drawGlassCulled(frost->horizontal, *current, *current, *current);
         }
-        curRT = srcRT;
-    }
-
-    // --- PASS 2.5: Chrome Blur Layer ---
-    RenderTarget2D* overlaySrc = curRT;
-    if (!list.glassChrome.empty()) {
-        impl_->runBlurPyramid(*curRT);
-        RenderTarget2D* dstRT = (curRT == &impl_->midSceneTex) ? &impl_->chromeSceneTex : &impl_->midSceneTex;
-        impl_->blitTex(curRT->srv.Get(), dstRT->rtv.Get(), impl_->pixelW, impl_->pixelH);
-        ID3D11RenderTargetView* rtv = dstRT->rtv.Get();
-        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawGlassCulled(list.glassChrome, *curRT, impl_->blurHalfB, impl_->blurQuarterB);
-        overlaySrc = dstRT;
-    }
-
-    // --- PASS 3: Priority-ordered Overlay Glass (Content, Top Lens, Panel, Popover, Menu, Alert, Tooltip) ---
-    RenderTarget2D* pass3Target = &impl_->finalTex;
-    RenderTarget2D* ovSrc = overlaySrc;
-    auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
-    for (size_t i = 0; i < passes.size(); ++i) {
-        const auto& pass = passes[i];
-        bool isLast = i + 1 == passes.size();
-        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc, pass.usesPopoverBlur());
-        RenderTarget2D* ovDst = isLast ? pass3Target :
-            (ovSrc == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex);
-        impl_->blitTex(ovSrc->srv.Get(), ovDst->rtv.Get(), impl_->pixelW, impl_->pixelH);
-        ID3D11RenderTargetView* rtv = ovDst->rtv.Get();
-        impl_->ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        if (!pass.glass.empty())
-            impl_->drawGlassCulled(pass.glass, *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
-        impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
-        impl_->encodeTexts(pass.texts, 2, vpW, vpH);
-        ovSrc = ovDst;
-    }
+        impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
+        const auto& medium = region.empty() ? *current : impl_->blurHalfB;
+        impl_->drawGlassCulled(layer, *current, medium, region.deep && !region.empty() ? impl_->blurQuarterB : medium);
+        if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
+        current = target;
+    };
+    detail::compositeScene(list, backdrop, glass, ui);
 
     // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---
     if (impl_->swapchain && impl_->backbufferRTV) {
@@ -1363,6 +1293,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         impl_->unbindSRVs();
         UINT syncInterval = immediatePresent ? 0u : 1u;
         HRESULT hr = impl_->swapchain->Present(syncInterval, 0);
+        if (hr == DXGI_STATUS_OCCLUDED && !immediatePresent && !hasPendingCapture()) return false;
         if (FAILED(hr)) {
             if (onCompleted) onCompleted(false);
             return false;
@@ -1478,7 +1409,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
 
     auto drawGlassSpan = [&](std::span<const GlassCmdGPU> commands) {
         if (commands.empty()) return;
-        for (auto& batch : splitIntoDepthLayers(commands)) {
+        for (auto& batch : detail::splitIntoDepthLayers(commands)) {
             snapshot();
             for (auto& g : batch) {
                 g.viewportW = b.w; g.viewportH = b.h;
@@ -1510,7 +1441,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     }
     impl_->encodeTexts(allTexts, 1, b.w, b.h);
 
-    auto passes = detail::overlayPasses(popup, splitIntoDepthLayers);
+    auto passes = detail::overlayPasses(popup, detail::splitIntoDepthLayers);
     for (const auto& pass : passes) {
         if (!pass.glass.empty()) {
             snapshot();

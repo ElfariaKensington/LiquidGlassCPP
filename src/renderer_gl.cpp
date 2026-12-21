@@ -126,43 +126,6 @@ struct GLProcs {
     }
 };
 
-void glassCmdBounds(const GlassCmdGPU& g, float& x0, float& y0, float& x1, float& y1) {
-    x0 = 1e9f; y0 = 1e9f; x1 = -1e9f; y1 = -1e9f;
-    uint32_t n = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
-    if (n == 0) { x0 = y0 = x1 = y1 = 0.0f; return; }
-    for (uint32_t i = 0; i < n; ++i) {
-        const auto& s = g.shapes[i];
-        float hw = s.hx * std::max(s.scale, 1.0f) * std::max(s.stretchX, 1.0f);
-        float hh = s.hy * std::max(s.scale, 1.0f) * std::max(s.stretchY, 1.0f);
-        x0 = std::min(x0, s.cx - hw);
-        y0 = std::min(y0, s.cy - hh);
-        x1 = std::max(x1, s.cx + hw);
-        y1 = std::max(y1, s.cy + hh);
-    }
-}
-
-bool glassBoundsOverlap(const GlassCmdGPU& a, const GlassCmdGPU& b) {
-    float ax0, ay0, ax1, ay1, bx0, by0, bx1, by1;
-    glassCmdBounds(a, ax0, ay0, ax1, ay1);
-    glassCmdBounds(b, bx0, by0, bx1, by1);
-    return (ax0 < bx1 + 2.0f) && (ax1 + 2.0f > bx0) &&
-           (ay0 < by1 + 2.0f) && (ay1 + 2.0f > by0);
-}
-
-std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
-    std::vector<std::vector<GlassCmdGPU>> layers;
-    for (const auto& cmd : cmds) {
-        if (layers.empty()) { layers.push_back({cmd}); continue; }
-        bool overlaps = false;
-        for (const auto& prev : layers.back()) {
-            if (glassBoundsOverlap(prev, cmd)) { overlaps = true; break; }
-        }
-        if (overlaps) layers.push_back({cmd});
-        else          layers.back().push_back(cmd);
-    }
-    return layers;
-}
-
 std::unordered_map<std::string, std::string> loadShaderSections() {
     char exeBuf[4096]{};
     ssize_t n = readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
@@ -464,35 +427,31 @@ struct MetalRenderer::Impl {
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
-    void runBlurPyramid(const FBO2D& src, bool popover = false) {
-        auto pass = [&](GLuint prog, const FBO2D& inRT, const FBO2D& outRT, float offset) {
+    void runBlurPyramid(const FBO2D& src, detail::BlurRegion region, bool popover) {
+        const detail::BlurPlan plan(pixelW, pixelH, scale, region, popover, false);
+        const FBO2D* textures[] = {&src, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
+                                  &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
+        glDisable(GL_BLEND);
+        glEnable(GL_SCISSOR_TEST);
+        gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboBlur);
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindVertexArray(vaoEmpty);
+        for (const auto& p : plan.steps()) {
+            const auto& inRT = *textures[p.src];
+            const auto& outRT = *textures[p.dst];
             gl.BindFramebuffer(GL_FRAMEBUFFER, outRT.fbo);
-            glDisable(GL_BLEND);
-            bindFullViewport(outRT.w, outRT.h);
-            gl.UseProgram(prog);
-            BlurParamsUBO bp{1.0f / (float)inRT.w, 1.0f / (float)inRT.h, offset, 0.0f};
-            gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
+            glViewport(0, 0, outRT.w, outRT.h);
+            gl.UseProgram(p.up ? progKawaseUp : progKawaseDown);
+            BlurParamsUBO bp{1.f / inRT.w, 1.f / inRT.h, p.offset, 0.f};
             gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(bp), &bp);
-            gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboBlur);
-            gl.ActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, inRT.tex);
-            gl.BindVertexArray(vaoEmpty);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-        };
-        pass(progKawaseDown, src,            blurHalfA,      1.5f);
-        pass(progKawaseUp,   blurHalfA,      blurHalfB,      1.5f);
-        pass(progKawaseDown, blurHalfB,      blurQuarterA,   1.8f);
-        pass(progKawaseDown, blurQuarterA,   blurEighthA,    2.0f);
-        if (popover) {
-            detail::finishPopoverBlur(scale, pass, progKawaseDown, progKawaseUp, blurEighthA, blurEighthB,
-                                      blurSixteenthA, blurSixteenthB, blurQuarterB);
-            return;
+            p.drawRegions([&](int x0, int y0, int x1, int y1) {
+                glScissor(x0, outRT.h - y1, x1 - x0, y1 - y0);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            });
         }
-        pass(progKawaseDown, blurEighthA,    blurSixteenthA, 2.0f);
-        pass(progKawaseUp,   blurSixteenthA, blurSixteenthB, 2.2f);
-        pass(progKawaseUp,   blurSixteenthB, blurSixteenthA, 2.5f);
-        pass(progKawaseUp,   blurSixteenthA, blurEighthB,    2.2f);
-        pass(progKawaseUp,   blurEighthB,    blurQuarterB,   2.0f);
+        glDisable(GL_SCISSOR_TEST);
     }
 
     void runPopupBlurPyramid(const FBO2D& src) {
@@ -613,19 +572,8 @@ struct MetalRenderer::Impl {
         gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboGlass);
         gl.BindVertexArray(vaoEmpty);
         for (const auto& g : cmds) {
-            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-            uint32_t cnt = std::min<uint32_t>(g.shapeCount, (uint32_t)kMaxShapesPerGroup);
-            for (uint32_t i = 0; i < cnt; ++i) {
-                const auto& s = g.shapes[i];
-                float sx = std::max(0.5f, s.scale * s.stretchX);
-                float sy = std::max(0.5f, s.scale * s.stretchY);
-                x0 = std::min(x0, s.cx - s.hx * sx);
-                x1 = std::max(x1, s.cx + s.hx * sx);
-                y0 = std::min(y0, s.cy - s.hy * sy);
-                y1 = std::max(y1, s.cy + s.hy * sy);
-            }
-            float pad = std::max({g.shadowBlur * 2.3f + std::fabs(g.shadowOffsetY) + 10.0f, g.mergeSmoothness + 12.0f, 12.0f});
-            if (!setScissorBounds(x0 - pad, y0 - pad, x1 + pad, y1 + pad, g.clipRect)) continue;
+            const auto b = detail::rasterBounds(g);
+            if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
             gl.BindBuffer(GL_UNIFORM_BUFFER, uboGlass);
             gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(g), &g);
             glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1009,9 +957,17 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     float vpW = list.backdrop.viewportW;
     float vpH = list.backdrop.viewportH;
 
-    // --- PASS 1: Backdrop + Base Content -> sceneRT ---
-    {
-        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->sceneRT.fbo);
+    FBO2D* current = nullptr;
+    auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
+                  std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
+        impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
+        impl_->encodeTexts(texts, tier, vpW, vpH);
+    };
+    auto backdrop = [&](bool last, detail::GlassInput) {
+        // Overflow windows sample the unadorned backdrop, even without main glass.
+        const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
+        current = last && !preserve ? &impl_->finalRT : &impl_->sceneRT;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, current->fbo);
         glDisable(GL_BLEND);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
         gl.UseProgram(impl_->progBackdrop);
@@ -1021,76 +977,33 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         gl.BindVertexArray(impl_->vaoEmpty);
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
-        impl_->drawLayer(list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 0, vpW, vpH);
-    }
-
-    // --- PASS 2: Multi-layer Main Liquid Glass + Main UI ---
-    auto mainLayers = splitIntoDepthLayers(list.glassMain);
-    FBO2D* curRT = &impl_->midSceneRT;
-    if (mainLayers.empty()) {
-        impl_->blitRT(impl_->sceneRT, impl_->midSceneRT.fbo, impl_->pixelW, impl_->pixelH);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->midSceneRT.fbo);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
-        impl_->encodeTexts(list.texts, 1, vpW, vpH);
-    } else {
-        FBO2D* srcRT = &impl_->sceneRT;
-        for (size_t li = 0; li < mainLayers.size(); ++li) {
-            bool isLast = (li + 1 == mainLayers.size());
-            detail::ToolbarFrost frost(mainLayers[li]);
-            if (!mainLayers[li].empty()) impl_->runBlurPyramid(*srcRT);
-            if (!frost.horizontal.empty()) {
-                gl.BindFramebuffer(GL_FRAMEBUFFER, impl_->finalRT.fbo);
-                impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-                impl_->drawGlassCulled(frost.horizontal, *srcRT, *srcRT, *srcRT);
-            }
-            FBO2D* dstRT = (srcRT == &impl_->midSceneRT) ? &impl_->chromeSceneRT : &impl_->midSceneRT;
-            impl_->blitRT(*srcRT, dstRT->fbo, impl_->pixelW, impl_->pixelH);
-            gl.BindFramebuffer(GL_FRAMEBUFFER, dstRT->fbo);
-            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-            impl_->drawGlassCulled(mainLayers[li], *srcRT, impl_->blurHalfB, impl_->blurQuarterB);
-            impl_->drawGlassCulled(frost.vertical, *srcRT, impl_->finalRT, *srcRT);
-            if (isLast) {
-                impl_->drawLayer(list.uiMainRects, list.images, ImageLayer::Main, {0,0,vpW,vpH});
-                impl_->encodeTexts(list.texts, 1, vpW, vpH);
-            }
-            srcRT = dstRT;
+        ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
+        if (preserve) {
+            auto target = last ? &impl_->finalRT : &impl_->midSceneRT;
+            impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
+            current = target;
         }
-        curRT = srcRT;
-    }
-
-    // --- PASS 2.5: Chrome Blur Layer ---
-    FBO2D* overlaySrc = curRT;
-    if (!list.glassChrome.empty()) {
-        impl_->runBlurPyramid(*curRT);
-        FBO2D* dstRT = (curRT == &impl_->midSceneRT) ? &impl_->chromeSceneRT : &impl_->midSceneRT;
-        impl_->blitRT(*curRT, dstRT->fbo, impl_->pixelW, impl_->pixelH);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, dstRT->fbo);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        impl_->drawGlassCulled(list.glassChrome, *curRT, impl_->blurHalfB, impl_->blurQuarterB);
-        overlaySrc = dstRT;
-    }
-
-    // --- PASS 3: Priority-ordered Overlay Glass (Content, Top Lens, Panel, Popover, Menu, Alert, Tooltip) ---
-    FBO2D* pass3Target = &impl_->finalRT;
-    FBO2D* ovSrc = overlaySrc;
-    auto passes = detail::overlayPasses(list, splitIntoDepthLayers);
-    for (size_t i = 0; i < passes.size(); ++i) {
-        const auto& pass = passes[i];
-        bool isLast = i + 1 == passes.size();
-        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc, pass.usesPopoverBlur());
-        FBO2D* ovDst = isLast ? pass3Target :
-            (ovSrc == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT);
-        impl_->blitRT(*ovSrc, ovDst->fbo, impl_->pixelW, impl_->pixelH);
-        gl.BindFramebuffer(GL_FRAMEBUFFER, ovDst->fbo);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        if (!pass.glass.empty())
-            impl_->drawGlassCulled(pass.glass, *ovSrc, impl_->blurHalfB, impl_->blurQuarterB);
-        impl_->drawLayer(pass.rects, pass.images, ImageLayer::Overlay, {0,0,vpW,vpH}, pass.rectOffset);
-        impl_->encodeTexts(pass.texts, 2, vpW, vpH);
-        ovSrc = ovDst;
-    }
+        return false;
+    };
+    auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
+                     bool popover, bool last) {
+        const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
+        if (!region.empty()) impl_->runBlurPyramid(*current, region, popover);
+        auto other = current == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT;
+        auto target = last ? &impl_->finalRT : other;
+        auto scratch = last ? other : &impl_->finalRT;
+        if (frost && !frost->horizontal.empty()) {
+            gl.BindFramebuffer(GL_FRAMEBUFFER, scratch->fbo);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            impl_->drawGlassCulled(frost->horizontal, *current, *current, *current);
+        }
+        impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
+        const auto& medium = region.empty() ? *current : impl_->blurHalfB;
+        impl_->drawGlassCulled(layer, *current, medium, region.deep && !region.empty() ? impl_->blurQuarterB : medium);
+        if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
+        current = target;
+    };
+    detail::compositeScene(list, backdrop, glass, ui);
 
     // --- Blit finalRT -> Default Framebuffer (when windowed) ---
     if (!impl_->headless) {
@@ -1198,7 +1111,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
 
     auto drawGlassSpan = [&](std::span<const GlassCmdGPU> commands) {
         if (commands.empty()) return;
-        for (auto& batch : splitIntoDepthLayers(commands)) {
+        for (auto& batch : detail::splitIntoDepthLayers(commands)) {
             snapshot();
             for (auto& g : batch) {
                 g.viewportW = b.w; g.viewportH = b.h;
@@ -1229,7 +1142,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     }
     impl_->encodeTexts(allTexts, 1, b.w, b.h);
 
-    auto passes = detail::overlayPasses(popup, splitIntoDepthLayers);
+    auto passes = detail::overlayPasses(popup, detail::splitIntoDepthLayers);
     for (const auto& pass : passes) {
         if (!pass.glass.empty()) {
             snapshot();

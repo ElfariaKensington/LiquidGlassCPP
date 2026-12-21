@@ -10,6 +10,12 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 | **Windows 10/11** | `x64`, `arm64` | Direct3D 11 (`R16G16B16A16_FLOAT` + scRGB HDR) | DirectWrite + analytic vector SF icons | Frameless rounded DWM window + traffic lights |
 | **Linux** | `x86_64`, `arm64` | OpenGL 3.3 Core (`GL_RGBA16F`) | FreeType + Fontconfig + analytic vector SF icons | Frameless X11 window + traffic lights |
 
+## Idle rendering
+
+The macOS and Windows window hosts reuse a presented frame when the draw commands and image revisions match. Updates through a shared image, resize, display changes, popup composition, immediate submissions and diagnostic captures still redraw. Custom hosts can use `renderer.renderIfChanged(list)` on these backends and call `renderer.invalidateFrame()` when a drawable needs repainting. The regular `render` and `renderImmediate` calls always submit.
+
+On macOS, an event-driven window can also stop display ticks. Include `platform_macos.hpp` and call `lg::setMacDisplayLinkIdle(*this, true)` at the end of `buildDrawList` once the window has settled. Input, focus, resize and visibility changes wake the window. Call `lg::setMacDisplayLinkIdle(*this, false)` on the main thread when asynchronous content changes or a timer starts an animation. Keep ticks enabled for live video, animated backdrops, caret timers and message pumps that depend on `tick`. A paused window receives no periodic `tick` or `buildDrawList` calls.
+
 ## Library Highlights
 
 - **Multi-layer Liquid Glass Optics:** Automatic depth-layer splitting so overlapping glass surfaces refract strictly one layer underneath (`Regular`, `Clear`, `Tinted`, `Menu`, `Dock`, `ControlPill`, `LensKnob`).

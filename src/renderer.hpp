@@ -155,6 +155,7 @@ struct DrawList {
     std::vector<GlassCmdGPU> glassTopLens;
 
     struct TextCall {
+        bool operator==(const TextCall&) const = default;
         std::string text;
         float x, y;
         float sizePt;
@@ -318,6 +319,16 @@ public:
     bool init(void* caMetalLayer, float scaleFactor);
     void resize(int pixelW, int pixelH, float scaleFactor);
     void render(const DrawList& list);
+#if defined(_WIN32) || defined(__APPLE__)
+    // Host display ticks can reuse the last presented frame. Explicit renders
+    // and diagnostics always submit, including when the commands are identical.
+    bool renderIfChanged(const DrawList& list);
+    void invalidateFrame();
+    bool hasPendingCapture() const;
+#endif
+#ifdef __APPLE__
+    bool canPauseDisplayLink() const;
+#endif
     // Immediately encodes and submits a replacement frame on the UI thread.
     // Does not guarantee physical display scanout or OS capture timing.
     bool renderImmediate(const DrawList& list,

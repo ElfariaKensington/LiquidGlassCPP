@@ -18,6 +18,7 @@ struct Vec2 {
 };
 
 struct Vec4 {
+    bool operator==(const Vec4&) const = default;
     float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f;
     constexpr Vec4() = default;
     constexpr Vec4(float x_, float y_, float z_, float w_) : x(x_), y(y_), z(z_), w(w_) {}
@@ -33,6 +34,7 @@ struct Vec4 {
 };
 
 struct Rect {
+    bool operator==(const Rect&) const = default;
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
     constexpr Rect() = default;
     constexpr Rect(float x_, float y_, float w_, float h_) : x(x_), y(y_), w(w_), h(h_) {}

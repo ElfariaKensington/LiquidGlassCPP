@@ -264,10 +264,12 @@ vec3 adjustSaturation(vec3 c, float sat) {
 vec3 sampleDualBlur(vec2 uv, float bMix) {
     vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
     if (bMix <= 0.001) return texture(sharpTex, cuv).rgb;
-    vec3 c0 = texture(sharpTex, cuv).rgb;
     vec3 c1 = texture(blurMedTex, cuv).rgb;
+    if (bMix < 0.5) {
+        vec3 c0 = texture(sharpTex, cuv).rgb;
+        return mix(c0, c1, bMix * 2.0);
+    }
     vec3 c2 = texture(blurHeavyTex, cuv).rgb;
-    if (bMix < 0.5) return mix(c0, c1, bMix * 2.0);
     return mix(c1, c2, (bMix - 0.5) * 2.0);
 }
 
@@ -642,10 +644,14 @@ void main() {
     float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
-    vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur);
-    vec3 colG = sampleDualBlur(vTexUV + refractUV,          localBlur);
-    vec3 colB = sampleDualBlur(vTexUV + refractUV - dispUV, localBlur);
-    vec3 refracted = vec3(colR.r, colG.g, colB.b);
+    // With zero dispersion the three color channels have identical UVs.
+    vec3 refracted = sampleDualBlur(vTexUV + refractUV, localBlur);
+    if (cmd.dispersion != 0.0) {
+        vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur);
+        vec3 colB = sampleDualBlur(vTexUV + refractUV - dispUV, localBlur);
+        refracted.r = colR.r;
+        refracted.b = colB.b;
+    }
 
     vec3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {

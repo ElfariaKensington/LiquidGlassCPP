@@ -800,6 +800,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 @end
 
 @interface GlassWindow : NSWindow
+@property (copy) void (^wakeDisplay)(void);
 @end
 @implementation GlassWindow
 // AppKit may consume Control-Tab for key-view traversal before keyDown:.
@@ -809,6 +810,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     return [(GlassMetalView*)self.contentView dispatchKeyEvent:event];
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
+    if (self.wakeDisplay) self.wakeDisplay();
     return [self handleTabShortcut:event] || [super performKeyEquivalent:event];
 }
 - (BOOL)pointOverStandardWindowButton:(NSPoint)winPt {
@@ -821,6 +823,7 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     return NO;
 }
 - (void)sendEvent:(NSEvent*)event {
+    if (self.wakeDisplay) self.wakeDisplay();
     if ([self handleTabShortcut:event]) return;
     if ([self.contentView isKindOfClass:GlassMetalView.class]) {
         GlassMetalView* view = (GlassMetalView*)self.contentView;
@@ -1207,6 +1210,8 @@ static MacLifecycleState& macLifecycle() {
 @property (strong) GlassPopupPanel* popup;
 @property (strong) GlassMetalView* metalView;
 @property (strong) CADisplayLink* displayLink;
+@property (nonatomic) BOOL idleRequested;
+- (void)wakeDisplay;
 @property (strong) NSSavePanel* filePanel;
 @property (strong) LAContext* embeddedAuthContext;
 @property (strong) NSView* embeddedAuthView;
@@ -1318,6 +1323,14 @@ static void ensureMacSystemSessionObservers() {
     NSRect _windowResizeFrom;
     NSRect _windowResizeTo;
     double _windowResizeDuration;
+}
+
+- (void)wakeDisplay {
+    self.idleRequested = NO;
+    if (self.displayLink.paused) {
+        _lastTime = std::chrono::steady_clock::now();
+        self.displayLink.paused = NO;
+    }
 }
 
 - (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app {
@@ -1509,6 +1522,7 @@ static void ensureMacSystemSessionObservers() {
             else [w close];
         });
     __weak LiquidGlassHostDelegate* weakHost = self;
+    self.window.wakeDisplay = ^{ [weakHost wakeDisplay]; };
     lg::detail::WindowAccess::attachWindowManagement(*self.app,
         [weakWin, weakHost](float widthPt, float heightPt, lg::WindowResizeOptions options) -> bool {
             NSWindow* w = weakWin;
@@ -1532,6 +1546,7 @@ static void ensureMacSystemSessionObservers() {
             }
             BOOL shouldAnimate = options.animated && w.isVisible && host.displayLink && !host.app->prefersReducedMotion();
             if (shouldAnimate) {
+                [host wakeDisplay];
                 // Advance geometry and draw the new viewport in the same
                 // display-link frame instead of stretching the old drawable
                 // through AppKit's independent implicit window animation.
@@ -1852,6 +1867,7 @@ static void ensureMacSystemSessionObservers() {
                 if (completion) completion(res);
                 return res;
             }
+            [host wakeDisplay];
             return [host submitImmediateFrameWithOptions:options completion:std::move(completion)];
         });
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(accessibilityPreferencesChanged:)
@@ -1942,6 +1958,7 @@ static void ensureMacSystemSessionObservers() {
     // NSWorkspace normally posts on the main thread. Deliver the public hook
     // on that thread even if this changes in a future OS release.
     if (NSThread.isMainThread) {
+        [self wakeDisplay];
         if (self.app) lg::detail::WindowAccess::updatePreferences(*self.app, lg::querySystemPreferences());
     } else {
         __weak LiquidGlassHostDelegate* weakSelf = self;
@@ -1949,8 +1966,9 @@ static void ensureMacSystemSessionObservers() {
     }
 }
 
-- (void)windowDidBecomeKey:(NSNotification*)note { [self.metalView updateFocus]; }
-- (void)windowDidResignKey:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)windowDidResize:(NSNotification*)note { [self wakeDisplay]; }
+- (void)windowDidBecomeKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+- (void)windowDidResignKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 - (void)windowDidEnterFullScreen:(NSNotification*)note {
     (void)note;
     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, true);
@@ -1959,8 +1977,8 @@ static void ensureMacSystemSessionObservers() {
     (void)note;
     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, false);
 }
-- (void)applicationDidBecomeActive:(NSNotification*)note { [self.metalView updateFocus]; }
-- (void)applicationDidResignActive:(NSNotification*)note { [self.metalView updateFocus]; }
+- (void)applicationDidBecomeActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+- (void)applicationDidResignActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 
 - (void)updateDisplayLinkFrameRate {
     if (!self.displayLink) return;
@@ -1970,9 +1988,13 @@ static void ensureMacSystemSessionObservers() {
 }
 - (void)windowDidChangeScreen:(NSNotification*)note {
     (void)note;
+    [self wakeDisplay];
+    _renderer.invalidateFrame();
     [self updateDisplayLinkFrameRate];
 }
 - (void)windowVisibilityChanged:(NSNotification*)note {
+    [self wakeDisplay];
+    _renderer.invalidateFrame();
     // A display link can pause while a window is covered or on another Space.
     // Draw the current key state as soon as the window becomes visible again.
     if (self.displayLink && (self.window.occlusionState & NSWindowOcclusionStateVisible))
@@ -2176,6 +2198,8 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     if (!self.app) return;
     self.app->tick(dt);
     if (!self.app) return;
+    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible) &&
+        !_windowResizeActive && !self.popup.isVisible && !_renderer.hasPendingCapture()) return;
     const BOOL nativeButtons = self.app->windowConfig().macOSNativeWindowButtons;
     if (nativeButtons != self.nativeButtonsVisible) [self applyNativeWindowButtons:nativeButtons];
     _popupList.clear();
@@ -2187,8 +2211,14 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     lg::CursorShape nextCursor = effectiveCursorShape(_drawList);
     if (prevCursor != nextCursor && self.window.isKeyWindow)
         [nsCursorForShape(nextCursor) set];
-    _renderer.render(_drawList);
+    _renderer.renderIfChanged(_drawList);
     [self syncPopupAfterRender];
+    // Only the application knows when its animations, timers and producers
+    // are settled. Unchanged pixels alone cannot justify stopping tick().
+    if (self.idleRequested && !_windowResizeActive && !self.window.inLiveResize &&
+        _renderer.canPauseDisplayLink() && !self.popup.isVisible) {
+        self.displayLink.paused = YES;
+    }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
@@ -2629,6 +2659,15 @@ void triggerApplicationReopen() {
     bool hasVisible = liveWindowCount() > 0;
     if (NSThread.isMainThread) cb(hasVisible);
     else dispatch_async(dispatch_get_main_queue(), ^{ cb(liveWindowCount() > 0); });
+}
+
+void setMacDisplayLinkIdle(PlatformApp& app, bool idle) {
+    for (LiquidGlassHostDelegate* host in activeHosts) {
+        if (host.app != &app) continue;
+        if (idle) host.idleRequested = YES;
+        else [host wakeDisplay];
+        break;
+    }
 }
 
 size_t liveWindowCount() {
