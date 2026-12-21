@@ -112,8 +112,16 @@ int main() {
         hdrCtx.displayHeadroom = 2.5f;
         drawToolbarSurface(hdrCtx, dl, {10, 10, 140, 36});
         assert(dl.glassMain.size() == 1);
-        assert(dl.glassMain[0].hdrRestingExposure > 1.15f && dl.glassMain[0].hdrRestingRimStrength > 0.5f &&
-               dl.glassMain[0].hdrRestingRimStrength < 0.8f);
+        assert(dl.glassMain[0].hdrRestingExposure == GlassShine::restingExposure &&
+               dl.glassMain[0].hdrRestingRimStrength == GlassShine::defaults(false).rim);
+
+        dl.clear();
+        hdrCtx.darkMode = true;
+        drawToolbarSurface(hdrCtx, dl, {10, 10, 140, 36});
+        assert(dl.glassMain.size() == 1 &&
+               dl.glassMain[0].hdrRestingExposure == GlassShine::restingExposure &&
+               dl.glassMain[0].hdrRestingRimStrength == GlassShine::defaults(true).rim);
+        hdrCtx.darkMode = false;
 
         dl.clear();
         ElementContext sdrCtx;
@@ -135,8 +143,9 @@ int main() {
         dl.clear();
         drawTabSurface(hdrCtx, dl, {10, 10, 260, 30}, false, false);
         assert(dl.glassMain.size() == 1);
-        assert(dl.glassMain[0].hdrRestingExposure > 1.15f && dl.glassMain[0].hdrRestingRimStrength > 0.5f &&
-               dl.glassMain[0].hdrRestingRimStrength < 0.8f && dl.glassMain[0].hdrRestingSheenOpacity > 0.01f &&
+        assert(dl.glassMain[0].hdrRestingExposure == GlassShine::restingExposure &&
+               dl.glassMain[0].hdrRestingRimStrength == GlassShine::defaults(false).rim &&
+               dl.glassMain[0].hdrRestingSheenOpacity > 0.01f &&
                dl.glassMain[0].hdrRestingSheenOpacity < 0.05f && dl.glassMain[0].rimHighlightAmount >= 0.2f &&
                dl.glassMain[0].refractionAmount >= 9.0f);
 
