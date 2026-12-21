@@ -4,12 +4,12 @@
 namespace lg {
 
 struct TextAreaConfig {
-    bool wrap = true, useGlassSurface = false;
+    bool wrap = true, useGlassSurface = false, showFocusRing = true;
     float padX = 10, padY = 8, fontSize = 13, lineHeight = 19;
-    float cornerRadius = 8, borderWidth = 1, focusBorderWidth = 2;
+    float cornerRadius = 8, borderWidth = 1, focusBorderWidth = 2, focusHaloWidth = 0;
     FontWeight fontWeight = FontWeight::Regular;
     GlassStyleOverride glass;
-    std::optional<Vec4> fillColor, borderColor, focusBorderColor;
+    std::optional<Vec4> fillColor, borderColor, focusBorderColor, focusHaloColor;
     std::optional<Vec4> textColor, placeholderColor, selectionColor, caretColor;
 };
 
@@ -335,18 +335,28 @@ class TextArea {
         if (!state_.enabled) cfg.textColor = cfg.placeholderColor = tc.textDisabled;
         if (resolveStyle) resolveStyle(cfg, state_);
         bool focused = state_.focused && ctx.windowActive;
+        const float cr = resolveCornerRadius(cfg.cornerRadius, frame.h);
         if (cfg.useGlassSurface) {
             GlassEffect surface;
             surface.style = cfg.glass;
-            surface.radius = cfg.cornerRadius;
+            if (!surface.style.shadowAlpha) surface.style.shadowAlpha = 0.f;
+            if (!surface.style.shadowBlur) surface.style.shadowBlur = 0.f;
+            if (!surface.style.shadowOffsetY) surface.style.shadowOffsetY = 0.f;
+            surface.radius = cr;
             surface.overlay = overlay;
             surface.draw(ctx, out, frame, state_);
         }
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
-        auto edge = focused ? cfg.focusBorderColor.value_or(tc.focusRing) : cfg.borderColor.value_or(tc.separator);
-        rects.push_back(makeRectCmd(ctx, frame, resolveCornerRadius(cfg.cornerRadius, frame.h),
+        const bool ringActive = focused && cfg.showFocusRing;
+        if (ringActive && cfg.focusHaloWidth > 0.f) {
+            Vec4 halo = cfg.focusHaloColor.value_or(Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.28f));
+            float hw = cfg.focusHaloWidth;
+            rects.push_back(makeRectCmd(ctx, frame.inset(-hw), cr + hw, {}, halo, hw));
+        }
+        auto edge = ringActive ? cfg.focusBorderColor.value_or(tc.focusRing) : cfg.borderColor.value_or(tc.separator);
+        rects.push_back(makeRectCmd(ctx, frame, cr,
             cfg.fillColor.value_or(cfg.useGlassSurface ? Vec4{} : tc.fieldBg), edge,
-            std::max(0.f, focused ? cfg.focusBorderWidth : cfg.borderWidth)));
+            std::max(0.f, ringActive ? cfg.focusBorderWidth : cfg.borderWidth)));
 
         float px = std::max(0.f, cfg.padX), py = std::max(0.f, cfg.padY);
         float scale = ctx.custom ? clampf(ctx.custom->theme.fontScale,.5f,2.5f) : 1;

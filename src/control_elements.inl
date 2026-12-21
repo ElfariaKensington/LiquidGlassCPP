@@ -377,12 +377,12 @@ class GlassButton {
                         effect.style.rimHighlightAmount = state.enabled ? (dark ? 0.48f : 0.56f) : (dark ? 0.22f : 0.26f);
                     if (!effect.style.bleedAmount)
                         effect.style.bleedAmount = state.enabled ? (dark ? 0.42f : 0.16f) : (dark ? 0.20f : 0.09f);
-                    if (!effect.style.shadowOffsetY) effect.style.shadowOffsetY = dark ? 2.0f : 1.5f;
-                    if (!effect.style.shadowBlur) effect.style.shadowBlur = dark ? 8.0f : 7.0f;
+                    if (!effect.style.shadowOffsetY) effect.style.shadowOffsetY = dark ? 1.5f : 1.0f;
+                    if (!effect.style.shadowBlur) effect.style.shadowBlur = dark ? 5.0f : 4.0f;
                     if (!effect.style.shadowAlpha) {
                         effect.style.shadowAlpha = state.enabled
-                            ? (pressed ? (dark ? 0.14f : 0.035f) : (dark ? 0.24f : 0.085f))
-                            : (dark ? 0.08f : 0.03f);
+                            ? (pressed ? (dark ? 0.08f : 0.02f) : (dark ? 0.12f : 0.04f))
+                            : (dark ? 0.04f : 0.015f);
                     }
                 } else {
                     if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
@@ -482,11 +482,11 @@ inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out
     }
     effect.style.rimHighlightAmount = state.enabled ? (dark ? 0.48f : 0.56f) : (dark ? 0.22f : 0.26f);
     effect.style.bleedAmount = state.enabled ? (dark ? 0.42f : 0.16f) : (dark ? 0.20f : 0.09f);
-    effect.style.shadowOffsetY = dark ? 2.0f : 1.5f;
-    effect.style.shadowBlur = dark ? 8.0f : 7.0f;
+    effect.style.shadowOffsetY = dark ? 1.5f : 1.0f;
+    effect.style.shadowBlur = dark ? 5.0f : 4.0f;
     effect.style.shadowAlpha = state.enabled
-        ? (pressed ? (dark ? 0.14f : 0.035f) : (dark ? 0.24f : 0.085f))
-        : (dark ? 0.08f : 0.03f);
+        ? (pressed ? (dark ? 0.08f : 0.02f) : (dark ? 0.12f : 0.04f))
+        : (dark ? 0.04f : 0.015f);
     auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
     size_t before = glassLayer.size();
     effect.draw(toolbarGlassContext(ctx), out, r, state);

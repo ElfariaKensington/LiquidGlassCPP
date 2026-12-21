@@ -339,6 +339,23 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
                            config.onTrackColor.value_or(theme.systemGreen), t);
         if (drawTrack) drawTrack(c, out, r, state());
         else out.uiMainRects.push_back(makeRectCmd(c, r, resolveCornerRadius(config.trackRadius, r.h), ink(color)));
+        if (config.showOnOffLabels) {
+            if (t > 0.15f) {
+                const float barH = std::max(6.f, r.h * 0.38f);
+                const float barX = r.x + std::max(7.f, (r.w - config.knobWidth) * 0.45f);
+                out.uiMainRects.push_back(makeRectCmd(
+                    c, {barX - 0.75f, r.center().y - barH * 0.5f, 1.5f, barH}, 0.75f,
+                    Vec4::rgba(1.f, 1.f, 1.f, 0.85f * t)));
+            }
+            if (t < 0.85f) {
+                const float ringD = std::max(6.f, r.h * 0.36f);
+                const float ringX = r.right() - std::max(7.f, (r.w - config.knobWidth) * 0.45f);
+                out.uiMainRects.push_back(makeRectCmd(
+                    c, {ringX - ringD * 0.5f, r.center().y - ringD * 0.5f, ringD, ringD}, ringD * 0.5f,
+                    {}, Vec4::rgba(c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f,
+                                   (c.darkMode ? 0.42f : 0.28f) * (1.f - t)), 1.35f));
+            }
+        }
         float pad = std::min(r.w / 2, config.knobWidth / 2 + 2);
         knob(c, out, r, lerpf(r.x + pad, r.right() - pad, t), config.knobWidth, config.knobHeight,
              config.knobColor.value_or(Vec4::hex(0xffffff)), true);
