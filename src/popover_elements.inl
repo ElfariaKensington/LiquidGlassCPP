@@ -11,11 +11,15 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
                                     glassStyle.variant.value_or(GlassVariant::Menu));
     if (!local.glassOverlay.empty()) {
         auto &panel = local.glassOverlay.back();
-        panel.blurMix = clampf(1.0f * ctx.optBlur, 0.0f, 1.0f);
-        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
-        panel.rimHighlightAmount = (ctx.darkMode ? 0.56f : 0.78f) * ctx.optRim;
-        panel.fillColor = ctx.darkMode ? Vec4::hex(0x222226, .62f)
-                                       : Vec4::hex(0xfafafa, .58f);
+        panel.menuSurface = 1u;
+        panel.blurMix = clampf(0.96f * ctx.optBlur, 0.0f, 1.0f);
+        panel.refractionAmount = 20.0f * xf.scale * ctx.optRefract;
+        panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
+        panel.fillColor = ctx.darkMode ? Vec4::hex(0x202024, .56f)
+                                       : Vec4::hex(0xfbfbfc, .56f);
+        panel.shadowOffsetY = 6.0f * xf.scale;
+        panel.shadowBlur = 18.0f * xf.scale;
+        panel.shadowAlpha = (ctx.darkMode ? 0.24f : 0.095f) * ctx.optShadow * xf.opacity;
         applyGlassOverride(panel, glassStyle);
         if (glassStyle.cornerRadius)
             panel.shapes[0].radius = clampf(*glassStyle.cornerRadius * xf.scale, 0.f,

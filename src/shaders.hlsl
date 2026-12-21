@@ -399,7 +399,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             float dShadow = evalGlassGroupSDF(pt - float2(0.0, shadowOffsetY));
             // Integrated Gaussian across the offset silhouette, with a continuous
             // falloff around the entire shape.
-            float z = 2.0 * dShadow / shadowBlur;
+            float z = clamp(2.0 * dShadow / shadowBlur, -6.0, 6.0);
             float shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
             float shA = shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = float4(0.0, 0.0, 0.0, shA);
@@ -602,11 +602,12 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     }
 
     float bevelSlope = (blurMix < 0.05) ? pow(max(0.0, 1.0 - u), 2.35) : pow(max(0.0, 1.0 - u), 1.80);
-    float interactBoost = 1.0 + pressAmount * 0.22 + hoverAmount * 0.04;
+    float pressGate = (hdrPressShine > 0.0005) ? 1.0 : 0.0;
+    float interactBoost = 1.0 + pressAmount * pressGate * 0.22 + hoverAmount * 0.04;
     float2 refractPt = -n * bevelSlope * refractionAmount * interactBoost;
     float2 refractUV = refractPt / viewport;
 
-    float dispScale = dispersion * bevelSlope * (1.0 + pressAmount * 0.35);
+    float dispScale = dispersion * bevelSlope * (1.0 + pressAmount * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
     float rimBlurFloor = (blurMix > 0.75) ? 0.88 : 0.32;

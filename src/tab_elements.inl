@@ -323,6 +323,7 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
         tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.105f));
     }
     if (c.custom) applyGlassOverride(tab, c.custom->globalGlass);
+    tab.hdrPressShine = 0.0f;
     return tab;
 }
 
@@ -346,10 +347,14 @@ inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bo
             (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
         if (interactive) {
             glass.hoverAmount = hovered ? 1.f : 0.f;
-            glass.pressAmount = pressed ? 1.f : 0.f;
+            // Tabs must never emit HDR/refraction shine flashes on mouse down.
+            glass.pressAmount = 0.f;
+            (void)pressed;
         }
         glass.clipRect = clip;
         applyGlassOverride(glass, style);
+        glass.hdrPressShine = 0.f;
+        glass.pressAmount = 0.f;
         (overlay ? out.glassOverlay : out.glassMain).push_back(glass);
     } else
         (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(

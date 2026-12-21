@@ -462,16 +462,11 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     if (d > -aa) {
         if (cmd.shadowAlpha > 0.001 && cmd.shadowBlur > 0.1) {
             float dShadow = evalGlassGroupSDF(pt - float2(0.0, cmd.shadowOffsetY), cmd);
-            // Only cast shadow where dShadow is close/inside the shifted silhouette (prevents upward smudge above top edge!)
-            float shadowFactor = smoothstep(cmd.shadowBlur * 1.6, 0.0, max(0.0, dShadow));
-            if (menu || popover) {
-                // Integrated Gaussian across the shifted edge. Keep negative
-                // distances so the shadow falls off even under the lower lip.
-                float z = 2.0 * dShadow / cmd.shadowBlur;
-                shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
-            } else {
-                shadowFactor *= shadowFactor;
-            }
+            // Integrated Gaussian across the shifted edge for smooth, natural macOS elevation
+            // on all glass surfaces (panels, popovers, menus, buttons, and modal sheets).
+            // Clamp z so tanh() never overflows exp() to NaN on Metal fast-math GPUs.
+            float z = clamp(2.0 * dShadow / cmd.shadowBlur, -6.0, 6.0);
+            float shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
             float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = float4(0.0, 0.0, 0.0, shA);
         }
@@ -715,12 +710,13 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(1.0 - u, 2.35) : pow(1.0 - u, 1.80);
 
-    float interactBoost = 1.0 + cmd.pressAmount * 0.22 + cmd.hoverAmount * 0.04;
+    float pressGate = (cmd.hdrPressShine > 0.0005) ? 1.0 : 0.0;
+    float interactBoost = 1.0 + cmd.pressAmount * pressGate * 0.22 + cmd.hoverAmount * 0.04;
     float2 refractPt = -n * bevelSlope * cmd.refractionAmount * interactBoost;
     float2 refractUV = refractPt / viewport;
 
     // Optional chromatic dispersion along bevel normal (0.0 by default matching live macOS 27)
-    float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * 0.35);
+    float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
     // Heavy frosted glass (Regular/Menu) stays silky smooth all the way to the rim (zero smeared stripe blobs!);
