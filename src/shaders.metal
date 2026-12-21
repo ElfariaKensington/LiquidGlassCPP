@@ -313,14 +313,13 @@ static inline float3 sampleDualBlur(texture2d<float> sharpTex,
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 cuv = clamp(uv, float2(0.001), float2(0.999));
     if (blurMix <= 0.001) return sharpTex.sample(s, cuv).rgb;
-    float3 c0 = sharpTex.sample(s, cuv).rgb;
     float3 c1 = blurMedTex.sample(s, cuv).rgb;
-    float3 c2 = blurHeavyTex.sample(s, cuv).rgb;
     if (blurMix < 0.5) {
+        float3 c0 = sharpTex.sample(s, cuv).rgb;
         return mix(c0, c1, blurMix * 2.0);
-    } else {
-        return mix(c1, c2, (blurMix - 0.5) * 2.0);
     }
+    float3 c2 = blurHeavyTex.sample(s, cuv).rgb;
+    return mix(c1, c2, (blurMix - 0.5) * 2.0);
 }
 
 // Separable Gaussian, truncated at three sigma. Pair adjacent taps using
@@ -778,10 +777,14 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
-    float3 colR = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
-    float3 colG = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV,          localBlur);
-    float3 colB = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
-    float3 refracted = float3(colR.r, colG.g, colB.b);
+    // With zero dispersion the three color channels have identical UVs.
+    float3 refracted = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV, localBlur);
+    if (cmd.dispersion != 0.0) {
+        float3 colR = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
+        float3 colB = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
+        refracted.r = colR.r;
+        refracted.b = colB.b;
+    }
 
     // True outward optical rim bleed (matches CCD5257C bottom: soft colorful bevel glow blooming 4-6pt inward!)
     float3 outwardCol = refracted;

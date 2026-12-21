@@ -1,11 +1,14 @@
 #pragma once
 #include "math_types.hpp"
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <span>
 #include <vector>
+
+#define LG_HAS_IMAGE_REVISION 1
 
 namespace lg {
 
@@ -14,6 +17,7 @@ enum class ImageScale { Fit, Fill, Stretch };
 enum class ImageLayer { Backdrop, Main, Overlay };
 
 struct ImageStyle {
+    bool operator==(const ImageStyle&) const = default;
     ImageLayer layer = ImageLayer::Main;
     ImageScale scale = ImageScale::Fit;
     float opacity = 1;
@@ -36,6 +40,12 @@ struct NativeImageSurface {
 namespace detail {
 inline bool validImageSize(size_t w, size_t h) {
     return w && h && w <= 16384 && h <= 16384 && w*h <= 64u*1024*1024;
+}
+// A replacement image of the same size must never match an earlier paint.
+// A serial also lets frame caches release the underlying texture immediately.
+inline uint64_t nextImageRevision() {
+    static std::atomic<uint64_t> serial{0};
+    return serial.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 struct ImageData {
     int width, height;
@@ -67,6 +77,11 @@ public:
     explicit operator bool() const { return bool(data_); }
     int width() const { return data_ ? data_->width : 0; }
     int height() const { return data_ ? data_->height : 0; }
+    uint64_t revision() const { return data_ ? data_->revision : 0; }
+    // Borrowed until the next update. Never reads a GPU surface or converts channels.
+    std::span<const uint8_t> bgraPixels() const {
+        return hasNativeBGRAStorage() ? std::span<const uint8_t>(data_->pixels) : std::span<const uint8_t>{};
+    }
     bool hasNativeSurface() const { return data_ && data_->surface; }
     bool hasNativeBGRAStorage() const { return data_ && data_->bgraStorage; }
     std::shared_ptr<NativeImageSurface> nativeSurface() const { return data_ ? data_->surface : nullptr; }
@@ -117,7 +132,7 @@ public:
         data_->bgraStorage = false;
         data_->rgbaCache.clear();
         data_->pixelsDirty = true;
-        ++data_->revision;
+        data_->revision = detail::nextImageRevision();
         return true;
     }
     static Image fromNativeSurface(int w, int h, std::shared_ptr<NativeImageSurface> surface) {
@@ -125,6 +140,26 @@ public:
         if (!result.updateNativeSurface(w, h, std::move(surface))) return {};
         return result;
     }
+
+#if defined(_WIN32)
+    // Exchange a complete, tightly packed CEF paint for the previous allocation.
+    // Keep the image identity on same-size updates so D3D can reuse its texture.
+    bool exchangeBGRA(int w, int h, std::vector<uint8_t>& bytes) {
+        if (!detail::validImageSize(w, h) || bytes.size() != size_t(w) * h * 4) return false;
+        if (!data_ || width() != w || height() != h) {
+            data_ = std::make_shared<detail::ImageData>();
+            data_->width = w;
+            data_->height = h;
+        }
+        data_->pixels.swap(bytes);
+        data_->surface.reset();
+        data_->pixelsDirty = false;
+        data_->bgraStorage = true;
+        data_->rgbaCache.clear();
+        data_->revision = detail::nextImageRevision();
+        return true;
+    }
+#endif
 
     // A failed update preserves the previous pixels. Use fromPixels again on resize.
     bool update(std::span<const uint8_t> bytes, PixelFormat format = PixelFormat::RGBA8, size_t stride = 0) {
@@ -172,7 +207,7 @@ public:
         }
         data_->surface.reset();
         data_->pixelsDirty = false;
-        ++data_->revision;
+        data_->revision = detail::nextImageRevision();
         return true;
     }
 

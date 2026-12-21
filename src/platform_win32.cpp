@@ -849,6 +849,11 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return HTCLIENT;
         }
+        case WM_PAINT:
+        case WM_DISPLAYCHANGE:
+        case WM_SHOWWINDOW:
+            if (host->renderer) host->renderer->invalidateFrame();
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_ERASEBKGND:
             return 1;
         case WM_GETMINMAXINFO: {
@@ -2456,6 +2461,8 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             DispatchMessageW(&msg);
         }
         if (!running || appHost.quitRequested) break;
+        bool presented = false;
+        bool visible = false;
         for (auto it=windows.begin();it!=windows.end();) {
             auto& window = **it;
             auto& host = window.host;
@@ -2483,6 +2490,15 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
             if (!host.hwnd) continue;
             app.tick(dt);
+            if (!host.hwnd) continue;
+            // Keep timers, CEF, and background services alive without building
+            // a full glass scene for a minimized or hidden window.
+            if ((IsIconic(hwnd) || !IsWindowVisible(hwnd)) && !renderer.hasPendingCapture()) {
+                renderer.invalidateFrame();
+                if (host.popupHwnd && IsWindowVisible(host.popupHwnd)) ShowWindow(host.popupHwnd, SW_HIDE);
+                continue;
+            }
+            visible = true;
             window.popupList.clear();
             drawList.popupTarget = &window.popupList;
             drawList.popupRoom = computeWin32PopupRoom(host);
@@ -2503,7 +2519,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 if (GetCursorPos(&pt) && WindowFromPoint(pt) == hwnd)
                     SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(host.textCursor ? 32513 : 32512)));
             }
-            renderer.render(drawList);
+            presented |= renderer.renderIfChanged(drawList);
             syncWin32PopupAfterRender(host, renderer, window.popupList);
         }
         if (appHost.lifecycle.onBackgroundTick && running && !appHost.quitRequested) {
@@ -2515,9 +2531,12 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 cb(dtBg);
             }
         }
-        if (windows.empty() && appHost.lifecycle.keepAliveWithoutWindows && running && !appHost.quitRequested) {
-            DWORD waitMs = (DWORD)std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f);
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
+        if (!presented && running && !appHost.quitRequested &&
+            (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
+            // With no vsynced Present there is no implicit wait. New input
+            // wakes immediately, even if a nested message loop saw it first.
+            DWORD waitMs = visible ? 16 : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
+            MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
     if (!appHost.terminated) {
