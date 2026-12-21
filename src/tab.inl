@@ -142,6 +142,8 @@ class Tab {
             action();
             return true;
         }
+        if (captured_ == BodyHit && (e.type == E::MouseMove || e.type == E::PointerLeave))
+            shine_.update(frame.inset(2.5f, 3), {e.x,e.y});
         if (e.type == E::PointerLeave) {
             hovered_ = false;
             return captured_ != NoneHit;
@@ -182,6 +184,7 @@ class Tab {
         int target = hovered_ ? hit(boxes, point_) : NoneHit;
         if (e.type == E::MouseDown) {
             captured_ = target;
+            if (target == BodyHit) { shine_ = {}; shine_.update(frame.inset(2.5f, 3), point_); }
             if (target >= 0 && items_[target].onInput) return dispatch(target, e, boxes.items[target]);
             return target != NoneHit;
         }
@@ -210,8 +213,9 @@ class Tab {
         const Rect pill = frame.inset(2.5f, 3);
         if (style.drawBackground)
             style.drawBackground(ctx, out, pill, state());
-        else if (selected)
-            drawTabSurface(ctx, out, pill, hovered_, false, false, true, glassStyle, state().pressed);
+        else if (selected || captured_ == BodyHit)
+            drawTabSurface(ctx, out, pill, hovered_, false, false, true, glassStyle, captured_ == BodyHit,
+                           false, {}, &shine_);
         else if (hovered_)
             out.uiMainRects.push_back(makeRectCmd(ctx, pill, 15, toolbarInk(ctx, .05f)));
         auto boxes = layout();
@@ -246,6 +250,7 @@ class Tab {
     bool enabled_ = true;
     bool hovered_ = false;
     Vec2 point_;
+    GlassShineAnchor shine_;
     std::vector<Item> items_;
     bool dispatch(int i, const InputEvent &e, Rect slot) {
         auto input = items_[i].onInput;

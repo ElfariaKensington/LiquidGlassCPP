@@ -166,7 +166,16 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
             bool isCapsule = (s.radius >= min(s.hx, s.hy) - 0.5);
             float r = isCapsule ? min(scaledHalf.x, scaledHalf.y)
                                 : min(s.radius * min(sx, sy), min(scaledHalf.x, scaledHalf.y));
-            di = sdSquircleBox(local, scaledHalf, r);
+            if (cmd.toolbarSurface == 2u && isCapsule && r > 0.0 && scaledHalf.x > r) {
+                // Blend the horizontal lip into the rounded cap over half a radius.
+                float straight = scaledHalf.x - r;
+                float x = abs(local.x) - straight;
+                float blend = x > 0.0 ? 0.55 * r : min(straight, 0.70 * r);
+                float shoulder = 1.0 - smoothstep(0.0, blend, abs(x));
+                di = length(float2(max(x, 0.0), local.y)) - r + 0.26 * shoulder;
+            } else {
+                di = sdSquircleBox(local, scaledHalf, r);
+            }
         }
         d = (i == 0) ? di : smin(d, di, cmd.mergeSmoothness);
     }
@@ -455,6 +464,32 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     bool popover = cmd.shapeCount == 2u && cmd.shapes[1].radius < -0.5;
     bool menu = cmd.menuSurface != 0u;
     bool floatingPanel = cmd.menuSurface == 2u;
+    bool toolbarButton = cmd.toolbarSurface == 2u;
+    // Keep the stronger white reflection local to bright toolbar backgrounds.
+    float brightButton = 0.0;
+    float backdropLuma = 0.0;
+    // On wide strips, let the highlight fall off toward neighboring buttons.
+    float localPress = cmd.pressAmount;
+    float wide = 0.0;
+    float roundButton = 0.0;
+    if (toolbarButton && localPress > 0.0 && cmd.hdrPressShine > 0.0005) {
+        float halfHeight = max(1.0, cmd.shapes[0].hy);
+        float aspect = cmd.shapes[0].hx / halfHeight;
+        wide = smoothstep(2.05, 3.8, aspect);
+        if (!dark) {
+            roundButton = 1.0 - smoothstep(1.0, 1.11, aspect);
+            float dx = (pt.x - cmd.pointerX) / (4.05 * halfHeight);
+            localPress *= mix(1.0, 0.45 * exp(-dx * dx), wide);
+        }
+    }
+    // Give single interactive controls the same press lighting without changing their silhouette.
+    bool pressedControl = localPress > 0.0 && cmd.shapeCount == 1u && !menu;
+    if ((toolbarButton || pressedControl) && !dark) {
+        constexpr sampler bgSampler(filter::linear, address::clamp_to_edge);
+        float3 bg = blurMedTex.sample(bgSampler, sourceUV).rgb;
+        backdropLuma = dot(bg, float3(0.2126, 0.7152, 0.0722));
+        brightButton = smoothstep(0.78, 0.96, backdropLuma);
+    }
     bool selectedTab = cmd.tabContact > 0.0;
     float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
@@ -513,6 +548,12 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             outsideCol.a *= max(0.0, nOut.y);
             contactAlpha = (dark ? 0.94 * capWeight : (0.014 * max(0.0, nOut.y) + 0.045 * capWeight)) * cmd.tabContact;
             contactWidth = 0.50;
+        }
+        if (toolbarButton && !dark) {
+            float horizontal = nOut.y * nOut.y;
+            contactAlpha *= mix(0.78, 0.12 + 0.58 * max(nOut.y, 0.0), horizontal);
+            contactAlpha += brightButton * (0.036 * capWeight + 0.031 * max(-nOut.y, 0.0) - 0.014 * max(nOut.y, 0.0));
+            contactAlpha *= 1.0 - 0.40 * localPress;
         }
         if ((menu || popover) && contactAlpha > 0.001) {
             contactAlpha = 0.12 + 0.16 * capWeight;
@@ -724,12 +765,12 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(1.0 - u, 2.35) : pow(1.0 - u, 1.80);
 
     float pressGate = (cmd.hdrPressShine > 0.0005) ? 1.0 : 0.0;
-    float interactBoost = 1.0 + cmd.pressAmount * pressGate * 0.22 + cmd.hoverAmount * 0.04;
+    float interactBoost = 1.0 + localPress * pressGate * 0.22 + cmd.hoverAmount * 0.04;
     float2 refractPt = -n * bevelSlope * cmd.refractionAmount * interactBoost;
     float2 refractUV = refractPt / viewport;
 
     // Optional chromatic dispersion along bevel normal (0.0 by default matching live macOS 27)
-    float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
+    float dispScale = cmd.dispersion * bevelSlope * (1.0 + localPress * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
     // Heavy frosted glass (Regular/Menu/Popover) stays 100% creamy blur with zero sharp ghosting;
@@ -778,7 +819,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float2 ptrDir = ptrVec / max(1.0, ptrDist);
     float hGate = (cmd.hdrHoverShine > 0.0005) ? 1.0 : 0.0;
     float pGate = (cmd.hdrPressShine > 0.0005) ? 1.0 : 0.0;
-    float2 effLightDir = normalize(mix(diagKey, ptrDir, cmd.hoverAmount * 0.14 * hGate + cmd.pressAmount * 0.30 * pGate));
+    float2 effLightDir = normalize(mix(diagKey, ptrDir, cmd.hoverAmount * 0.14 * hGate + localPress * 0.30 * pGate));
 
     float ndlTL = max(0.0, dot(n,  effLightDir));
     float ndlBR = max(0.0, dot(n, -diagKey));
@@ -787,6 +828,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 
     // Single seamless specular edge right on the glass silhouette (d = -0.22pt) + soft 4.5pt luminous caustic bevel glow!
     float lipDistance = floatingPanel ? (distIn - 0.36) / 0.62 : (distIn - 0.22) / 0.50;
+    if (toolbarButton) lipDistance = dark ? (distIn - 0.36) / 0.47 : (distIn - 0.46) / 0.48;
     float crispRim = exp(-lipDistance * lipDistance);
     float bevelGlow = dark
         ? (exp(-distIn / 4.2) * (0.16 + 0.14 * abs(n.y)))
@@ -802,18 +844,35 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float pressShineGain = clamp(cmd.hdrPressShine / 0.25, 0.0, 1.35);
     float hoverShineGain = clamp(cmd.hdrHoverShine / 0.20, 0.0, 1.35);
     float pressMask = (cmd.shapeCount > 1u)
-        ? (smoothstep(76.0, 28.0, ptrDist) * cmd.pressAmount)
-        : (exp(-(ptrDist * ptrDist) / (120.0 * 120.0)) * cmd.pressAmount);
+        ? (smoothstep(76.0, 28.0, ptrDist) * localPress)
+        : (exp(-(ptrDist * ptrDist) / (120.0 * 120.0)) * localPress);
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
     // Tint rim & bevel glow with the outward refracted color so glass edges bloom organically like CCD5257C bottom!
     float3 rimTint = mix(float3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), cmd.bleedAmount * 0.75);
     if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
         // Horizontal highlights taper off before the vertical cap.
-        float lip = distIn / 0.85;
+        float lip = distIn / (toolbarButton ? 0.84 : 0.85);
         spec = cmd.rimHighlightAmount * (exp(-lip * lip) + 0.30 * exp(-distIn / 2.7))
              * (selectedTab ? n.y * n.y : 0.16 + 0.84 * n.y * n.y);
     }
-    glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
+    float lipWeight = 1.0;
+    if (toolbarButton) {
+        // The specular band fades before the side wall, even along the straight lip.
+        GlassShapeGPU button = cmd.shapes[0];
+        float inset = button.hx - abs(pt.x - button.cx) / (button.scale * button.stretchX);
+        float endFade = smoothstep(0.30, 1.56, inset / button.hy);
+        lipWeight = dark ? mix(0.65, 1.0, endFade * endFade) : endFade;
+        float vertical = (pt.y - cmd.shapes[0].cy) / cmd.shapes[0].hy;
+        if (dark) {
+            // A dim shoulder above the center and a brighter lower bevel.
+            glassCol += 0.008 * vertical;
+            spec *= 0.95;
+        } else {
+            float lower = max(n.y, 0.0);
+            spec *= mix(0.89, 0.32 * (1.0 - lower), localPress);
+        }
+    }
+    glassCol += lipWeight * rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
 
     // Subtle vertical glass trough for frosted pills / cards (isLens returned early above)
     if (selectedTab) {
@@ -852,11 +911,21 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     // 4. Interactive Pointer-Following HDR/EDR Shining (independently controllable for hover & mouse-down touch)
     glassCol = clamp(glassCol, 0.0, 1.0);
     float effHoverAmt = cmd.hoverAmount * (cmd.hdrHoverShine > 0.0005 ? 1.0 : 0.0);
-    float effPressAmt = cmd.pressAmount * (cmd.hdrPressShine > 0.0005 ? 1.0 : 0.0);
+    float effPressAmt = localPress * (cmd.hdrPressShine > 0.0005 ? 1.0 : 0.0);
     if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
         float hoverMask = exp(-(ptrDist * ptrDist) / (68.0 * 68.0)) * effHoverAmt;
-        float touchCore = exp(-(ptrDist * ptrDist) / (36.0 * 36.0)) * effPressAmt;
+        float touchCore = exp(-(ptrDist * ptrDist) / (54.0 * 54.0)) * effPressAmt;
         float touchHalo = exp(-(ptrDist * ptrDist) / (96.0 * 96.0)) * effPressAmt;
+        if (toolbarButton && !dark) {
+            // The lower bevel gathers the press highlight across the group.
+            float depth = (pt.y - cmd.shapes[0].cy) / cmd.shapes[0].hy;
+            touchCore = mix(touchCore, effPressAmt, 0.6) * smoothstep(-1.0, -0.3, depth);
+        }
+        if (toolbarButton) {
+            // Cover compact capsules at peak intensity, retaining local falloff on long strips.
+            touchCore = mix(effPressAmt, touchCore, wide);
+            touchHalo = mix(effPressAmt, touchHalo, wide);
+        }
 
         // Subtle SDR-visible hue lift gated independently by hover/press shine controls
         float3 hueDir = normalize(glassCol + float3(0.08));
@@ -870,13 +939,34 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         float hoverRim  = rimEdge * exp(-(ptrDist * ptrDist) / (80.0 * 80.0)) * effHoverAmt;
         float touchRim  = rimEdge * exp(-(ptrDist * ptrDist) / (98.0 * 98.0)) * effPressAmt;
 
+        if (toolbarButton && !dark) {
+            // The press lifts the face while the existing bevel stays visible.
+            touchRim *= 0.12 * max(0.0, -n.y);
+        }
+
         // Extended Dynamic Range (EDR > 1.0) shine scaled linearly by library hdrHoverShine / hdrPressShine
         float darkBody = dark ? 0.30 : 1.00;
         float3 hdrHover = (float3(0.16, 0.17, 0.19) * (hoverMask * (dark ? 0.36 : 1.0) * (1.0 - cmd.hoverRimBias))
                          + float3(0.28, 0.30, 0.34) * hoverRim) * cmd.hdrHoverShine;
-        float3 hdrTouch = (float3(0.46, 0.49, 0.54) * (touchCore * darkBody)
-                         + float3(0.18, 0.20, 0.23) * (touchHalo * darkBody)
+        constexpr float3 coreTint = float3(0.46, 0.49, 0.54);
+        constexpr float3 haloTint = float3(0.18, 0.20, 0.23);
+        float3 hdrTouch = (coreTint * (touchCore * darkBody)
+                         + haloTint * (touchHalo * darkBody)
                          + float3(0.68, 0.72, 0.78) * touchRim) * cmd.hdrPressShine;
+        if (dark) hdrTouch *= 1.3;
+        if (!dark && (toolbarButton || pressedControl)) {
+            // Keep the calibrated press brightness where the core and halo peak together.
+            float peakLuma = dot(coreTint + haloTint, float3(0.2126, 0.7152, 0.0722));
+            float deficit = clamp(0.99 - backdropLuma, 0.0, 0.04);
+            float faceGain = (0.90 + brightButton * (0.96 + 13.0 * deficit)) / peakLuma;
+            faceGain *= 1.0 - 0.60 * roundButton * (1.0 - brightButton) + 0.28 * wide * brightButton;
+            if (toolbarButton) {
+                // Fade out the extra pressure light before it overlaps the resting reflection.
+                float face = mix(1.0, smoothstep(0.0, 3.0, distIn), wide);
+                faceGain = mix(1.14 - 0.88 * brightButton, faceGain, face);
+            }
+            hdrTouch *= faceGain;
+        }
         float maxHeadroom = max(1.0, cmd.hdrMaxHeadroom);
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHeadroom);
     }
@@ -906,7 +996,28 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
                 ? smoothstep(0.24, 0.46, abs(yNorm - 0.5)) * (1.0 - n.x * n.x * 0.75) * 0.10
                 : smoothstep(0.72, 0.96, yNorm) * (1.0 - n.x * n.x * 0.80) * 0.08;
         }
-        float emission = max(0.0, ceiling - 1.0) * (rimMask + botBevel + lowerBody) * strength;
+        if (toolbarButton) {
+            strength *= lipWeight * n.y * n.y * n.y * n.y;
+            if (!dark) strength *= 1.0 + (1.35 - 2.35 * localPress) * botDir;
+        }
+        // Keep midtone controls on the original exposure curve.
+        float headroom = max(0.0, ceiling - 1.0);
+        float rimGain = toolbarButton && !dark ? min(0.095, headroom) : headroom;
+        float emission = rimGain * (rimMask + botBevel + lowerBody) * strength;
+        if (toolbarButton && brightButton > 0.0) {
+            // Preserve the narrow specular peak above diffuse white on pale chrome.
+            float shoulder = 1.0 - smoothstep(0.15, 0.94, lipWeight);
+            float edge = (distIn - 0.28 - 0.20 * shoulder) / (0.53 - 0.10 * shoulder);
+            float peak = exp(-edge * edge) * n.y * n.y;
+            peak *= 0.39 + 0.52 * lipWeight + 0.09 * smoothstep(0.92, 1.0, lipWeight);
+            peak *= smoothstep(0.02, 0.25, distIn);
+            float depth = (pt.y - cmd.shapes[0].cy) / cmd.shapes[0].hy;
+            float deficit = clamp(0.99 - backdropLuma, 0.0, 0.04);
+            float diffuse = (0.177 + 0.072 * depth + 5.5 * deficit) * (1.0 - peak);
+            float gain = brightButton * min(1.0, cmd.hdrRestingRimStrength / 0.16);
+            float reflection = headroom * (diffuse + (0.91 + 3.8 * deficit) * peak);
+            emission = mix(emission, reflection, gain);
+        }
         glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
     }
 

@@ -72,6 +72,7 @@ struct GlassInteractionState {
     bool ticked = false;
     Vec2 pressOrigin{};
     Vec2 pointer{};
+    std::optional<Vec2> shinePoint;
     Spring1D hoverSpring{0.0f, 0.20f, 0.86f};
     Spring1D pressSpring{0.0f, 0.14f, 0.66f};
     Spring1D scaleSpring{1.0f, 0.22f, 0.62f};
@@ -81,33 +82,51 @@ struct GlassInteractionState {
     void reset() {
         captured = hovered = pressed = false;
         pressOrigin = pointer = {};
+        shinePoint.reset();
     }
     void onPointerDown(Vec2 pt) {
         captured = hovered = pressed = true;
         pressOrigin = pointer = pt;
+        shinePoint = pt;
     }
-    void onPointerMove(Vec2 pt, bool inside) {
+    void onPointerMove(Vec2 pt, bool inside, Rect bounds = {}) {
+        if (inside) {
+            shinePoint = pt;
+        } else if (hovered && bounds.w > 0 && bounds.h > 0 && bounds.contains(pointer)) {
+            // Intersect only the first outgoing segment. Clamping each subsequent
+            // sample would slide the reflection along the edge during drag-out.
+            shinePoint = GlassShineAnchor::exitPoint(pointer, pt, bounds);
+        }
         pointer = pt;
         hovered = inside;
         pressed = captured && inside;
     }
-    bool onPointerUp(Vec2 pt, bool inside) {
-        pointer = pt;
+    bool onPointerUp(Vec2 pt, bool inside, Rect bounds = {}) {
+        onPointerMove(pt, inside, bounds);
         bool commit = captured && inside;
         captured = pressed = false;
-        hovered = inside;
         return commit;
     }
+    void applyShinePoint(GlassCmdGPU& cmd) const {
+        if (!shinePoint) return;
+        cmd.pointerX = shinePoint->x;
+        cmd.pointerY = shinePoint->y;
+    }
+    // Capture owns the elastic motion. Leaving the hit area only disarms the action.
+    static float resisted(float travel, float limit) {
+        float ratio = travel / limit;
+        return travel / std::sqrt(1.0f + ratio * ratio);
+    }
     Vec2 targetOffset() const {
-        if (!captured || !pressed) return {0.0f, 0.0f};
+        if (!captured) return {0.0f, 0.0f};
         Vec2 d = pointer - pressOrigin;
-        return {clampf(d.x * 0.14f, -4.5f, 4.5f), clampf(d.y * 0.14f, -3.5f, 3.5f)};
+        return {resisted(d.x * 0.14f, 4.5f), resisted(d.y * 0.14f, 3.5f)};
     }
     Vec2 targetStretch() const {
-        if (!captured || !pressed) return {1.0f, 1.0f};
+        if (!captured) return {1.0f, 1.0f};
         Vec2 d = pointer - pressOrigin;
-        float ax = std::min(0.06f, std::abs(d.x) * 0.0022f);
-        float ay = std::min(0.06f, std::abs(d.y) * 0.0022f);
+        float ax = resisted(std::abs(d.x) * 0.0022f, 0.06f);
+        float ay = resisted(std::abs(d.y) * 0.0022f, 0.06f);
         return {clampf(1.0f + ax - ay * 0.5f, 0.94f, 1.07f),
                 clampf(1.0f + ay - ax * 0.5f, 0.94f, 1.07f)};
     }
@@ -115,7 +134,7 @@ struct GlassInteractionState {
               float pressScale = 0.955f, float hoverScale = 1.015f) {
         ticked = true;
         bool effHover = enabled && hovered;
-        bool effPress = enabled && pressed;
+        bool effPress = enabled && captured;
         hoverSpring.target = effHover ? 1.0f : 0.0f;
         pressSpring.target = effPress ? 1.0f : 0.0f;
         if (reducedMotion) {
@@ -143,11 +162,11 @@ struct GlassInteractionState {
     }
     float effectivePress(bool active) const {
         if (!active) return 0.0f;
-        return ticked ? clampf(pressSpring.value, 0.0f, 1.0f) : (pressed ? 1.0f : 0.0f);
+        return ticked ? clampf(pressSpring.value, 0.0f, 1.0f) : (captured ? 1.0f : 0.0f);
     }
     float effectiveScale(bool active, bool motion) const {
         if (!active || !motion) return 1.0f;
-        return ticked ? clampf(scaleSpring.value, 0.85f, 1.15f) : (pressed ? 0.965f : 1.0f);
+        return ticked ? clampf(scaleSpring.value, 0.85f, 1.15f) : (captured ? 0.965f : 1.0f);
     }
     Vec2 effectiveOffset(bool active, bool motion) const {
         if (!active || !motion) return {0.0f, 0.0f};
@@ -272,13 +291,13 @@ class GlassButton {
         case InputEvent::Cancel: cancel(); return false;
         case InputEvent::PointerLeave:
             state_.hovered = state_.pressed = false;
-            interaction_.hovered = interaction_.pressed = false;
+            interaction_.onPointerMove({e.x, e.y}, false, hitTest ? Rect{} : bounds());
             return captured_;
         case InputEvent::MouseMove: {
             bool in = inside();
             state_.hovered = in;
             state_.pressed = captured_ && in;
-            interaction_.onPointerMove({e.x, e.y}, in);
+            interaction_.onPointerMove({e.x, e.y}, in, hitTest ? Rect{} : bounds());
             return captured_;
         }
         case InputEvent::MouseDown:
@@ -294,7 +313,7 @@ class GlassButton {
             bool in = inside();
             captured_ = state_.pressed = false;
             state_.hovered = in;
-            interaction_.onPointerUp({e.x, e.y}, in);
+            interaction_.onPointerUp({e.x, e.y}, in, hitTest ? Rect{} : bounds());
             if (state_.hovered && !repeated_) performClick();
             return true;
         }
@@ -315,10 +334,10 @@ class GlassButton {
         if (!ctx.windowActive) state.focused = state.pressed = false;
         state.focused &= ctx.showButtonFocusRings;
         bool active = state.enabled && ctx.windowActive;
-        const bool motion = interactiveMotion && !nativeGlassCapsule;
+        const bool motion = interactiveMotion;
         Vec2 offset = interaction_.effectiveOffset(active, motion);
         float scale = nativeGlassCapsule
-            ? ((active && state.pressed) ? 0.985f : 1.0f)
+            ? ((active && captured_) ? 0.985f : 1.0f)
             : interaction_.effectiveScale(active, motion);
         Vec2 stretch = interaction_.effectiveStretch(active, motion);
         Rect visualR{r.x + offset.x, r.y + offset.y, r.w, r.h};
@@ -347,10 +366,6 @@ class GlassButton {
                     const bool pressed = active && state.pressed;
                     if (!effect.style.variant)
                         effect.style.variant = emphasized ? GlassVariant::Tinted : GlassVariant::ControlPill;
-                    effect.style.enableHoverHdrShine = false;
-                    effect.style.enablePressHdrShine = false;
-                    effect.style.hdrHoverShine = 0.0f;
-                    effect.style.hdrPressShine = 0.0f;
                     if (emphasized) {
                         Vec4 accent = pressed ? theme.accentBlueClicked : theme.accentBlue;
                         accent.w = state.enabled ? (dark ? 0.88f : 0.90f) : 0.44f;
@@ -389,15 +404,15 @@ class GlassButton {
                 }
                 auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
                 size_t before = glassLayer.size();
-                effect.draw(toolbarGlassContext(ctx), out, visualR, state);
+                effect.draw(ctx, out, visualR, state);
                 if (glassLayer.size() > before) {
                     auto& cmd = glassLayer.back();
-                    if (nativeGlassCapsule) {
-                        cmd.hoverAmount = 0.0f;
-                        cmd.pressAmount = 0.0f;
-                    } else {
+                    interaction_.applyShinePoint(cmd);
+                    if (!nativeGlassCapsule) {
                         cmd.hoverAmount = interaction_.effectiveHover(active);
                         cmd.pressAmount = interaction_.effectivePress(active);
+                    } else if (active && captured_) {
+                        cmd.pressAmount = 1.f;
                     }
                     if (cmd.shapeCount > 0) {
                         cmd.shapes[0].scale = scale;
@@ -469,10 +484,6 @@ inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out
     effect.clip = clip;
     effect.radius = -1.0f;
     effect.style.variant = GlassVariant::ControlPill;
-    effect.style.enableHoverHdrShine = false;
-    effect.style.enablePressHdrShine = false;
-    effect.style.hdrHoverShine = 0.0f;
-    effect.style.hdrPressShine = 0.0f;
     effect.style.fillColor = dark
         ? Vec4::rgba(0.24f, 0.24f, 0.28f, state.enabled ? (pressed ? 0.56f : 0.42f) : 0.22f)
         : Vec4::rgba(1.00f, 1.00f, 1.00f, state.enabled ? (pressed ? 0.36f : 0.62f) : 0.34f);
@@ -487,13 +498,8 @@ inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out
     effect.style.shadowAlpha = state.enabled
         ? (pressed ? (dark ? 0.08f : 0.02f) : (dark ? 0.12f : 0.04f))
         : (dark ? 0.04f : 0.015f);
-    auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
-    size_t before = glassLayer.size();
-    effect.draw(toolbarGlassContext(ctx), out, r, state);
-    if (glassLayer.size() > before) {
-        glassLayer.back().hoverAmount = 0.0f;
-        glassLayer.back().pressAmount = 0.0f;
-    }
+
+    effect.draw(ctx, out, r, state);
 }
 
 // Content-area push button: compact rounded rectangle, steady on hover,

@@ -52,7 +52,7 @@ inline void drawGlassCloseButton(const ElementContext &ctx, DrawList &local, Rec
     theme.textPrimary.w = .72f;
     Rect disk = xf.rect(clear.inset(-press));
     auto button =
-        makeGlassCmd(toolbarGlassContext(ctx), disk, disk.w * .5f, GlassVariant::ControlPill, {}, {}, hover, press);
+        makeGlassCmd(ctx, disk, disk.w * .5f, GlassVariant::ControlPill, {}, {}, hover, press);
     button.shadowAlpha *= .26f * xf.opacity;
     button.shadowBlur = 5.f * xf.scale;
     button.shadowOffsetY = 2.f * xf.scale;

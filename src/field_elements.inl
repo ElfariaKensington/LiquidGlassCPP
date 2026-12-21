@@ -220,6 +220,8 @@ template <class Config, bool secure = false> class BasicTextField : public Field
             blur();
             return false;
         }
+        if (capture_ != Part::Outside && (e.type == InputEvent::MouseMove || e.type == InputEvent::PointerLeave))
+            editor.pressShine.update(bounds(), {e.x, e.y});
         switch (e.type) {
         case InputEvent::Cancel:
             cancelPress();
@@ -238,6 +240,7 @@ template <class Config, bool secure = false> class BasicTextField : public Field
                 editor.handleMouseDown(e.x, e.clickCount, e.shift, seconds);
                 selectionChanged(anchor, caret);
             }
+            editor.pressShine.update(bounds(), {e.x, e.y});
             state_.hovered = state_.pressed = true;
             return true;
         case InputEvent::MouseMove: {
@@ -313,7 +316,7 @@ template <class Config, bool secure = false> class BasicTextField : public Field
         if (!state_.enabled || !editor.canEdit()) cfg.showClearButton = false;
         bool focused = state_.focused && ctx.windowActive;
         float hover = state_.enabled && state_.hovered;
-        float press = state_.enabled && state_.pressed;
+        float press = state_.enabled && capture_ != Part::Outside;
         if constexpr (search)
             clear_ = drawGlassSearchBar(ctx, out, renderer, tc, r, editor, focused, focused, cfg.placeholder,
                                         overlay, &cfg, hover, press);
