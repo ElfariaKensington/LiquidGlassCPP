@@ -17,7 +17,7 @@ struct PreferenceToolbarStyle {
 class PreferenceToolbar {
     std::optional<std::string> hovered_, captured_, released_;
     float hoverTime_ = 0;
-    Spring1D press_{0, .22f, .85f};
+    GlassInteractionState interaction_;
 
     static const ToolbarLayout::Slot* slotAt(const ToolbarLayout& layout, Vec2 point) {
         for (const auto& slot : layout.visibleItems)
@@ -152,12 +152,17 @@ public:
     }
     void resetInteraction() {
         hovered_.reset(); captured_.reset(); released_.reset();
-        hoverTime_ = 0; press_.snap(0);
+        hoverTime_ = 0;
+        interaction_ = {};
     }
-    void tick(float dt) {
+    void tick(float dt, bool reducedMotion = false) {
         if (hovered_ && !captured_) hoverTime_ += std::max(0.f, dt);
-        press_.step(std::max(0.f, dt));
-        if (press_.value < .001f && !captured_) released_.reset();
+        if (!captured_ && !released_) return;
+        interaction_.step(dt, true, reducedMotion);
+        if (released_ && interaction_.effectivePress(true) < .001f &&
+            interaction_.offsetSpring.value().lenSq() < .0001f &&
+            (interaction_.stretchSpring.value() - Vec2{1,1}).lenSq() < .000001f)
+            released_.reset();
     }
     bool input(const InputEvent& event) {
         using E = InputEvent;
@@ -167,26 +172,38 @@ public:
             if (event.keyCode == KeyCode::Escape && captured_) { resetInteraction(); return true; }
             return keyboardNavigation && navigate(event, slots);
         }
-        if (event.type != E::MouseMove && event.type != E::MouseDown && event.type != E::MouseUp) return false;
+        if (event.type != E::MouseMove && event.type != E::MouseDown &&
+            event.type != E::MouseUp && event.type != E::PointerLeave) return false;
         Vec2 point{event.x, event.y};
-        updateHover(slots, point);
+        if (event.type == E::PointerLeave) { hovered_.reset(); hoverTime_ = 0; }
+        else updateHover(slots, point);
         if (event.type == E::MouseDown) {
             const auto* slot = slotAt(slots, point);
             if (!slot) return false;
             captured_ = slot->state.enabled ? std::optional(slot->id) : std::nullopt;
             released_.reset();
-            if (captured_) press_.snap(1);
+            interaction_ = {};
+            if (captured_) {
+                interaction_.onPointerDown(point);
+                interaction_.pressSpring = Spring1D{1, .22f, .85f};
+            }
             hoverTime_ = 0;
             return true;
         }
-        if (event.type == E::MouseUp && captured_) {
-            auto id = *captured_;
-            captured_.reset(); released_ = id; press_.target = 0;
-            hoverTime_ = 0;
-            if (slots.hit(point) == id) model.perform(id);
+        if (!captured_) return false;
+        const auto* slot = slots.find(*captured_);
+        if (!slot || !slot->state.enabled) { resetInteraction(); return true; }
+        const bool inside = event.type != E::PointerLeave && slot->frame.contains(point);
+        if (event.type != E::MouseUp) {
+            interaction_.onPointerMove(point, inside, slot->frame);
             return true;
         }
-        return captured_.has_value();
+        const bool commit = interaction_.onPointerUp(point, inside, slot->frame);
+        released_ = captured_;
+        captured_.reset();
+        hoverTime_ = 0;
+        if (commit) model.perform(slot->id);
+        return true;
     }
 
     void draw(const ElementContext& ctx, DrawList& out, Renderer* renderer = nullptr) const {
@@ -196,14 +213,24 @@ public:
             auto& state = slot.state;
             Rect r = slot.frame;
             const bool interactive = ctx.windowActive && state.enabled;
-            state.hovered = interactive && r.contains(ctx.mouse);
+            const bool tracking = interactive && (captured_ == slot.id || released_ == slot.id);
+            state.hovered = interactive && (!captured_ || captured_ == slot.id) && r.contains(ctx.mouse);
             state.pressed = interactive && captured_ == slot.id && state.hovered;
+            const bool motion = tracking && style.selectionGlass.effectIsInteractive.value_or(true) &&
+                                (!ctx.custom || ctx.custom->globalGlass.effectIsInteractive.value_or(true));
+            const auto offset = interaction_.effectiveOffset(interactive, motion);
+            const auto stretch = interaction_.effectiveStretch(interactive, motion);
+            // Translate content with its glass without resizing text or moving the hit target.
+            r.x += offset.x;
+            r.y += offset.y;
             float radius = clampf(style.cornerRadius, 0, std::min(r.w,r.h) * .5f);
             Vec4 clip{r.x,r.y,r.w,r.h};
-            float lift = (state.pressed || released_ == slot.id) && interactive ? clampf(press_.value,0,1) : 0;
-            if (state.selected || state.pressed) {
+            float lift = tracking ? clampf(interaction_.pressSpring.value, 0, 1) : 0;
+            if (state.selected || lift > .001f) {
                 auto variant = style.selectionGlass.variant.value_or(GlassVariant::ControlPill);
-                auto glass = makeGlassCmd(ctx, r, radius, variant, {}, {}, state.hovered ? .4f : 0, lift);
+                const auto surface = r.inset(r.w * (1 - stretch.x) * .5f, r.h * (1 - stretch.y) * .5f);
+                auto glass = makeGlassCmd(ctx, surface, radius, variant, {}, {}, state.hovered ? .4f : 0, lift);
+                if (tracking) interaction_.applyShinePoint(glass);
                 // A preferences selection is a shallow inset material. Its
                 // fine rim remains visible over both light and dark sheets.
                 glass.refractionAmount *= .42f;
@@ -213,9 +240,12 @@ public:
                 glass.shadowBlur = 4;
                 glass.shadowOffsetY = 1;
                 applyGlassOverride(glass, style.selectionGlass, variant == GlassVariant::LensKnob);
+                const float opacity = state.selected ? 1.f : lift;
+                glass.transparency = 1.f - (1.f - glass.transparency) * opacity;
                 out.glassOverlay.push_back(glass);
                 Vec4 edge = Vec4::hex(ctx.darkMode ? 0xffffff : 0, ctx.darkMode ? .12f : .09f);
-                out.uiOverlayRects.push_back(makeRectCmd(ctx,r,radius,{},edge,.5f));
+                edge.w *= opacity;
+                out.uiOverlayRects.push_back(makeRectCmd(ctx,surface,radius,{},edge,.5f));
             } else if (state.hovered) {
                 auto fill = style.hoverFill.value_or(Vec4::hex(ctx.darkMode ? 0xffffff : 0, .04f));
                 out.uiOverlayRects.push_back(makeRectCmd(ctx,r,radius,fill));

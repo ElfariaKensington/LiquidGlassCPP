@@ -296,6 +296,8 @@ class TextArea {
             return false;
         }
         if (e.type == E::Cancel) { release(); return false; }
+        if (state_.pressed && (e.type == E::MouseMove || e.type == E::PointerLeave))
+            editor.pressShine.update(frame, {e.x,e.y});
         if (e.type == E::PointerLeave) { state_.hovered = false; return state_.pressed; }
         bool inside = frame.contains({e.x,e.y});
         if (!editor.isSelectable && state_.focused) blur();
@@ -318,6 +320,7 @@ class TextArea {
             if (!inside) return !endEditing();
             focus();
             if (!state_.focused) return false;
+            editor.pressShine.update(frame, {e.x,e.y});
             state_.hovered = state_.pressed = true;
         } else if (e.type == E::MouseMove) {
             state_.hovered = inside;
@@ -365,6 +368,7 @@ class TextArea {
             surface.radius = cr;
             surface.overlay = overlay;
             surface.draw(ctx, out, frame, state_);
+            if (state_.pressed) editor.pressShine.apply((overlay ? out.glassOverlay : out.glassMain).back(), frame);
         }
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         const bool ringActive = focused && cfg.showFocusRing;

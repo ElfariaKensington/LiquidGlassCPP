@@ -132,7 +132,7 @@ class PopUpButton {
             effect.overlay = overlay;
             effect.radius = config.cornerRadius;
             if (!s.enabled) effect.style.opacity = effect.style.opacity.value_or(1.f) * .55f;
-            effect.draw(toolbarGlassContext(ctx), out, r, s);
+            effect.draw(ctx, out, r, s);
         } else drawPopUpButtonBackground(ctx, out, r, &config, s, {}, overlay);
         float pad = clampf(config.padX, 0, r.w * .5f);
         float width = drawIndicator || !indicator.empty() ? std::min(16.f, r.w - pad) : 0;

@@ -187,18 +187,46 @@ static void glassButtonTouchDownAndDrag() {
     assert(out.glassOverlay[0].shapes[0].stretchX > 1.01f);
     assert(out.glassOverlay[0].shapes[0].stretchY < 1.0f);
 
-    // 3. Drag outside cancels press and snaps back; MouseUp outside does NOT trigger click
+    // 3. Dragging outside disarms the action but keeps following the captured pointer.
+    auto settledShape = [&] {
+        for (int i = 0; i < 50; ++i) b.tick(.016f);
+        out.clear();
+        b.draw(ctx, out);
+        return out.glassOverlay.at(0).shapes[0];
+    };
+    assert(b.input(pointer(InputEvent::MouseMove, 185, 56)));
+    const auto justOutside = settledShape();
+    assert(justOutside.cx > b.frame.center().x && justOutside.stretchX > 1.f);
+    assert(out.glassOverlay[0].pressAmount > .99f);
+    assert(near(out.glassOverlay[0].pointerX, b.frame.right()) && near(out.glassOverlay[0].pointerY, 56));
     assert(b.input(pointer(InputEvent::MouseMove, 260, 56)));
     assert(!b.state().pressed);
-    assert(b.input(pointer(InputEvent::MouseUp, 260, 56)));
+    const auto farther = settledShape();
+    assert(farther.cx > justOutside.cx && farther.stretchX > justOutside.stretchX);
+    assert(farther.cx <= b.frame.center().x + 4.5f && farther.stretchX <= 1.06f);
+    assert(b.input(pointer(InputEvent::MouseMove, 90, 130)));
+    const auto below = settledShape();
+    assert(below.cy > b.frame.center().y && below.stretchY > 1.f && below.stretchX < 1.f);
+    assert(near(out.glassOverlay[0].pointerX, b.frame.right()) && near(out.glassOverlay[0].pointerY, 56));
+    assert(b.input(pointer(InputEvent::MouseUp, 90, 130)));
+    b.tick(.016f);
+    out.clear();
+    b.draw(ctx, out);
+    assert(out.glassOverlay[0].pressAmount > 0 && near(out.glassOverlay[0].pointerX, b.frame.right()));
+    const auto released = settledShape();
+    assert(near(released.cy, b.frame.center().y) && near(released.stretchY, 1.f));
     assert(clicks == 0);
 
     // 4. Touch down -> drag out -> drag back inside -> MouseUp commits once
     assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
-    assert(b.input(pointer(InputEvent::MouseMove, 260, 56)));
+    assert(b.input(pointer(InputEvent::MouseMove, 130, 88)));
     assert(!b.state().pressed);
+    settledShape();
+    assert(near(out.glassOverlay[0].pointerX, 110) && near(out.glassOverlay[0].pointerY, 72));
     assert(b.input(pointer(InputEvent::MouseMove, 100, 56)));
     assert(b.state().pressed);
+    settledShape();
+    assert(near(out.glassOverlay[0].pointerX, 100) && near(out.glassOverlay[0].pointerY, 56));
     assert(b.input(pointer(InputEvent::MouseUp, 100, 56)));
     assert(clicks == 1);
 
@@ -211,6 +239,15 @@ static void glassButtonTouchDownAndDrag() {
     assert(near(out.glassOverlay[0].shapes[0].cx, b.frame.center().x));
     assert(near(out.glassOverlay[0].shapes[0].stretchX, 1.0f));
     assert(out.glassOverlay[0].pressAmount > 0.9f);
+    b.input(pointer(InputEvent::Cancel, 130, 56));
+
+    b.nativeGlassCapsule = true;
+    assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
+    assert(b.input(pointer(InputEvent::MouseMove, 10, 56)));
+    assert(settledShape().cx < b.frame.center().x);
+    b.input(pointer(InputEvent::FocusLost, 10, 56));
+    assert(near(settledShape().cx, b.frame.center().x));
+    assert(!b.input(pointer(InputEvent::MouseUp, 90, 56)) && clicks == 1);
 
     // 6. Stateless drawGlassButton automatically detects ctx.pointerDown press shine & scale
     out.clear();

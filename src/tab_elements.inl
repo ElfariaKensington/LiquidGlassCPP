@@ -319,7 +319,6 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     tab.shadowAlpha = (dark ? .08f : .011f) * c.optShadow;
     tab.shadowOffsetY = 3;
     tab.shadowBlur = 6;
-    tab.hdrPressShine = 0.0f;
     if (lifted) {
         tab.shadowAlpha *= 3;
         tab.shadowBlur = 7;
@@ -328,20 +327,16 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
                                                c.custom->globalGlass.hdrRestingRimStrength);
     if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
-        tab.hdrRestingExposure = 1.26f;
-        tab.hdrRestingRimStrength = dark ? .18f : .72f;
         tab.hdrRestingSheenOpacity = dark ? .01f : .025f;
-        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.11f));
     }
     if (c.custom) applyGlassOverride(tab, c.custom->globalGlass);
-    tab.hdrPressShine = 0.0f;
     return tab;
 }
 
 inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bool hovered = false,
                            bool editing = false, bool compactHover = false, bool blank = false,
                            const GlassStyleOverride &style = {}, bool pressed = false,
-                           bool overlay = false, Vec4 clip = {}) {
+                           bool overlay = false, Vec4 clip = {}, const GlassShineAnchor* shine = nullptr) {
     bool dark = c.darkMode;
     const bool black = dark && c.blackBackdrop;
     auto fill = dark ? Vec4::hex(black ? 0x141414 : 0x424245) : Vec4::hex(blank ? 0xEBEBEB : 0xEFEFEF);
@@ -354,18 +349,13 @@ inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bo
             glass.hdrRestingRimStrength = 0.f;
             glass.hdrRestingSheenOpacity = 0.f;
         }
-        const bool interactive = !editing &&
-            (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true));
-        if (interactive) {
-            glass.hoverAmount = hovered ? 1.f : 0.f;
-            // Tabs must never emit HDR/refraction shine flashes on mouse down.
-            glass.pressAmount = 0.f;
-            (void)pressed;
+        if (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true)) {
+            glass.hoverAmount = hovered && !editing ? 1.f : 0.f;
+            glass.pressAmount = pressed ? 1.f : 0.f;
+            if (pressed && shine) shine->apply(glass, pill);
         }
         glass.clipRect = clip;
         applyGlassOverride(glass, style);
-        glass.hdrPressShine = 0.f;
-        glass.pressAmount = 0.f;
         (overlay ? out.glassOverlay : out.glassMain).push_back(glass);
     } else
         (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
@@ -432,9 +422,15 @@ inline void drawTabLabel(const ElementContext &c, DrawList &out, const std::stri
     }
 }
 
-inline void drawLiftedTab(const ElementContext &c, DrawList &layer, Rect card, float t = 0) {
+inline void drawLiftedTab(const ElementContext &c, DrawList &layer, Rect card, float t = 0,
+                          const GlassShineAnchor* shine = nullptr) {
     if (t == 0) {
-        layer.glassOverlay.push_back(makeTabGlassCmd(c, card, 1, true));
+        auto glass = makeTabGlassCmd(c, card, 1, true);
+        if (shine && c.windowActive && (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true))) {
+            glass.pressAmount = 1.f;
+            shine->apply(glass, card);
+        }
+        layer.glassOverlay.push_back(glass);
     } else {
         layer.uiOverlayRects.push_back(makeRectCmd(c, card, lerpf(15, 2, t),
                                                    Vec4::hex(c.darkMode ? 0x262628 : 0xffffff, .88f + .12f * t),

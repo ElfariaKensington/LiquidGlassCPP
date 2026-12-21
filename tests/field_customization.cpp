@@ -178,7 +178,36 @@ static void secureFields() {
     area.draw(ctx,out,renderer);
     assert(out.texts.back().text == masked);
 }
+static void pressShineCapture() {
+    ElementContext ctx;
+    ctx.windowActive = true;
+    ctx.displayHeadroom = 2;
+    Renderer renderer;
+    TextField field;
+    field.frame = {0, 0, 180, 30};
+    field.config.useGlassSurface = true;
+    auto draw = [&](InputEvent::Type type, float x, float y) {
+        auto e = InputEvent::signal(type);
+        e.x = x; e.y = y;
+        ctx.mouse = {x, y};
+        field.input(e);
+        DrawList out;
+        field.draw(ctx, out, renderer);
+        return out.glassMain.at(0);
+    };
+    draw(InputEvent::MouseDown, 40, 15);
+    auto edge = draw(InputEvent::MouseMove, 80, 45);
+    assert(edge.pressAmount > 0 && edge.hdrPressShine > 0);
+    assert(edge.pointerX == 60 && edge.pointerY == 30);
+    auto far = draw(InputEvent::MouseMove, 320, 100);
+    assert(far.pressAmount > 0 && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY);
+    auto back = draw(InputEvent::MouseMove, 90, 10);
+    assert(back.pointerX == 90 && back.pointerY == 10);
+    assert(draw(InputEvent::MouseUp, 320, 100).pressAmount == 0);
+}
+
 int main() {
+    pressShineCapture();
     secureFields();
     editingPolicy();
     callbacks();

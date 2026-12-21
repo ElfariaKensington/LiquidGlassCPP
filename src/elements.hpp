@@ -17,6 +17,25 @@
 
 namespace lg {
 
+// The display reports linear headroom. The intermediate glass buffer stores
+// extended sRGB, with the host's HDR limit already in that encoding.
+inline float toolbarGlassCeiling(const GlassCmdGPU& cmd, float exposure) {
+    if (cmd.hdrDisplayHeadroom <= 1.02f || cmd.hdrMaxHeadroom <= 1.f) return 1.f;
+    const float linear = std::min(cmd.hdrDisplayHeadroom, exposure);
+    return std::min(cmd.hdrMaxHeadroom, 1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
+}
+
+// Resolve after backdrop adaptation, which can switch the appearance per surface.
+struct GlassShine {
+    float hover, press, rim;
+    static constexpr float restingExposure = 1.36f;
+    static constexpr float pressedExposure = 1.45f;
+
+    static constexpr GlassShine defaults(bool dark) {
+        return dark ? GlassShine{.0448f, .0672f, .65f} : GlassShine{.008064f, .051744f, .16f};
+    }
+};
+
 // Shared optical and viewport context passed to Liquid Glass UI elements.
 struct ElementContext {
     float vpW = 1280.0f;
@@ -35,8 +54,9 @@ struct ElementContext {
     float optFillAlpha = 1.0f;
     bool enableHoverHdrShine = true; // Independently toggle hover pointer-following HDR shine
     bool enablePressHdrShine = true; // Independently toggle mouse-down/touch HDR shine
-    float hdrHoverShine = 0.16f;     // Refined default hover shine (0 = off, 1 = strong)
-    float hdrPressShine = 0.24f;     // Refined default mouse-down/touch shine (0 = off, 1 = strong)
+    // Negative selects the appearance default. Zero explicitly disables the effect.
+    float hdrHoverShine = -1.f;
+    float hdrPressShine = -1.f;
     float hdrMaxHeadroom = 1.26f;    // Subtle EDR ceiling in extended sRGB (1.0 = pure SDR)
     float displayHeadroom = 1.0f;   // Linear headroom from the window's display
     float hdrRestingExposure = 1.0f;
@@ -237,29 +257,29 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.viewportW          = ctx.vpW;
     cmd.viewportH          = ctx.vpH;
     cmd.clipRect           = clip;
-    cmd.hdrHoverShine      = ctx.enableHoverHdrShine ? std::max(0.0f, ctx.hdrHoverShine) : 0.0f;
-    cmd.hdrPressShine      = ctx.enablePressHdrShine ? std::max(0.0f, ctx.hdrPressShine) : 0.0f;
+    const auto shine = GlassShine::defaults(ctx.darkMode);
+    const float hover = ctx.hdrHoverShine < 0.f ? shine.hover : ctx.hdrHoverShine;
+    const float press = ctx.hdrPressShine < 0.f ? shine.press : ctx.hdrPressShine;
+    cmd.hdrHoverShine      = ctx.enableHoverHdrShine ? hover : 0.f;
+    cmd.hdrPressShine      = ctx.enablePressHdrShine ? press : 0.f;
     cmd.hdrMaxHeadroom     = std::max(1.0f, ctx.hdrMaxHeadroom);
     cmd.hdrDisplayHeadroom = ctx.windowActive ? std::max(1.0f, ctx.displayHeadroom) : 1.0f;
     cmd.hdrRestingExposure = std::max(1.0f, ctx.hdrRestingExposure);
     cmd.hdrRestingRimStrength = clampf(ctx.hdrRestingRimStrength, 0, 1);
     cmd.hdrRestingSheenOpacity = clampf(ctx.hdrRestingSheenOpacity, 0, 1);
-    cmd.hoverRimBias            = 0.0f;
+    const bool control = effVar == GlassVariant::ControlPill || effVar == GlassVariant::Tinted;
+    cmd.hoverRimBias = control ? .97f : 0.f;
+    if (control) {
+        cmd.hdrMaxHeadroom = toolbarGlassCeiling(cmd, GlassShine::pressedExposure);
+        if (cmd.hdrDisplayHeadroom > 1.02f && ctx.hdrRestingExposure <= 1.f) {
+            cmd.hdrRestingExposure = GlassShine::restingExposure;
+            cmd.hdrRestingRimStrength = shine.rim;
+        }
+    }
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
     return cmd;
-}
-
-// Compact buttons concentrate the pointer highlight into a narrow rim.
-// Keep the highlight visible with about 7% headroom above white on press.
-// Explicit host overrides are applied after this adjustment.
-inline ElementContext toolbarGlassContext(ElementContext ctx) {
-    constexpr float gain = 0.28f;
-    ctx.hdrHoverShine *= gain;
-    ctx.hdrPressShine *= gain;
-    ctx.hdrMaxHeadroom = 1.f + (ctx.hdrMaxHeadroom - 1.f) * gain;
-    return ctx;
 }
 
 inline UIRectCmdGPU makeRectCmd(const ElementContext& ctx, const Rect& r, float radius,
@@ -592,6 +612,36 @@ enum class TextEditAction {
     Cancelled = 3,
 };
 
+// Store the light in local coordinates so a moving tab carries its exit point.
+struct GlassShineAnchor {
+    Vec2 unit{.5f, .5f};
+    bool tracking = false, outside = false;
+
+    static Vec2 exitPoint(Vec2 from, Vec2 to, Rect bounds) {
+        const Vec2 d = to - from;
+        float t = 1.f;
+        if (d.x != 0) t = std::min(t, ((d.x > 0 ? bounds.right() : bounds.x) - from.x) / d.x);
+        if (d.y != 0) t = std::min(t, ((d.y > 0 ? bounds.bottom() : bounds.y) - from.y) / d.y);
+        return from + d * t;
+    }
+    Vec2 point(Rect r) const { return {r.x + unit.x * r.w, r.y + unit.y * r.h}; }
+    void update(Rect r, Vec2 p) {
+        if (r.w <= 0 || r.h <= 0) return;
+        bool left = !r.contains(p);
+        if (left && outside) return;
+        if (left) p = exitPoint(point(r), p, r);
+        unit = {clampf((p.x-r.x)/r.w, 0, 1), clampf((p.y-r.y)/r.h, 0, 1)};
+        outside = left;
+        tracking = true;
+    }
+    void apply(GlassCmdGPU& glass, Rect r) const {
+        if (!tracking) return;
+        const auto p = point(r);
+        glass.pointerX = p.x;
+        glass.pointerY = p.y;
+    }
+};
+
 struct TextEditState {
 private:
     bool secureEntry_ = false;
@@ -602,6 +652,17 @@ public:
     float scrollX = 0.0f;
     float lastEditTime = -10.0f;
     bool mouseSelecting = false;
+    GlassShineAnchor pressShine;
+    float fieldPress(const ElementContext& ctx, Rect r, float amount) {
+        if (amount >= 0) return clampf(amount, 0, 1);
+        if (!ctx.pointerDown || !ctx.windowActive) {
+            pressShine = {};
+            return 0;
+        }
+        if (!pressShine.tracking && !mouseSelecting && !r.contains(ctx.mouse)) return 0;
+        pressShine.update(r, ctx.mouse);
+        return 1;
+    }
 
     // These policies govern interactive edits. The host can still bind a
     // value with setText(). A nonselectable field is also read-only.
@@ -896,6 +957,7 @@ public:
     }
 
     void handleMouseDown(float mouseX, int clickCount, bool shiftHeld, float nowTime) {
+        pressShine = {};
         if (!isSelectable) return;
         clampOffsets();
         float localX = mouseX - lastTextOriginX + scrollX;
@@ -925,6 +987,7 @@ public:
     }
 
     void handleMouseUp() {
+        pressShine = {};
         mouseSelecting = false;
     }
 
@@ -1180,7 +1243,7 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     std::string ph = (cfg && !cfg->placeholder.empty()) ? cfg->placeholder : placeholder;
     bool inBar = r.contains(ctx.mouse);
     float effHover = (hoverAmt >= 0.0f) ? clampf(hoverAmt, 0.0f, 1.0f) : (inBar ? 1.0f : 0.0f);
-    float effPress = (pressAmt >= 0.0f) ? clampf(pressAmt, 0.0f, 1.0f) : ((inBar && ctx.pointerDown) ? 1.0f : 0.0f);
+    float effPress = state.fieldPress(ctx, r, pressAmt);
     float effScale = (scale > 0.0f) ? scale
                                     : ((effPress > 0.01f) ? lerpf(1.0f, 1.032f, effPress)
                                                           : lerpf(1.0f, 1.012f, effHover));
@@ -1188,6 +1251,7 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
     GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {},
                                  effHover, effPress, clampf(focusAmt, 0.0f, 1.0f), effScale);
+    if (effPress > 0) state.pressShine.apply(g, r);
     g.shadowOffsetY = 0.f;
     g.shadowBlur = 0.f;
     g.shadowAlpha = 0.f;
@@ -1264,7 +1328,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
     if (cfg) cr = resolveCornerRadius(cfg->cornerRadius, r.h);
     bool inField = r.contains(ctx.mouse);
     float effHover = (hoverAmt >= 0.0f) ? clampf(hoverAmt, 0.0f, 1.0f) : (inField ? 1.0f : 0.0f);
-    float effPress = (pressAmt >= 0.0f) ? clampf(pressAmt, 0.0f, 1.0f) : ((inField && ctx.pointerDown) ? 1.0f : 0.0f);
+    float effPress = state.fieldPress(ctx, r, pressAmt);
     float effScale = (scale > 0.0f) ? scale
                                     : ((effPress > 0.01f) ? lerpf(1.0f, 1.022f, effPress)
                                                           : lerpf(1.0f, 1.008f, effHover));
@@ -1275,6 +1339,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
         if (cfg) effScale = 1.f;
         const float glassFocus = (cfg && !cfg->showFocusRing) ? 0.f : (cfg ? 0.f : fa);
         auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, glassFocus, effScale);
+        if (effPress > 0) state.pressShine.apply(g, r);
         if (!cfg || !cfg->glass.variant) {
             g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
             g.refractionHeight = std::min(7.5f, cr * .65f) * ctx.optBevel;

@@ -5,13 +5,6 @@ namespace lg {
 // same origin for drawing, hit testing and browser viewport sizing.
 inline constexpr float toolbarGlassUnderlap = 8.f;
 
-// The display reports linear headroom. The intermediate glass buffer stores
-// extended sRGB, with the host's HDR limit already in that encoding.
-inline float toolbarGlassCeiling(const GlassCmdGPU& cmd, float exposure) {
-    if (cmd.hdrDisplayHeadroom <= 1.02f || cmd.hdrMaxHeadroom <= 1.f) return 1.f;
-    const float linear = std::min(cmd.hdrDisplayHeadroom, exposure);
-    return std::min(cmd.hdrMaxHeadroom, 1.055f * std::pow(linear, 1.f / 2.4f) - .055f);
-}
 
 // Pass the actual chrome bounds. Only the refractive material extends into
 // the page. Frost controls the blur independently of the optical footprint.
@@ -151,7 +144,7 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     // A held control grows about the group's center. At 2x each end
     // moves two pixels and adjacent symbols stay attached to the material.
     float scale = 1 + 2 * lift / frame.w;
-    auto glass = makeGlassCmd(toolbarGlassContext(c), frame.inset(.5f, 0), frame.h / 2,
+    auto glass = makeGlassCmd(c, frame.inset(.5f, 0), frame.h / 2,
                               glassStyle.variant.value_or(GlassVariant::ControlPill), {}, {}, hover, lift, 0, 1,
                               scale, 1 + 2 * lift / frame.h);
     if (c.frostedToolbar && c.darkMode) {
@@ -176,15 +169,6 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     glass.shadowBlur = 6;
     // Keep the center legible while the rim reacts to pointer movement.
     if (!c.custom || !c.custom->globalGlass.hoverRimBias) glass.hoverRimBias = .97f;
-    // Enable calibrated macOS resting bottom/top specular shine on active HDR displays
-    // when neither the host context nor global overrides opted out or customized it.
-    const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
-                                               c.custom->globalGlass.hdrRestingRimStrength);
-    if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
-        glass.hdrRestingExposure = 1.24f;
-        glass.hdrRestingRimStrength = c.darkMode ? .16f : .68f;
-        glass.hdrMaxHeadroom = std::max(glass.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.095f));
-    }
     applyGlassOverride(glass, glassStyle);
     if (!interactive) glass.hoverAmount = glass.pressAmount = 0;
     if (c.windowActive)

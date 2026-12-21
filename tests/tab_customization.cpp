@@ -82,6 +82,19 @@ void capture() {
     Tab tab;
     ElementContext ctx;
     tab.frame = {0, 0, 180, 36};
+    ctx.windowActive = true;
+    ctx.displayHeadroom = 2;
+    check(tab.input(pointer(E::MouseDown, 40), ctx));
+    check(tab.input(pointer(E::MouseMove, 190), ctx));
+    auto far = pointer(E::MouseMove, 280);
+    far.y = 80;
+    check(tab.input(far, ctx));
+    DrawList out;
+    tab.draw(ctx, out);
+    const auto& glass = out.glassMain.at(0);
+    check(glass.pressAmount > 0 && glass.hdrPressShine > 0);
+    check(glass.pointerX == 177.5f && glass.pointerY == 18);
+    tab.input(pointer(E::MouseUp, 280), ctx);
     Tab::Item item;
     std::vector<E::Type> events;
     item.onInput = [&](const E &e, Rect slot) {
