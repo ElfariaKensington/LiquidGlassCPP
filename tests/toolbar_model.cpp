@@ -248,7 +248,16 @@ static void preferenceSymbols() {
     sficons::rasterizeSymbol("unknown",19,2,generic,w,h);
     const char* symbols[]={"gearshape","square.on.square","rectangle.and.pencil.and.ellipsis",
         "magnifyingglass","lock","hand.raised","sparkles","globe","puzzlepiece.extension",
-        "gearshape.2","wrench.and.screwdriver","shield.lefthalf.filled"};
+        "gearshape.2","wrench.and.screwdriver","shield.lefthalf.filled",
+        "puzzlepiece.extension.fill","book","checkmark.shield.fill","checkmark.circle.fill",
+        "exclamationmark.circle.fill","hand.raised.fill","safari","eyeglasses","chevron.up",
+        "video.fill","mic.fill","location.fill","arrow.down.circle.fill","macwindow.on.rectangle",
+        "bell.badge.fill","gearshape.fill","clock.fill","fireworks","hammer.fill","paintbrush.fill",
+        "person.crop.circle","chevron.right.2","lock.shield.fill","eye.slash.circle.fill",
+        "arrow.uturn.backward","speaker.slash.fill","speaker.wave.2.fill","link","doc.on.doc",
+        "printer","return","chevron.backward","ellipsis","laptopcomputer","square.stack.fill",
+        "square.stack","star.fill","rectangle.stack","photo","arrow.down","eye.slash.fill",
+        "exclamationmark.shield.fill","exclamationmark.triangle.fill","shield.slash.fill"};
     for (auto symbol : symbols) {
         sficons::rasterizeSymbol(symbol,19,2,alpha,w,h);
         assert(alpha!=generic && *std::max_element(alpha.begin(),alpha.end())>180);

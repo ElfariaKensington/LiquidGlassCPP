@@ -155,6 +155,7 @@ struct Win32Host {
     POINT panPoint{};
     bool momentum = false;
     bool nativeGestureActive = false;
+    InputEvent lastNativeGestureEvent = InputEvent::signal(InputEvent::Scroll);
     std::chrono::steady_clock::time_point nativeGestureDeadline{};
     bool wheelGesture = false;
     InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
@@ -243,6 +244,17 @@ static void finishWheelGesture(Win32Host& host, ScrollPhase phase = ScrollPhase:
     auto end = host.lastWheelEvent;
     end.phase = phase;
     end.dx = end.dy = end.magnification = 0;
+    if (host.app) host.app->onInput(end);
+}
+
+static void cancelNativeGesture(Win32Host& host) {
+    if (!host.nativeGestureActive) return;
+    host.nativeGestureActive = false;
+    auto end = host.lastNativeGestureEvent;
+    end.phase = host.momentum ? ScrollPhase::MomentumEnded : ScrollPhase::Cancelled;
+    end.dx = end.dy = end.magnification = 0;
+    host.momentum = false;
+    host.zoomDistance = 0;
     if (host.app) host.app->onInput(end);
 }
 
@@ -913,7 +925,8 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_KILLFOCUS:
             finishWheelGesture(*host, ScrollPhase::Cancelled);
-            host->nativeGestureActive = false;
+            cancelNativeGesture(*host);
+            host->lastWheelTime = {};
             host->altDownSolo = false;
             host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
             cancelCapture(*host, hwnd);
@@ -1027,31 +1040,42 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             auto handle = reinterpret_cast<HGESTUREINFO>(lp);
             if (!GetGestureInfo(handle,&info) || (info.dwID != GID_ZOOM && info.dwID != GID_PAN))
                 return DefWindowProcW(hwnd,msg,wp,lp);
-            if (info.dwFlags & GF_BEGIN) finishWheelGesture(*host);
+            auto ie = InputEvent::signal(info.dwID == GID_ZOOM ? InputEvent::Magnify : InputEvent::Scroll);
+            const auto now = std::chrono::steady_clock::now();
+            if (host->nativeGestureActive && now >= host->nativeGestureDeadline) cancelNativeGesture(*host);
+            const bool begins = (info.dwFlags & GF_BEGIN) || !host->nativeGestureActive ||
+                                host->lastNativeGestureEvent.type != ie.type;
+            if (begins) {
+                cancelNativeGesture(*host);
+                finishWheelGesture(*host);
+                if (info.dwFlags & GF_END) {
+                    CloseGestureInfoHandle(handle);
+                    return 0;
+                }
+            }
             host->nativeGestureActive = !(info.dwFlags & GF_END);
-            host->nativeGestureDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+            host->nativeGestureDeadline = now + std::chrono::milliseconds(500);
             POINT pt{info.ptsLocation.x,info.ptsLocation.y};
             ScreenToClient(hwnd,&pt);
-            auto ie = InputEvent::signal(info.dwID == GID_ZOOM ? InputEvent::Magnify : InputEvent::Scroll);
             ie.x = pt.x/host->scale;
             ie.y = pt.y/host->scale;
             ie.precise = true;
             fillMods(ie);
             ie.phase = info.dwFlags & GF_END ? ScrollPhase::Ended :
-                       info.dwFlags & GF_BEGIN ? ScrollPhase::Began : ScrollPhase::Changed;
+                       begins ? ScrollPhase::Began : ScrollPhase::Changed;
             if (info.dwID == GID_ZOOM) {
                 double distance = double(info.ullArguments & 0xffffffffu);
-                if (!(info.dwFlags & GF_BEGIN) && host->zoomDistance > 0 && distance > 0)
+                if (!begins && host->zoomDistance > 0 && distance > 0)
                     ie.magnification = float(distance/host->zoomDistance-1);
                 host->zoomDistance = distance;
             } else {
-                if (!(info.dwFlags & GF_BEGIN)) {
+                if (!begins) {
                     ie.dx = (pt.x-host->panPoint.x)/host->scale;
                     ie.dy = (pt.y-host->panPoint.y)/host->scale;
                 }
                 host->panPoint = pt;
-                if (info.dwFlags & GF_BEGIN) host->momentum = false;
-                if ((info.dwFlags & GF_INERTIA) && !host->momentum) {
+                if (begins) host->momentum = false;
+                if (!begins && (info.dwFlags & GF_INERTIA) && !host->momentum) {
                     auto release = ie;
                     release.phase = ScrollPhase::Ended;
                     release.dx = release.dy = 0;
@@ -1065,6 +1089,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             CloseGestureInfoHandle(handle);
+            host->lastNativeGestureEvent = ie;
             host->app->onInput(ie);
             return 0;
         }
@@ -1082,7 +1107,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const bool touchpad = GetCurrentInputMessageSource(&source) && source.deviceType == IMDT_TOUCHPAD;
             const auto now = std::chrono::steady_clock::now();
             if (host->nativeGestureActive && now < host->nativeGestureDeadline) return 0;
-            host->nativeGestureActive = false;
+            cancelNativeGesture(*host);
             if (host->wheelGesture && now >= host->wheelDeadline) finishWheelGesture(*host);
             const bool continuing = host->wheelGesture;
             const bool rapidStream = host->lastWheelTime.time_since_epoch().count() != 0 &&
@@ -2450,6 +2475,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             lastTime = now;
             detail::WindowAccess::FrameScope frameScope(&app);
             if (host.wheelGesture && now >= host.wheelDeadline) finishWheelGesture(host);
+            if (host.nativeGestureActive && now >= host.nativeGestureDeadline) cancelNativeGesture(host);
             stepResizeAnimation(host, now);
             stepAlphaAnimation(host, now);
             syncWin32MenuBar(host, host.menuRevealRevision);
