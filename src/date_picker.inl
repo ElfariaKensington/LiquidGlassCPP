@@ -124,6 +124,7 @@ private:
         SegmentKind kind;
         std::string text;
         std::string trailingSep;
+        float trailingSepW = 0.0f;
         Rect rect{};
     };
 
@@ -361,12 +362,10 @@ private:
             std::string sep = separatorAfter(kinds, i);
             float tw = r.measureTextWidth(txt, config.fontSize, config.fontWeight);
             float sw = tw + config.segmentPaddingX * 2.0f;
-            LayoutSegment seg{kinds[i], txt, sep, Rect{x, y, sw, h}};
+            float sepW = sep.empty() ? 0.0f : (r.measureTextWidth(sep, config.fontSize, config.fontWeight) + 4.0f);
+            LayoutSegment seg{kinds[i], txt, sep, sepW, Rect{x, y, sw, h}};
             layoutCache_.push_back(seg);
-            x += sw;
-            if (!sep.empty()) {
-                x += r.measureTextWidth(sep, config.fontSize, config.fontWeight);
-            }
+            x += sw + sepW;
         }
     }
 
@@ -431,7 +430,7 @@ public:
             std::string sep = separatorAfter(kinds, i);
             totalW += r.measureTextWidth(txt, config.fontSize, config.fontWeight) + config.segmentPaddingX * 2.0f;
             if (!sep.empty()) {
-                totalW += r.measureTextWidth(sep, config.fontSize, config.fontWeight);
+                totalW += r.measureTextWidth(sep, config.fontSize, config.fontWeight) + 4.0f;
             }
         }
         return {std::ceil(totalW), config.height};
@@ -607,8 +606,8 @@ public:
             putTextCmd(ctx, dl, seg.text, seg.rect.x + config.segmentPaddingX, textY,
                        config.fontSize, config.fontWeight, selected ? hlTxt : textCol, 0, tier, clip);
             if (!seg.trailingSep.empty()) {
-                putTextCmd(ctx, dl, seg.trailingSep, seg.rect.right(), textY,
-                           config.fontSize, config.fontWeight, sepCol, 0, tier, clip);
+                putTextCmd(ctx, dl, seg.trailingSep, seg.rect.right() + seg.trailingSepW * 0.5f, textY,
+                           config.fontSize, config.fontWeight, sepCol, 1, tier, clip);
             }
         }
     }

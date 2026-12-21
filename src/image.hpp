@@ -23,6 +23,16 @@ struct ImageStyle {
     Rect source{}; // top-left pixel coordinates, zero for the whole image
 };
 
+struct NativeImageSurface {
+    virtual ~NativeImageSurface() = default;
+    virtual void* metalTexture() const { return nullptr; }
+    virtual void* nativeHandle() const { return nullptr; }
+    virtual bool readPixelsRGBA(std::vector<uint8_t>& outRgba) const { return false; }
+    virtual bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const { return false; }
+    virtual bool sampleMeaningful() const { return true; }
+    virtual void waitReady() const {}
+};
+
 namespace detail {
 inline bool validImageSize(size_t w, size_t h) {
     return w && h && w <= 16384 && h <= 16384 && w*h <= 64u*1024*1024;
@@ -30,7 +40,9 @@ inline bool validImageSize(size_t w, size_t h) {
 struct ImageData {
     int width, height;
     uint64_t revision = 0;
-    std::vector<uint8_t> pixels; // premultiplied RGBA, top row first
+    mutable std::vector<uint8_t> pixels; // premultiplied RGBA, top row first
+    std::shared_ptr<NativeImageSurface> surface;
+    mutable bool pixelsDirty = false;
 };
 template<class T> class ImageCache;
 }
@@ -44,8 +56,47 @@ public:
     explicit operator bool() const { return bool(data_); }
     int width() const { return data_ ? data_->width : 0; }
     int height() const { return data_ ? data_->height : 0; }
+    bool hasNativeSurface() const { return data_ && data_->surface; }
+    std::shared_ptr<NativeImageSurface> nativeSurface() const { return data_ ? data_->surface : nullptr; }
     std::span<const uint8_t> pixels() const {
-        return data_ ? std::span<const uint8_t>(data_->pixels) : std::span<const uint8_t>{};
+        if (!data_) return {};
+        if (data_->surface && data_->pixelsDirty) {
+            if (data_->surface->readPixelsRGBA(data_->pixels))
+                data_->pixelsDirty = false;
+        }
+        return std::span<const uint8_t>(data_->pixels);
+    }
+    bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const {
+        if (!data_ || maxRows <= 0) return false;
+        const int rows = maxRows < data_->height ? maxRows : data_->height;
+        if (data_->surface && data_->pixelsDirty)
+            return data_->surface->readTopRowsRGBA(rows, outRgba);
+        const size_t bytes = size_t(data_->width) * size_t(rows) * 4u;
+        if (data_->pixels.size() < bytes) return false;
+        outRgba.assign(data_->pixels.begin(), data_->pixels.begin() + std::ptrdiff_t(bytes));
+        return true;
+    }
+    bool sampleMeaningful() const {
+        if (!data_) return false;
+        if (data_->surface && data_->pixelsDirty) return data_->surface->sampleMeaningful();
+        return !data_->pixels.empty();
+    }
+    bool updateNativeSurface(int w, int h, std::shared_ptr<NativeImageSurface> surface) {
+        if (!surface || !detail::validImageSize(w, h)) return false;
+        if (!data_ || data_->width != w || data_->height != h) {
+            data_ = std::make_shared<detail::ImageData>();
+            data_->width = w;
+            data_->height = h;
+        }
+        data_->surface = std::move(surface);
+        data_->pixelsDirty = true;
+        ++data_->revision;
+        return true;
+    }
+    static Image fromNativeSurface(int w, int h, std::shared_ptr<NativeImageSurface> surface) {
+        Image result;
+        if (!result.updateNativeSurface(w, h, std::move(surface))) return {};
+        return result;
     }
 
     // A failed update preserves the previous pixels. Use fromPixels again on resize.
@@ -65,6 +116,16 @@ public:
                 std::memcpy(dst,src,row);
                 continue;
             }
+            if (format == PixelFormat::PremultipliedBGRA8) {
+                const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+                auto* d32 = reinterpret_cast<uint32_t*>(dst);
+                const size_t count = size_t(width());
+                for (size_t i = 0; i < count; ++i) {
+                    const uint32_t v = s32[i];
+                    d32[i] = (v & 0xFF00FF00u) | ((v & 0x00FF0000u) >> 16) | ((v & 0x000000FFu) << 16);
+                }
+                continue;
+            }
             for (size_t x=0; x<row; x+=4) {
                 const auto* p = src+x;
                 auto channel = [&](int i) { return premultiplied ? p[i] : uint8_t((p[i]*p[3]+127)/255); };
@@ -74,6 +135,8 @@ public:
                 dst[x+3] = p[3];
             }
         }
+        data_->surface.reset();
+        data_->pixelsDirty = false;
         ++data_->revision;
         return true;
     }

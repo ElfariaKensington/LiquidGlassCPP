@@ -156,9 +156,12 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
                               scale, 1 + 2 * lift / frame.h);
     if (c.frostedToolbar && c.darkMode) {
         glass.toolbarSurface = 1;
-        glass.fillColor = Vec4::hex(0xffffff, .075f);
+        glass.fillColor = Vec4::hex(0x2a2a2d, .62f);
+        glass.faceBlack = .05f;
+        glass.faceWhite = .80f;
+        glass.maxLuma = .46f;
         glass.bleedAmount = 0.f;
-        glass.rimHighlightAmount = .10f * c.optRim;
+        glass.rimHighlightAmount = .17f * c.optRim;
         glass.shadowAlpha = .09f * c.optShadow;
         if (c.custom) applyGlassOverride(glass, c.custom->globalGlass);
     } else if (c.darkMode && c.blackBackdrop) {

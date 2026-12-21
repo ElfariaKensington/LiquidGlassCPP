@@ -454,6 +454,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     bool controlPill = !dark && cmd.shapeCount == 1u && cmd.blurMix >= 0.25 && cmd.blurMix <= 0.45;
     bool popover = cmd.shapeCount == 2u && cmd.shapes[1].radius < -0.5;
     bool menu = cmd.menuSurface != 0u;
+    bool floatingPanel = cmd.menuSurface == 2u;
     bool selectedTab = cmd.tabContact > 0.0;
     float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
@@ -461,12 +462,24 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float4 outsideCol = float4(0.0);
     if (d > -aa) {
         if (cmd.shadowAlpha > 0.001 && cmd.shadowBlur > 0.1) {
-            float dShadow = evalGlassGroupSDF(pt - float2(0.0, cmd.shadowOffsetY), cmd);
-            // Integrated Gaussian across the shifted edge for smooth, natural macOS elevation
-            // on all glass surfaces (panels, popovers, menus, buttons, and modal sheets).
-            // Clamp z so tanh() never overflows exp() to NaN on Metal fast-math GPUs.
-            float z = clamp(2.0 * dShadow / cmd.shadowBlur, -6.0, 6.0);
-            float shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+            float shadowFactor;
+            if (floatingPanel) {
+                // Integrate both edges at corners. A tighter contact shadow follows
+                // the original curved silhouette without the elevation offset.
+                GlassShapeGPU panel = cmd.shapes[0];
+                float2 extent = float2(panel.hx, panel.hy) * panel.scale * float2(panel.stretchX, panel.stretchY);
+                float2 q = abs(pt - float2(panel.cx, panel.cy) - float2(0.0, cmd.shadowOffsetY)) - extent;
+                float2 z = clamp(2.0 * q / cmd.shadowBlur, -6.0, 6.0);
+                float2 coverage = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+                shadowFactor = coverage.x * coverage.y + 0.22 * exp(-max(0.0, d) / 2.5);
+            } else {
+                float dShadow = evalGlassGroupSDF(pt - float2(0.0, cmd.shadowOffsetY), cmd);
+                // Integrated Gaussian across the shifted edge for smooth, natural macOS elevation
+                // on all glass surfaces (panels, popovers, menus, buttons, and modal sheets).
+                // Clamp z so tanh() never overflows exp() to NaN on Metal fast-math GPUs.
+                float z = clamp(2.0 * dShadow / cmd.shadowBlur, -6.0, 6.0);
+                shadowFactor = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+            }
             float shA = cmd.shadowAlpha * shadowFactor * smoothstep(-aa, aa, d);
             outsideCol = float4(0.0, 0.0, 0.0, shA);
         }
@@ -773,7 +786,8 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float cornerGlint = pow(ndlTL, 2.8) * 0.36 + pow(ndlBR, 3.0) * 0.26;
 
     // Single seamless specular edge right on the glass silhouette (d = -0.22pt) + soft 4.5pt luminous caustic bevel glow!
-    float crispRim = exp(-pow((distIn - 0.22) / 0.50, 2.0));
+    float lipDistance = floatingPanel ? (distIn - 0.36) / 0.62 : (distIn - 0.22) / 0.50;
+    float crispRim = exp(-lipDistance * lipDistance);
     float bevelGlow = dark
         ? (exp(-distIn / 4.2) * (0.16 + 0.14 * abs(n.y)))
         : (exp(-distIn / 1.5) * (0.05 + 0.08 * max(0.0, -n.y)));

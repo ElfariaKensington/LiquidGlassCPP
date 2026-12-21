@@ -331,12 +331,12 @@ inline void drawPushButton(const ElementContext& ctx, DrawList& out, const Rect&
     Vec4 pressedBg = dark ? Vec4::rgba(1, 1, 1, .24f) : Vec4::rgba(0, 0, 0, .145f);
     if (cfg) {
         bg = cfg->idleColor.value_or(bg);
-        if (state.hovered && cfg->hoverColor) bg = *cfg->hoverColor;
-        if (state.pressed) bg = cfg->pressedColor.value_or(pressedBg);
+        if (state.enabled && state.hovered && cfg->hoverColor) bg = *cfg->hoverColor;
+        if (state.enabled && state.pressed) bg = cfg->pressedColor.value_or(pressedBg);
         textColor = cfg->textColor.value_or(textColor);
         cornerRadius = resolveCornerRadius(cfg->cornerRadius, r.h);
     } else {
-        if (state.pressed) bg = lerp4(bg, pressedBg, .55f);
+        if (state.enabled && state.pressed) bg = lerp4(bg, pressedBg, .55f);
         cornerRadius = resolveCornerRadius(cornerRadius, r.h);
     }
     if (!state.enabled) { bg.w *= .5f; textColor.w *= .42f; }
@@ -1489,9 +1489,9 @@ inline Rect computePopUpMenuRect(const Rect& popBtn, int itemCount, int selected
 // Keep explicit global overrides and scale the footprint with the reveal.
 inline void applyMenuShadow(const ElementContext& ctx, GlassCmdGPU& cmd, float scale = 1.f) {
     const auto* style = ctx.custom ? &ctx.custom->globalGlass : nullptr;
-    if (!style || !style->shadowAlpha) cmd.shadowAlpha *= .62f;
-    if (!style || !style->shadowBlur) cmd.shadowBlur = 22.f;
-    if (!style || !style->shadowOffsetY) cmd.shadowOffsetY = 5.f;
+    if (!style || !style->shadowAlpha) cmd.shadowAlpha = clampf(cmd.shadowAlpha * (ctx.darkMode ? 1.15f : 1.75f), 0.f, 1.f);
+    if (!style || !style->shadowBlur) cmd.shadowBlur = 32.f;
+    if (!style || !style->shadowOffsetY) cmd.shadowOffsetY = 9.f;
     cmd.shadowBlur *= scale;
     cmd.shadowOffsetY *= scale;
 }

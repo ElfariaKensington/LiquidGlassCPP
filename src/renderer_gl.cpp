@@ -464,7 +464,7 @@ struct MetalRenderer::Impl {
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
-    void runBlurPyramid(const FBO2D& src) {
+    void runBlurPyramid(const FBO2D& src, bool popover = false) {
         auto pass = [&](GLuint prog, const FBO2D& inRT, const FBO2D& outRT, float offset) {
             gl.BindFramebuffer(GL_FRAMEBUFFER, outRT.fbo);
             glDisable(GL_BLEND);
@@ -483,6 +483,11 @@ struct MetalRenderer::Impl {
         pass(progKawaseUp,   blurHalfA,      blurHalfB,      1.5f);
         pass(progKawaseDown, blurHalfB,      blurQuarterA,   1.8f);
         pass(progKawaseDown, blurQuarterA,   blurEighthA,    2.0f);
+        if (popover) {
+            detail::finishPopoverBlur(scale, pass, progKawaseDown, progKawaseUp, blurEighthA, blurEighthB,
+                                      blurSixteenthA, blurSixteenthB, blurQuarterB);
+            return;
+        }
         pass(progKawaseDown, blurEighthA,    blurSixteenthA, 2.0f);
         pass(progKawaseUp,   blurSixteenthA, blurSixteenthB, 2.2f);
         pass(progKawaseUp,   blurSixteenthB, blurSixteenthA, 2.5f);
@@ -1074,7 +1079,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     for (size_t i = 0; i < passes.size(); ++i) {
         const auto& pass = passes[i];
         bool isLast = i + 1 == passes.size();
-        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc);
+        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc, pass.usesPopoverBlur());
         FBO2D* ovDst = isLast ? pass3Target :
             (ovSrc == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT);
         impl_->blitRT(*ovSrc, ovDst->fbo, impl_->pixelW, impl_->pixelH);

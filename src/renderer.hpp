@@ -125,6 +125,18 @@ enum class FontWeight : uint8_t {
     Bold = 3,
 };
 
+enum class CursorShape : uint8_t {
+    Arrow = 0,
+    IBeam,
+    PointingHand,
+    Crosshair,
+    OpenHand,
+    ClosedHand,
+    ResizeLeftRight,
+    ResizeUpDown,
+    NotAllowed,
+};
+
 struct DrawList {
     BackdropUniforms backdrop{};
     // Tier 1: Base content & scrolled cards drawn onto the backdrop BEFORE glass
@@ -261,6 +273,7 @@ struct DrawList {
     }
 
     bool textCursor = false; // Request an I-beam over editable text.
+    CursorShape cursorShape = CursorShape::Arrow; // Host-requested cursor (e.g. web links).
 
     // Optional host-owned popup canvas. Set before building a frame, with
     // room beyond the right edge in points. Commands use parent coordinates.
@@ -284,6 +297,7 @@ struct DrawList {
         texts.clear();
         images.clear();
         textCursor = false;
+        cursorShape = CursorShape::Arrow;
     }
 };
 

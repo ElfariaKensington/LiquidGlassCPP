@@ -128,7 +128,27 @@ struct OverlayPass {
     std::span<const DrawList::TextCall> texts;
     std::span<const ImageCall> images;
     size_t rectOffset = 0;
+    // GPU menuSurface 2 is reserved for a single rectangular popover.
+    bool usesPopoverBlur() const { return glass.size() == 1 && glass.front().menuSurface == 2u; }
 };
+
+// Finish a floating panel's frost at a consistent size in points. At 2x use
+// one deeper mip, keeping offsets small enough to avoid sparse taps on text.
+// The half-resolution texture stays intact for the material's lighter blur.
+template<class Pass, class Pipeline, class Texture>
+void finishPopoverBlur(float scale, Pass pass, Pipeline down, Pipeline up,
+                       const Texture& eighthA, const Texture& eighthB, const Texture& sixteenthA,
+                       const Texture& sixteenthB, const Texture& quarterB) {
+    if (scale >= 1.5f) {
+        pass(down, eighthA, sixteenthA, 1.6f);
+        pass(up, sixteenthA, sixteenthB, .68f * scale);
+        pass(up, sixteenthB, eighthB, .77f * scale);
+        pass(up, eighthB, quarterB, 1.3f);
+    } else {
+        pass(up, eighthA, eighthB, 1.50f * scale);
+        pass(up, eighthB, quarterB, 1.65f * scale);
+    }
+}
 
 template<class Split>
 std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
@@ -148,7 +168,13 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
             std::any_of(group.images.begin(), group.images.end(), [](const auto& i) { return i.style.layer == ImageLayer::Overlay; });
         if (layers.empty() && !hasUI) continue;
         if (layers.empty()) passes.emplace_back();
-        for (auto& layer : layers) passes.push_back({std::move(layer), {}, {}, {}, 0});
+        for (auto& layer : layers) {
+            // Only a standalone, arrowless popover gets the tighter blur.
+            const bool panel = group.priority == static_cast<uint8_t>(DrawList::OverlayLayer::Popover) &&
+                               layer.size() == 1 && layer.front().menuSurface && layer.front().shapeCount == 1;
+            if (panel) layer.front().menuSurface = 2u;
+            passes.push_back({std::move(layer), {}, {}, {}, 0});
+        }
         auto& pass = passes.back();
         pass.rects = group.rects;
         pass.texts = group.texts;

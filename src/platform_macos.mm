@@ -33,6 +33,7 @@
 @property (strong) NSArray<LGAccessibleElement*>* a11yElements;
 - (void)updateAccessibilityNodes:(const std::vector<lg::AccessibilityNode>&)nodes;
 - (void)updateFocus;
+- (lg::Vec2)ptFromEvent:(NSEvent*)ev;
 - (void)pointerDown:(NSEvent*)event;
 - (void)pointerMotion:(NSEvent*)event;
 - (BOOL)startDragWithData:(const lg::DragData&)data
@@ -154,7 +155,7 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
         self.wantsRestingTouches = YES;
         self.indirectContactCount = -1;
         _cachedDragSequence = -1;
-        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeHTML, NSPasteboardTypeString]];
+        [self registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSPasteboardTypeHTML, NSPasteboardTypeString, NSPasteboardTypePNG, NSPasteboardTypeTIFF]];
         NSTrackingArea* ta = [[NSTrackingArea alloc] initWithRect:self.bounds
                                                           options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingEnabledDuringMouseDrag | NSTrackingActiveAlways | NSTrackingInVisibleRect)
                                                             owner:self
@@ -167,6 +168,7 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
 - (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
@@ -422,7 +424,7 @@ static NSInteger pointerButton(NSEvent* event) {
         else {
             window.movable = YES;
             [window performWindowDragWithEvent:event];
-            window.movable = NO;
+            window.movable = self.app->windowConfig().movableByTitlebar ? YES : NO;
         }
         return;
     }
@@ -489,11 +491,12 @@ static lg::DragData extractMacDragData(NSPasteboard* pb) {
         NSArray<NSURL*>* fileUrls = [pb readObjectsForClasses:@[NSURL.class]
                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
         for (NSURL* u in fileUrls) {
-            if (u.isFileURL && u.path.UTF8String) {
-                data.filePaths.emplace_back(u.path.UTF8String);
+            NSURL* pathUrl = u.filePathURL ?: u;
+            if (pathUrl.isFileURL && pathUrl.path.UTF8String) {
+                data.filePaths.emplace_back(pathUrl.path.UTF8String);
                 data.isFile = true;
-                if (data.url.empty() && u.absoluteString.UTF8String) {
-                    data.url = u.absoluteString.UTF8String;
+                if (data.url.empty() && pathUrl.absoluteString.UTF8String) {
+                    data.url = pathUrl.absoluteString.UTF8String;
                 }
             }
         }
@@ -538,8 +541,36 @@ static lg::DragData extractMacDragData(NSPasteboard* pb) {
                 }
             }
         }
+        if (!data.isFile && !data.isLink &&
+            [pb availableTypeFromArray:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF]] != nil) {
+            data.hasImageData = true;
+        }
     }
     return data;
+}
+
+static std::string materializeDroppedImageFile(NSPasteboard* pb) {
+    if (!pb) return {};
+    @autoreleasepool {
+        NSData* png = [pb dataForType:NSPasteboardTypePNG];
+        if (!png.length) {
+            NSData* tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff.length) {
+                NSBitmapImageRep* rep = [NSBitmapImageRep imageRepWithData:tiff];
+                if (rep) png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+        }
+        if (!png.length) return {};
+        NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"safarium-drops"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        NSString* name = [NSString stringWithFormat:@"dropped-image-%@.png", NSUUID.UUID.UUIDString];
+        NSString* path = [dir stringByAppendingPathComponent:name];
+        if (![png writeToFile:path atomically:YES]) return {};
+        return path.UTF8String ? std::string(path.UTF8String) : std::string{};
+    }
 }
 
 - (lg::DragEvent)dragEventFromInfo:(id<NSDraggingInfo>)sender {
@@ -594,7 +625,16 @@ static lg::DragData extractMacDragData(NSPasteboard* pb) {
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     if (!self.app) return NO;
-    const auto& data = [self dragDataForInfo:sender];
+    lg::DragData data = [self dragDataForInfo:sender];
+    if (data.filePaths.empty() && data.url.empty() && data.hasImageData) {
+        std::string saved = materializeDroppedImageFile(sender.draggingPasteboard);
+        if (!saved.empty()) {
+            data.filePaths.push_back(saved);
+            data.isFile = true;
+            NSURL* fileUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:saved.c_str()]];
+            if (fileUrl.absoluteString.UTF8String) data.url = fileUrl.absoluteString.UTF8String;
+        }
+    }
     auto ev = [self dragEventFromInfo:sender];
     bool accepted = self.app->onDragPerformed(ev, data);
     _cachedDragSequence = -1;
@@ -771,8 +811,39 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
     return [self handleTabShortcut:event] || [super performKeyEquivalent:event];
 }
+- (BOOL)pointOverStandardWindowButton:(NSPoint)winPt {
+    for (NSWindowButton which : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+        NSButton* btn = [self standardWindowButton:which];
+        if (!btn || btn.hidden) continue;
+        NSRect r = NSInsetRect([btn convertRect:btn.bounds toView:nil], -6.0, -6.0);
+        if (NSPointInRect(winPt, r)) return YES;
+    }
+    return NO;
+}
 - (void)sendEvent:(NSEvent*)event {
     if ([self handleTabShortcut:event]) return;
+    if ([self.contentView isKindOfClass:GlassMetalView.class]) {
+        GlassMetalView* view = (GlassMetalView*)self.contentView;
+        if (view.app) {
+            const BOOL allowMove = view.app->windowConfig().movableByTitlebar ? YES : NO;
+            if (event.type == NSEventTypeLeftMouseDown) {
+                auto p = [view ptFromEvent:event];
+                const BOOL overEmpty = view.app->isEmptyTitlebar(p.x, p.y);
+                const BOOL overBtn = [self pointOverStandardWindowButton:event.locationInWindow];
+                self.movable = (allowMove && (overEmpty || overBtn)) ? YES : NO;
+            } else if (event.type == NSEventTypeMouseMoved && NSEvent.pressedMouseButtons == 0) {
+                auto p = [view ptFromEvent:event];
+                const BOOL overEmpty = view.app->isEmptyTitlebar(p.x, p.y);
+                const BOOL overBtn = [self pointOverStandardWindowButton:event.locationInWindow];
+                self.movable = (allowMove && (overEmpty || overBtn)) ? YES : NO;
+            } else if (event.type == NSEventTypeLeftMouseUp) {
+                auto p = [view ptFromEvent:event];
+                const BOOL overEmpty = view.app->isEmptyTitlebar(p.x, p.y);
+                const BOOL overBtn = [self pointOverStandardWindowButton:event.locationInWindow];
+                self.movable = (allowMove && (overEmpty || overBtn)) ? YES : NO;
+            }
+        }
+    }
     [super sendEvent:event];
 }
 @end
@@ -1128,6 +1199,7 @@ static MacLifecycleState& macLifecycle() {
 
 @interface LiquidGlassHostDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property (strong) GlassWindow* window;
+@property (nonatomic) BOOL nativeButtonsVisible;
 - (BOOL)showWithParent:(NSWindow*)parent;
 - (void)setRetainedApp:(std::shared_ptr<lg::PlatformApp>)app;
 - (void)startBackgroundTimerIfNeeded;
@@ -1365,6 +1437,14 @@ static void ensureMacSystemSessionObservers() {
     return YES;
 }
 
+- (void)applyNativeWindowButtons:(BOOL)visible {
+    // Keep the standard buttons in their original titlebar hierarchy so
+    // AppKit retains hover tracking, accessibility and the zoom menu.
+    self.nativeButtonsVisible = visible;
+    for (auto button : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton})
+        [self.window standardWindowButton:button].hidden = !visible;
+}
+
 - (BOOL)showWithParent:(NSWindow*)parent {
     const auto& wc = self.app->windowConfig();
     NSRect frame = NSMakeRect(120, 100, wc.defaultWidth, wc.defaultHeight);
@@ -1385,15 +1465,13 @@ static void ensureMacSystemSessionObservers() {
     NSToolbar* tb = [[NSToolbar alloc] initWithIdentifier:@"UnifiedChromeToolbar"];
     self.window.toolbar = tb;
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
-    self.window.movable = NO;
+    self.window.movable = wc.movableByTitlebar ? YES : NO;
     self.window.movableByWindowBackground = NO;
     self.window.minSize = wc.resizable ? NSMakeSize(wc.minWidth, wc.minHeight) : NSMakeSize(1, 1);
     if (wc.resizable) {
         self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     }
-    [[self.window standardWindowButton:NSWindowCloseButton] setHidden:YES];
-    [[self.window standardWindowButton:NSWindowMiniaturizeButton] setHidden:YES];
-    [[self.window standardWindowButton:NSWindowZoomButton] setHidden:YES];
+    [self applyNativeWindowButtons:wc.macOSNativeWindowButtons];
 
     self.metalView = [[GlassMetalView alloc] initWithFrame:NSMakeRect(0, 0, wc.defaultWidth, wc.defaultHeight)];
     self.metalView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -1823,8 +1901,10 @@ static void ensureMacSystemSessionObservers() {
     [self.metalView updateFocus];
 
     self.displayLink = [self.metalView displayLinkWithTarget:self selector:@selector(onDisplayLink:)];
-    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, 120.0f, 120.0f);
+    [self updateDisplayLinkFrameRate];
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidChangeScreen:)
+        name:NSWindowDidChangeScreenNotification object:self.window];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowVisibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:self.window];
     if (_retainedApp) {
@@ -1882,6 +1962,16 @@ static void ensureMacSystemSessionObservers() {
 - (void)applicationDidBecomeActive:(NSNotification*)note { [self.metalView updateFocus]; }
 - (void)applicationDidResignActive:(NSNotification*)note { [self.metalView updateFocus]; }
 
+- (void)updateDisplayLinkFrameRate {
+    if (!self.displayLink) return;
+    NSScreen* screen = self.window.screen ?: [NSScreen mainScreen];
+    float maxFps = screen ? float(std::max<NSInteger>(60, screen.maximumFramesPerSecond)) : 120.0f;
+    self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, maxFps, maxFps);
+}
+- (void)windowDidChangeScreen:(NSNotification*)note {
+    (void)note;
+    [self updateDisplayLinkFrameRate];
+}
 - (void)windowVisibilityChanged:(NSNotification*)note {
     // A display link can pause while a window is covered or on another Space.
     // Draw the current key state as soon as the window becomes visible again.
@@ -1921,6 +2011,24 @@ static void ensureMacSystemSessionObservers() {
     _renderer.renderPopup((__bridge void*)self.popup.contentView.layer, _popupList);
 }
 
+static lg::CursorShape effectiveCursorShape(const lg::DrawList& list) {
+    return list.textCursor ? lg::CursorShape::IBeam : list.cursorShape;
+}
+
+static NSCursor* nsCursorForShape(lg::CursorShape shape) {
+    switch (shape) {
+        case lg::CursorShape::IBeam:           return NSCursor.IBeamCursor;
+        case lg::CursorShape::PointingHand:    return NSCursor.pointingHandCursor;
+        case lg::CursorShape::Crosshair:       return NSCursor.crosshairCursor;
+        case lg::CursorShape::OpenHand:        return NSCursor.openHandCursor;
+        case lg::CursorShape::ClosedHand:      return NSCursor.closedHandCursor;
+        case lg::CursorShape::ResizeLeftRight: return NSCursor.resizeLeftRightCursor;
+        case lg::CursorShape::ResizeUpDown:    return NSCursor.resizeUpDownCursor;
+        case lg::CursorShape::NotAllowed:      return NSCursor.operationNotAllowedCursor;
+        default:                               return NSCursor.arrowCursor;
+    }
+}
+
 - (lg::FrameSubmissionResult)submitImmediateFrameWithOptions:(lg::FrameSubmissionOptions)options
                                                   completion:(lg::FrameSubmissionCompletion)completion {
     if (!self.app || !self.window || !self.metalView) {
@@ -1951,7 +2059,7 @@ static void ensureMacSystemSessionObservers() {
     _popupList.clear();
     _drawList.popupTarget = &_popupList;
     _drawList.popupRoom = display ? std::max(0.0, NSMaxX(display.visibleFrame) - NSMaxX(self.window.frame)) : 0.0;
-    bool wasText = _drawList.textCursor;
+    lg::CursorShape prevCursor = effectiveCursorShape(_drawList);
     self.app->buildDrawList(_drawList, _renderer);
     if (!self.app) {
         lg::FrameSubmissionResult res{lg::FrameSubmissionStatus::WindowUnavailable,
@@ -1960,8 +2068,9 @@ static void ensureMacSystemSessionObservers() {
         if (completion) completion(res);
         return res;
     }
-    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
-        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+    lg::CursorShape nextCursor = effectiveCursorShape(_drawList);
+    if (prevCursor != nextCursor && self.window.isKeyWindow)
+        [nsCursorForShape(nextCursor) set];
 
     std::shared_ptr<lg::FrameSubmissionCompletion> asyncCbHold;
     std::function<void(bool)> onGpuDone;
@@ -2067,14 +2176,17 @@ static void ensureMacSystemSessionObservers() {
     if (!self.app) return;
     self.app->tick(dt);
     if (!self.app) return;
+    const BOOL nativeButtons = self.app->windowConfig().macOSNativeWindowButtons;
+    if (nativeButtons != self.nativeButtonsVisible) [self applyNativeWindowButtons:nativeButtons];
     _popupList.clear();
     _drawList.popupTarget = &_popupList;
     _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
-    bool wasText = _drawList.textCursor;
+    lg::CursorShape prevCursor = effectiveCursorShape(_drawList);
     self.app->buildDrawList(_drawList, _renderer);
     if (!self.app) return;
-    if (wasText != _drawList.textCursor && self.window.isKeyWindow)
-        [(_drawList.textCursor ? NSCursor.IBeamCursor : NSCursor.arrowCursor) set];
+    lg::CursorShape nextCursor = effectiveCursorShape(_drawList);
+    if (prevCursor != nextCursor && self.window.isKeyWindow)
+        [nsCursorForShape(nextCursor) set];
     _renderer.render(_drawList);
     [self syncPopupAfterRender];
 }

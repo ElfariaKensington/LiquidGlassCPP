@@ -49,6 +49,26 @@ class TextArea {
     FontWeight weight_ = FontWeight::Regular;
     bool wrap_ = true;
     size_t lastCaret_ = 0;
+    bool focusTarget_ = false;
+    bool focusWasInitialized_ = false;
+    float focusStartedAt_ = 0.f;
+    float focusFrom_ = 0.f;
+    float focusAnim_ = 0.f;
+    float focusContract_ = 1.f;
+
+    static float evalFocusRingEase(float t) {
+        t = clampf(t, 0.f, 1.f);
+        float u = t;
+        for (int i = 0; i < 8; ++i) {
+            float inv = 1.f - u;
+            float x = 3.f * inv * inv * u * 0.22f + 3.f * inv * u * u * 0.36f + u * u * u;
+            float dx = 3.f * inv * inv * 0.22f + 6.f * inv * u * (0.36f - 0.22f) + 3.f * u * u * (1.f - 0.36f);
+            if (std::fabs(dx) < 1e-6f) break;
+            u = clampf(u - (x - t) / dx, 0.f, 1.f);
+        }
+        float inv = 1.f - u;
+        return 3.f * inv * inv * u * 1.f + 3.f * inv * u * u * 1.f + u * u * u;
+    }
 
     void layout(Renderer* renderer = nullptr) {
         editor.clampOffsets();
@@ -348,15 +368,50 @@ class TextArea {
         }
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         const bool ringActive = focused && cfg.showFocusRing;
-        if (ringActive && cfg.focusHaloWidth > 0.f) {
-            Vec4 halo = cfg.focusHaloColor.value_or(Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.28f));
-            float hw = cfg.focusHaloWidth;
-            rects.push_back(makeRectCmd(ctx, frame.inset(-hw), cr + hw, {}, halo, hw));
+        if (!focusWasInitialized_) {
+            focusWasInitialized_ = true;
+            focusTarget_ = ringActive;
+            focusAnim_ = ringActive ? 1.f : 0.f;
+            focusContract_ = 1.f;
+            focusStartedAt_ = ctx.time;
+            focusFrom_ = focusAnim_;
+        } else if (ringActive != focusTarget_) {
+            focusTarget_ = ringActive;
+            focusStartedAt_ = ctx.time;
+            focusFrom_ = focusAnim_;
         }
-        auto edge = ringActive ? cfg.focusBorderColor.value_or(tc.focusRing) : cfg.borderColor.value_or(tc.separator);
+        if (focusTarget_) {
+            constexpr float appearDuration = 0.18f;
+            const float u = clampf((ctx.time - focusStartedAt_) / appearDuration, 0.f, 1.f);
+            const float ease = evalFocusRingEase(u);
+            focusAnim_ = lerpf(focusFrom_, 1.f, ease);
+            focusContract_ = ease;
+        } else {
+            constexpr float disappearDuration = 0.14f;
+            const float u = clampf((ctx.time - focusStartedAt_) / disappearDuration, 0.f, 1.f);
+            const float inv = 1.f - u;
+            const float ease = 1.f - inv * inv * inv;
+            focusAnim_ = lerpf(focusFrom_, 0.f, ease);
+            focusContract_ = 1.f;
+        }
+        if (focusAnim_ > 0.01f && cfg.focusHaloWidth > 0.f) {
+            Vec4 halo = cfg.focusHaloColor.value_or(Vec4::rgba(tc.accentBlue.x, tc.accentBlue.y, tc.accentBlue.z, 0.28f));
+            halo.w *= focusAnim_;
+            const float expandX = (1.f - focusContract_) * 6.0f;
+            const float expandY = (1.f - focusContract_) * 5.0f;
+            const float hw = cfg.focusHaloWidth + (1.f - focusContract_) * 1.6f;
+            const Rect haloRect{frame.x - hw - expandX, frame.y - hw - expandY,
+                                frame.w + 2.f * (hw + expandX), frame.h + 2.f * (hw + expandY)};
+            const float haloRadius = resolveCornerRadius(cfg.cornerRadius < 0.f ? -1.f : (cr + hw + std::max(expandX, expandY)),
+                                                         haloRect.h);
+            rects.push_back(makeRectCmd(ctx, haloRect, haloRadius, {}, halo, hw));
+        }
+        auto idleEdge = cfg.borderColor.value_or(tc.separator);
+        auto focusEdge = cfg.focusBorderColor.value_or(tc.focusRing);
+        auto edge = lerp4(idleEdge, focusEdge, focusAnim_);
         rects.push_back(makeRectCmd(ctx, frame, cr,
             cfg.fillColor.value_or(cfg.useGlassSurface ? Vec4{} : tc.fieldBg), edge,
-            std::max(0.f, ringActive ? cfg.focusBorderWidth : cfg.borderWidth)));
+            std::max(0.f, lerpf(cfg.borderWidth, cfg.focusBorderWidth, focusAnim_))));
 
         float px = std::max(0.f, cfg.padX), py = std::max(0.f, cfg.padY);
         float scale = ctx.custom ? clampf(ctx.custom->theme.fontScale,.5f,2.5f) : 1;

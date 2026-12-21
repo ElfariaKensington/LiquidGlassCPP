@@ -560,6 +560,7 @@ struct DragData {
     bool isFile = false;
     bool isLink = false;
     bool isFragment = false;
+    bool hasImageData = false;
 };
 
 struct DragEvent {

@@ -22,9 +22,8 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
         panel.rimHighlightAmount = (ctx.darkMode ? 0.68f : 0.78f) * ctx.optRim;
         panel.fillColor = ctx.darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
                                        : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
-        panel.shadowOffsetY = 8.0f * xf.scale;
-        panel.shadowBlur = 24.0f * xf.scale;
         panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
+        applyMenuShadow(ctx, panel, xf.scale);
         applyGlassOverride(panel, glassStyle);
         if (glassStyle.cornerRadius)
             panel.shapes[0].radius = clampf(*glassStyle.cornerRadius * xf.scale, 0.f,
