@@ -37,8 +37,8 @@
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
-#ifndef DWMWCP_ROUND
-#define DWMWCP_ROUND 2
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
 #endif
 #ifndef WM_WTSSESSION_CHANGE
 #define WM_WTSSESSION_CHANGE 0x02B1
@@ -129,6 +129,9 @@ struct Win32Host {
     HWND hwnd = nullptr;
     float scale = 1.0f;
     bool resizable = true;
+    int cornerRegionWidth = 0;
+    int cornerRegionHeight = 0;
+    int cornerRegionRadius = 0;
     DWORD lastClickTime = 0;
     POINT lastClickPt{0, 0};
     int clickCount = 1;
@@ -181,6 +184,39 @@ struct Win32Host {
     WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
 };
 
+// DWM only exposes a fixed system corner radius. Use the configured logical
+// radius for restored client windows, with a rectangular region when maximized.
+static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
+    if (!host.app || !hwnd || IsIconic(hwnd)) return;
+    RECT bounds{};
+    if (!GetWindowRect(hwnd, &bounds)) return;
+    const int width = bounds.right - bounds.left;
+    const int height = bounds.bottom - bounds.top;
+    if (width <= 0 || height <= 0) return;
+    const bool rectangular = host.fullscreen || IsZoomed(hwnd);
+    const int radius = rectangular ? 0 : std::clamp(
+        static_cast<int>(std::lround(host.app->windowConfig().cornerRadius * host.scale)),
+        0, std::min(width, height) / 2);
+    if (radius == host.cornerRegionRadius &&
+        (radius == 0 || (width == host.cornerRegionWidth && height == host.cornerRegionHeight))) return;
+    const int previousRadius = host.cornerRegionRadius;
+    const int previousWidth = host.cornerRegionWidth;
+    const int previousHeight = host.cornerRegionHeight;
+    HRGN region = radius > 0 ? CreateRoundRectRgn(0, 0, width, height, radius * 2, radius * 2) : nullptr;
+    if (radius > 0 && !region) return;
+    // SetWindowRgn sends synchronous window-position messages. Cache first to
+    // avoid repeating the operation from a nested size notification.
+    host.cornerRegionWidth = width;
+    host.cornerRegionHeight = height;
+    host.cornerRegionRadius = radius;
+    if (!SetWindowRgn(hwnd, region, TRUE)) {
+        if (region) DeleteObject(region);
+        host.cornerRegionWidth = previousWidth;
+        host.cornerRegionHeight = previousHeight;
+        host.cornerRegionRadius = previousRadius;
+    }
+}
+
 static bool setWin32WindowFullscreen(Win32Host& host, bool enable) {
     if (!host.hwnd || !IsWindow(host.hwnd)) return false;
     if (host.fullscreen == enable) return true;
@@ -209,6 +245,7 @@ static bool setWin32WindowFullscreen(Win32Host& host, bool enable) {
         SetWindowPos(host.hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     }
+    updateWindowCornerRegion(host, host.hwnd);
     if (host.app) detail::WindowAccess::updateFullscreen(*host.app, host.fullscreen);
     return true;
 }
@@ -759,6 +796,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowPos(hwnd, nullptr, prc->left, prc->top,
                          prc->right - prc->left, prc->bottom - prc->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
+            updateWindowCornerRegion(*host, hwnd);
             return 0;
         }
         case WM_DROPFILES: {
@@ -799,6 +837,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SIZE: {
+            if (wp != SIZE_MINIMIZED) updateWindowCornerRegion(*host, hwnd);
             int pw = LOWORD(lp);
             int ph = HIWORD(lp);
             if (pw > 1 && ph > 1 && host->renderer) {
@@ -1910,8 +1949,8 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         UINT winDpi = GetDpiForWindow(hwnd);
         if (winDpi > 0) host.scale = std::max(1.0f, (float)winDpi / 96.0f);
 
-        // Native Windows 11 rounded corners + soft system drop shadow on borderless client window
-        int cornerPref = (wc.cornerRadius > 0.5f) ? DWMWCP_ROUND : DWMWCP_DONOTROUND;
+        // The client window supplies its configured clipping region.
+        int cornerPref = DWMWCP_DONOTROUND;
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
         if (wc.hasShadow) {
             MARGINS shadowMargins{0, 0, 0, 1};
@@ -1919,6 +1958,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         }
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        updateWindowCornerRegion(host, hwnd);
 
         auto& renderer = window->renderer;
         if (!renderer.init(hwnd, host.scale)) {
