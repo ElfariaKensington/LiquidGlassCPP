@@ -661,6 +661,7 @@ struct MetalRenderer::Impl {
     struct ImageTexture {
         ComPtr<ID3D11Texture2D> tex;
         ComPtr<ID3D11ShaderResourceView> srv;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     };
     detail::ImageCache<ImageTexture> imageCache;
     ComPtr<ID3D11PixelShader> psImage;
@@ -670,12 +671,18 @@ struct MetalRenderer::Impl {
         auto r = u.frame;
         if (!setScissorBounds(r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
         auto texture = imageCache.get(image,[&](ImageTexture& t, const detail::ImageData& data) {
+            const DXGI_FORMAT format = data.bgraStorage ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+            if (t.format != format) {
+                t.srv.Reset();
+                t.tex.Reset();
+                t.format = format;
+            }
             if (!t.tex) {
                 D3D11_TEXTURE2D_DESC desc{};
                 desc.Width = data.width;
                 desc.Height = data.height;
                 desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-                desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                desc.Format = format;
                 desc.Usage = D3D11_USAGE_DEFAULT;
                 desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 if (FAILED(device->CreateTexture2D(&desc,nullptr,&t.tex))) return false;

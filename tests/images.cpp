@@ -43,7 +43,17 @@ static void storage() {
     assert(*cache.get(alias,upload)==30 && uploads==2);
     const uint8_t premul[]={64,32,16,128};
     auto icon=Image::fromPixels(1,1,premul,PixelFormat::PremultipliedBGRA8);
-    assert(*cache.get(icon,[](int& result,const auto& data){ result=data.pixels[0]; return true; })==16);
+    assert(icon.pixels()[0] == 16 && icon.pixels()[2] == 64);
+    assert(*cache.get(icon,[](int& result,const auto& data){
+        result = data.bgraStorage ? data.pixels[2] : data.pixels[0]; return true;
+    }) == 16);
+    std::vector<uint8_t> rows;
+    assert(icon.readTopRowsRGBA(1, rows) && rows == std::vector<uint8_t>({16,32,64,128}));
+    const uint8_t nextPremul[] = {8,16,32,64};
+    assert(icon.update(nextPremul, PixelFormat::PremultipliedBGRA8));
+    assert(icon.pixels()[0] == 32 && icon.pixels()[2] == 8);
+    assert(icon.update(premul, PixelFormat::PremultipliedRGBA8));
+    assert(!icon.hasNativeBGRAStorage() && icon.pixels()[0] == 64);
 }
 
 static void composition() {

@@ -40,10 +40,21 @@ inline bool validImageSize(size_t w, size_t h) {
 struct ImageData {
     int width, height;
     uint64_t revision = 0;
-    mutable std::vector<uint8_t> pixels; // premultiplied RGBA, top row first
+    mutable std::vector<uint8_t> pixels; // premultiplied, top row first
+    bool bgraStorage = false;
+    mutable std::vector<uint8_t> rgbaCache;
     std::shared_ptr<NativeImageSurface> surface;
     mutable bool pixelsDirty = false;
 };
+inline void bgraToRgba(std::span<const uint8_t> source, std::span<uint8_t> destination) {
+    const size_t count = std::min(source.size(), destination.size()) / 4;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t value;
+        std::memcpy(&value, source.data() + i * 4, 4);
+        value = (value & 0xff00ff00u) | ((value & 0x00ff0000u) >> 16) | ((value & 0x000000ffu) << 16);
+        std::memcpy(destination.data() + i * 4, &value, 4);
+    }
+}
 template<class T> class ImageCache;
 }
 
@@ -57,12 +68,21 @@ public:
     int width() const { return data_ ? data_->width : 0; }
     int height() const { return data_ ? data_->height : 0; }
     bool hasNativeSurface() const { return data_ && data_->surface; }
+    bool hasNativeBGRAStorage() const { return data_ && data_->bgraStorage; }
     std::shared_ptr<NativeImageSurface> nativeSurface() const { return data_ ? data_->surface : nullptr; }
     std::span<const uint8_t> pixels() const {
         if (!data_) return {};
         if (data_->surface && data_->pixelsDirty) {
             if (data_->surface->readPixelsRGBA(data_->pixels))
                 data_->pixelsDirty = false;
+        }
+        if (data_->bgraStorage) {
+            auto& rgba = data_->rgbaCache;
+            if (rgba.empty() && !data_->pixels.empty()) {
+                rgba.resize(data_->pixels.size());
+                detail::bgraToRgba(data_->pixels, rgba);
+            }
+            return std::span<const uint8_t>(rgba);
         }
         return std::span<const uint8_t>(data_->pixels);
     }
@@ -73,7 +93,12 @@ public:
             return data_->surface->readTopRowsRGBA(rows, outRgba);
         const size_t bytes = size_t(data_->width) * size_t(rows) * 4u;
         if (data_->pixels.size() < bytes) return false;
-        outRgba.assign(data_->pixels.begin(), data_->pixels.begin() + std::ptrdiff_t(bytes));
+        if (data_->bgraStorage) {
+            outRgba.resize(bytes);
+            detail::bgraToRgba(std::span(data_->pixels).first(bytes), outRgba);
+        } else {
+            outRgba.assign(data_->pixels.begin(), data_->pixels.begin() + std::ptrdiff_t(bytes));
+        }
         return true;
     }
     bool sampleMeaningful() const {
@@ -89,6 +114,8 @@ public:
             data_->height = h;
         }
         data_->surface = std::move(surface);
+        data_->bgraStorage = false;
+        data_->rgbaCache.clear();
         data_->pixelsDirty = true;
         ++data_->revision;
         return true;
@@ -108,11 +135,19 @@ public:
         const bool bgra = format == PixelFormat::BGRA8 || format == PixelFormat::PremultipliedBGRA8;
         const bool premultiplied = format == PixelFormat::PremultipliedRGBA8 || format == PixelFormat::PremultipliedBGRA8;
         auto& pixels = data_->pixels;
+        data_->rgbaCache.clear();
+#if defined(_WIN32)
+        // D3D11 can sample BGRA directly. Preserve premultiplied CEF buffers
+        // in their native channel order and convert only CPU pixel consumers.
+        data_->bgraStorage = format == PixelFormat::PremultipliedBGRA8;
+#else
+        data_->bgraStorage = false;
+#endif
         pixels.resize(row*height());
         for (int y=0; y<height(); ++y) {
             auto src = bytes.data()+y*stride;
             auto dst = pixels.data()+y*row;
-            if (format == PixelFormat::PremultipliedRGBA8) {
+            if (format == PixelFormat::PremultipliedRGBA8 || data_->bgraStorage) {
                 std::memcpy(dst,src,row);
                 continue;
             }
