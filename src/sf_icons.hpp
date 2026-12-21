@@ -505,7 +505,7 @@ inline void rasterizeSymbol(const std::string& sfName, float sizePt, float scale
                 side = std::max(12, static_cast<int>(std::ceil((sizePt * std::max(metric.width, metric.height) + 4.f) * scale)));
                 // Analytic strokes otherwise appear heavier than native regular
                 // symbols at the toolbar's small display sizes.
-                invHalf = unitsPerPoint / (scale * .94f);
+                invHalf = unitsPerPoint / scale;
                 strokeInset = .022f;
                 centerX = (minX + maxX) * .5f;
                 centerY = (minY + maxY) * .5f;
