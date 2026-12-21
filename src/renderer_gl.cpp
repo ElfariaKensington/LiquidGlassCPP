@@ -479,13 +479,15 @@ struct MetalRenderer::Impl {
             gl.BindVertexArray(vaoEmpty);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         };
-        pass(progKawaseDown, src,            blurHalfA,      1.0f);
-        pass(progKawaseDown, blurHalfA,      blurQuarterA,   1.0f);
-        pass(progKawaseDown, blurQuarterA,   blurEighthA,    1.25f);
-        pass(progKawaseDown, blurEighthA,    blurSixteenthA, 1.25f);
-        pass(progKawaseUp,   blurSixteenthA, blurEighthB,    1.25f);
-        pass(progKawaseUp,   blurEighthB,    blurQuarterB,   1.25f);
-        pass(progKawaseUp,   blurQuarterA,   blurHalfB,      1.0f);
+        pass(progKawaseDown, src,            blurHalfA,      1.5f);
+        pass(progKawaseUp,   blurHalfA,      blurHalfB,      1.5f);
+        pass(progKawaseDown, blurHalfB,      blurQuarterA,   1.8f);
+        pass(progKawaseDown, blurQuarterA,   blurEighthA,    2.0f);
+        pass(progKawaseDown, blurEighthA,    blurSixteenthA, 2.0f);
+        pass(progKawaseUp,   blurSixteenthA, blurSixteenthB, 2.2f);
+        pass(progKawaseUp,   blurSixteenthB, blurSixteenthA, 2.5f);
+        pass(progKawaseUp,   blurSixteenthA, blurEighthB,    2.2f);
+        pass(progKawaseUp,   blurEighthB,    blurQuarterB,   2.0f);
     }
 
     void runPopupBlurPyramid(const FBO2D& src) {

@@ -12,19 +12,19 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
     if (!local.glassOverlay.empty()) {
         auto &panel = local.glassOverlay.back();
         panel.menuSurface = 1u;
-        panel.blurMix = clampf(0.94f * ctx.optBlur, 0.0f, 1.0f);
+        panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
         panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
-        panel.saturation = ctx.darkMode ? 1.42f : 1.24f;
-        panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
-        panel.faceBlack = ctx.darkMode ? 0.03f : 0.16f;
-        panel.maxLuma = ctx.darkMode ? 0.48f : 0.99f;
-        panel.bleedAmount = (ctx.darkMode ? 0.16f : 0.14f) * ctx.optRefract;
-        panel.rimHighlightAmount = (ctx.darkMode ? 0.58f : 0.76f) * ctx.optRim;
-        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.125f, 0.130f, 0.150f, 0.38f)
+        panel.saturation = 1.24f;
+        panel.faceWhite = ctx.darkMode ? 0.78f : 1.00f;
+        panel.faceBlack = ctx.darkMode ? 0.22f : 0.18f;
+        panel.maxLuma = ctx.darkMode ? 0.44f : 0.99f;
+        panel.bleedAmount = 0.14f * ctx.optRefract;
+        panel.rimHighlightAmount = (ctx.darkMode ? 0.68f : 0.78f) * ctx.optRim;
+        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
                                        : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
-        panel.shadowOffsetY = 6.0f * xf.scale;
-        panel.shadowBlur = 18.0f * xf.scale;
-        panel.shadowAlpha = (ctx.darkMode ? 0.24f : 0.095f) * ctx.optShadow * xf.opacity;
+        panel.shadowOffsetY = 8.0f * xf.scale;
+        panel.shadowBlur = 24.0f * xf.scale;
+        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
         applyGlassOverride(panel, glassStyle);
         if (glassStyle.cornerRadius)
             panel.shapes[0].radius = clampf(*glassStyle.cornerRadius * xf.scale, 0.f,

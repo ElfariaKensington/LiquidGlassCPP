@@ -610,7 +610,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     float dispScale = dispersion * bevelSlope * (1.0 + pressAmount * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
-    float rimBlurFloor = (blurMix > 0.75) ? 0.88 : 0.32;
+    float rimBlurFloor = (menu || popover || blurMix > 0.95) ? 1.0 : ((blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = blurMix * lerp(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
     float3 colR = sampleDualBlur(inp.uv + refractUV + dispUV, localBlur);
@@ -621,7 +621,8 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     float3 outwardCol = refracted;
     if (bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        outwardCol = sampleDualBlur(inp.uv + n * (14.0 / viewport), 0.42);
+        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
+        outwardCol = sampleDualBlur(inp.uv + n * (14.0 / viewport), bleedBlur);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = lerp(refracted, outwardCol, bleedBand * bleedAmount * 0.68);
     }

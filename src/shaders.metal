@@ -719,9 +719,9 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
-    // Heavy frosted glass (Regular/Menu) stays silky smooth all the way to the rim (zero smeared stripe blobs!);
+    // Heavy frosted glass (Regular/Menu/Popover) stays 100% creamy blur with zero sharp ghosting;
     // lighter pills/dock stay crisper at the rim so lensing is legible
-    float rimBlurFloor = (cmd.blurMix > 0.75) ? 0.88 : 0.32;
+    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
     float3 colR = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
@@ -733,7 +733,8 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        outwardCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), 0.42);
+        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
+        outwardCol = sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), bleedBlur);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
     }

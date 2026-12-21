@@ -544,14 +544,15 @@ struct MetalRenderer::Impl {
             unbindSRVs();
         };
 
-        pass(psKawaseDown.Get(), src,            blurHalfA,      1.0f);
-        pass(psKawaseDown.Get(), blurHalfA,      blurQuarterA,   1.0f);
-        pass(psKawaseDown.Get(), blurQuarterA,   blurEighthA,    1.25f);
-        pass(psKawaseDown.Get(), blurEighthA,    blurSixteenthA, 1.25f);
-
-        pass(psKawaseUp.Get(),   blurSixteenthA, blurEighthB,    1.25f);
-        pass(psKawaseUp.Get(),   blurEighthB,    blurQuarterB,   1.25f);
-        pass(psKawaseUp.Get(),   blurQuarterA,   blurHalfB,      1.0f);
+        pass(psKawaseDown.Get(), src,            blurHalfA,      1.5f);
+        pass(psKawaseUp.Get(),   blurHalfA,      blurHalfB,      1.5f);
+        pass(psKawaseDown.Get(), blurHalfB,      blurQuarterA,   1.8f);
+        pass(psKawaseDown.Get(), blurQuarterA,   blurEighthA,    2.0f);
+        pass(psKawaseDown.Get(), blurEighthA,    blurSixteenthA, 2.0f);
+        pass(psKawaseUp.Get(),   blurSixteenthA, blurSixteenthB, 2.2f);
+        pass(psKawaseUp.Get(),   blurSixteenthB, blurSixteenthA, 2.5f);
+        pass(psKawaseUp.Get(),   blurSixteenthA, blurEighthB,    2.2f);
+        pass(psKawaseUp.Get(),   blurEighthB,    blurQuarterB,   2.0f);
     }
 
     void runPopupBlurPyramid(const RenderTarget2D& src) {
