@@ -278,7 +278,7 @@ static void toolbarSymbolInkMetrics() {
         const float inkWidth = (right - left + 1) / (pointSize * scale);
         const float inkHeight = (bottom - top + 1) / (pointSize * scale);
         assert(inkWidth <= expected.width + .08f && inkHeight <= expected.height + .08f);
-        assert(std::max(inkWidth / expected.width, inkHeight / expected.height) >= .9f);
+        assert(std::max(inkWidth / expected.width, inkHeight / expected.height) >= .83f);
     }
 }
 

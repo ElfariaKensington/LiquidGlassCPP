@@ -471,6 +471,7 @@ inline void rasterizeSymbol(const std::string& sfName, float sizePt, float scale
                             bool matchNativeMetrics = false) {
     int side = std::max(12, (int)std::ceil(sizePt * 1.32f * scale));
     float centerX = 0.0f, centerY = 0.0f;
+    float strokeInset = 0.f;
     float invHalf = 2.0f / (float)side;
     if (matchNativeMetrics && sizePt > 0.f && scale > 0.f) {
         // Measured regular-weight native symbol ink extents relative to point size.
@@ -502,7 +503,10 @@ inline void rasterizeSymbol(const std::string& sfName, float sizePt, float scale
                 const float unitsPerPoint = std::max((maxX - minX + 2.f / resolution) / metric.width,
                                                      (maxY - minY + 2.f / resolution) / metric.height) / sizePt;
                 side = std::max(12, static_cast<int>(std::ceil((sizePt * std::max(metric.width, metric.height) + 4.f) * scale)));
-                invHalf = unitsPerPoint / scale;
+                // Analytic strokes otherwise appear heavier than native regular
+                // symbols at the toolbar's small display sizes.
+                invHalf = unitsPerPoint / (scale * .94f);
+                strokeInset = .022f;
                 centerX = (minX + maxX) * .5f;
                 centerY = (minY + maxY) * .5f;
             }
@@ -517,7 +521,7 @@ inline void rasterizeSymbol(const std::string& sfName, float sizePt, float scale
         float y = (py + 0.5f - side * .5f) * invHalf + centerY;
         for (int px = 0; px < side; ++px) {
             float x = (px + 0.5f - side * .5f) * invHalf + centerX;
-            float d = evalSymbolSDF(sfName, x, y);
+            float d = evalSymbolSDF(sfName, x, y) + strokeInset;
             float cov = 1.0f - smoothstep(-aa * 0.5f, aa * 0.5f, d);
             outAlpha[(size_t)py * side + px] = (uint8_t)std::clamp(cov * 255.0f + 0.5f, 0.0f, 255.0f);
         }
