@@ -523,7 +523,7 @@ struct MetalRenderer::Impl {
         unbindSRVs();
     }
 
-    void runBlurPyramid(const RenderTarget2D& src) {
+    void runBlurPyramid(const RenderTarget2D& src, bool popover = false) {
         auto pass = [&](ID3D11PixelShader* ps, const RenderTarget2D& inRT, const RenderTarget2D& outRT, float offset) {
             unbindSRVs();
             ID3D11RenderTargetView* rtv = outRT.rtv.Get();
@@ -548,6 +548,11 @@ struct MetalRenderer::Impl {
         pass(psKawaseUp.Get(),   blurHalfA,      blurHalfB,      1.5f);
         pass(psKawaseDown.Get(), blurHalfB,      blurQuarterA,   1.8f);
         pass(psKawaseDown.Get(), blurQuarterA,   blurEighthA,    2.0f);
+        if (popover) {
+            detail::finishPopoverBlur(scale, pass, psKawaseDown.Get(), psKawaseUp.Get(), blurEighthA, blurEighthB,
+                                      blurSixteenthA, blurSixteenthB, blurQuarterB);
+            return;
+        }
         pass(psKawaseDown.Get(), blurEighthA,    blurSixteenthA, 2.0f);
         pass(psKawaseUp.Get(),   blurSixteenthA, blurSixteenthB, 2.2f);
         pass(psKawaseUp.Get(),   blurSixteenthB, blurSixteenthA, 2.5f);
@@ -1316,7 +1321,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     for (size_t i = 0; i < passes.size(); ++i) {
         const auto& pass = passes[i];
         bool isLast = i + 1 == passes.size();
-        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc);
+        if (!pass.glass.empty()) impl_->runBlurPyramid(*ovSrc, pass.usesPopoverBlur());
         RenderTarget2D* ovDst = isLast ? pass3Target :
             (ovSrc == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex);
         impl_->blitTex(ovSrc->srv.Get(), ovDst->rtv.Get(), impl_->pixelW, impl_->pixelH);

@@ -446,7 +446,7 @@ struct MetalRenderer::Impl {
         return insIt->second;
     }
 
-    void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex, const BlurTargets& blur) {
+    void runBlurPyramid(id<MTLCommandBuffer> cb, id<MTLTexture> sourceTex, const BlurTargets& blur, bool popover = false) {
         const auto& [blurHalfA, blurHalfB, blurQuarterA, blurQuarterB,
                      blurEighthA, blurEighthB, blurSixteenthA, blurSixteenthB,
                      blur32A, blur32B] = blur;
@@ -472,6 +472,12 @@ struct MetalRenderer::Impl {
         //    macOS 27 NSGlassEffectView popovers, menus, panels, sidebars)
         encodePass(blurQuarterA,   blurHalfB,      pipeKawaseDown, 1.8f);
         encodePass(blurEighthA,    blurQuarterA,   pipeKawaseDown, 2.0f);
+        if (popover) {
+            auto pass = [&](auto pipe, auto src, auto dst, float offset) { encodePass(dst, src, pipe, offset); };
+            detail::finishPopoverBlur(scale, pass, pipeKawaseDown, pipeKawaseUp, blurEighthA, blurEighthB,
+                                      blurSixteenthA, blurSixteenthB, blurQuarterB);
+            return;
+        }
         encodePass(blurSixteenthA, blurEighthA,    pipeKawaseDown, 2.0f);
         encodePass(blur32A,        blurSixteenthA, pipeKawaseDown, 2.0f);
         encodePass(blur32B,        blur32A,        pipeKawaseUp,   2.0f);
@@ -563,6 +569,18 @@ struct MetalRenderer::Impl {
     void drawImage(id<MTLRenderCommandEncoder> enc, const Image& image, const detail::ImageUniforms& u) {
         auto r = u.frame;
         if (!setScissorBounds(enc,r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
+        if (auto surf = image.nativeSurface()) {
+            surf->waitReady();
+            if (void* mt = surf->metalTexture()) {
+                id<MTLTexture> nativeTex = (__bridge id<MTLTexture>)mt;
+                [enc setRenderPipelineState:pipeImage];
+                [enc setFragmentTexture:nativeTex atIndex:0];
+                [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc setScissorRect:MTLScissorRect{0,0,(NSUInteger)pixelW,(NSUInteger)pixelH}];
+                return;
+            }
+        }
         auto texture = sharedMetalState().imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
             // A previous command buffer may still be sampling the old revision.
             auto desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -1115,7 +1133,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         for (size_t i = 0; i < passes.size(); ++i) {
             const auto& pass = passes[i];
             bool isLast = i + 1 == passes.size();
-            if (!pass.glass.empty()) impl_->runBlurPyramid(cb, ovSrc, impl_->sceneBlur);
+            if (!pass.glass.empty()) impl_->runBlurPyramid(cb, ovSrc, impl_->sceneBlur, pass.usesPopoverBlur());
             id<MTLTexture> ovDst = isLast ? pass3Target :
                 (ovSrc == impl_->midSceneTex ? impl_->chromeSceneTex : impl_->midSceneTex);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];

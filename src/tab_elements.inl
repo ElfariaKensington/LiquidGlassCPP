@@ -249,7 +249,9 @@ inline TabLabelLayout layoutTabLabel(Renderer &renderer, Rect r, const std::stri
 }
 inline void drawTabTrack(const ElementContext &c, DrawList &out, Rect track) {
     if (track.w <= 0 || track.h <= 0) return;
-    const auto fill = toolbarInk(c, c.darkMode ? (c.frostedToolbar ? .11f : c.blackBackdrop ? .10f : .14f) : .09f);
+    const auto fill = c.darkMode
+        ? Vec4::hex(c.frostedToolbar ? 0x373739 : c.blackBackdrop ? 0x1a1a1c : 0x373739, .62f)
+        : toolbarInk(c, .09f);
     if (out.glassMain.empty()) {
         out.backdropRects.push_back(makeRectCmd(c, track, 18, fill));
         return;
@@ -266,6 +268,12 @@ inline void drawTabTrack(const ElementContext &c, DrawList &out, Rect track) {
     });
     surface.refractionAmount = 0.f;
     surface.fillColor = fill;
+    if (c.darkMode && c.frostedToolbar) {
+        surface.faceWhite = .76f;
+        surface.faceBlack = .045f;
+        surface.maxLuma = .44f;
+        surface.rimHighlightAmount = .12f * c.optRim;
+    }
     if (lens != out.glassMain.rend()) {
         surface.refractionAmount = 4.5f * c.optRefract;
         // The track refracts the already frosted toolbar layer.
@@ -299,10 +307,13 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     // A neutral veil over a saturated backdrop otherwise turns the field gray.
     if (dark && !black) tab.fillColor.w -= .40f * clampf(c.backdropChroma * 3, 0, 1);
     if (c.frostedToolbar && dark && !lifted) {
-        // Lift the selection over the muted track without black side caps.
-        tab.fillColor = Vec4::hex(0xffffff, .18f);
+        // Lift the selection cleanly over the #2B2B2B track to match reference #434446.
+        tab.fillColor = Vec4::hex(0x515254, .72f);
+        tab.faceWhite = .86f;
+        tab.faceBlack = .045f;
+        tab.maxLuma = .56f;
         tab.tabContact *= .035f;
-        tab.rimHighlightAmount = .105f * c.optRim;
+        tab.rimHighlightAmount = .24f * c.optRim;
         tab.bleedAmount = 0.f;
     }
     tab.shadowAlpha = (dark ? .08f : .011f) * c.optShadow;
@@ -317,10 +328,10 @@ inline GlassCmdGPU makeTabGlassCmd(const ElementContext &c, Rect pill, float con
     const bool hasGlobalResting = c.custom && (c.custom->globalGlass.hdrRestingExposure ||
                                                c.custom->globalGlass.hdrRestingRimStrength);
     if (c.windowActive && c.displayHeadroom > 1.02f && c.hdrRestingExposure <= 1.0f && !hasGlobalResting) {
-        tab.hdrRestingExposure = 1.24f;
+        tab.hdrRestingExposure = 1.26f;
         tab.hdrRestingRimStrength = dark ? .18f : .72f;
         tab.hdrRestingSheenOpacity = dark ? .01f : .025f;
-        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.105f));
+        tab.hdrMaxHeadroom = std::max(tab.hdrMaxHeadroom, std::min(c.hdrMaxHeadroom, 1.11f));
     }
     if (c.custom) applyGlassOverride(tab, c.custom->globalGlass);
     tab.hdrPressShine = 0.0f;
@@ -382,9 +393,10 @@ inline void drawFocusRing(const ElementContext &c, DrawList &out, Rect pill, flo
         out.uiMainRects.push_back(makeRectCmd(c, ring, ring.h * .5f, ink, {}, 0, {}, 0, 0, {}, 11));
     }
 }
-inline void drawTabClose(const ElementContext &c, DrawList &out, Vec2 center, bool pressed = false) {
+inline void drawTabClose(const ElementContext &c, DrawList &out, Vec2 center, bool pressed = false, bool hovered = false) {
+    float alpha = c.windowActive ? (hovered || pressed ? 1.f : .86f) : .26f;
     putTextCmd(c, out, "sf:xmark.circle.fill", center.x, center.y, 12, FontWeight::Regular,
-               toolbarInk(c, c.windowActive ? .86f : .26f), 1, 1, {}, pressed ? .88f : 1);
+               toolbarInk(c, alpha), 1, 1, {}, pressed ? .88f : 1);
 }
 inline void drawTabReload(const ElementContext &c, DrawList &out, Vec2 center, float opacity = .56f) {
     putTextCmd(c, out, "sf:arrow.clockwise", center.x, center.y, 12, FontWeight::Regular, toolbarInk(c, opacity),

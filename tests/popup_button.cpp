@@ -238,6 +238,24 @@ static void overlayLayeringAndAllFloatingElements() {
     ThemeColors tc = themeFor(ctx);
     Renderer renderer;
 
+    // The isolated rectangular panel uses a scale-aware blur. A menu or a
+    // beaked popover with the same base material keeps its usual rendering.
+    {
+        DrawList out;
+        {
+            DrawList::ScopedOverlayGroup panel(out, DrawList::OverlayLayer::Popover);
+            auto glass = makeGlassCmd(ctx, {20, 30, 300, 180}, 22, GlassVariant::Menu);
+            glass.menuSurface = 1;
+            out.glassOverlay.push_back(glass);
+        }
+        drawFloatingPopover(ctx, out, {20, 30, 300, 180}, {170, 20});
+        drawGlassMenu(ctx, out, tc, {40, 40, 180, 60}, {"Cut", "Copy"}, {}, 0, 1);
+        auto passes = detail::overlayPasses(out, flatSplit);
+        assert(passes.size() == 3 && passes[0].usesPopoverBlur());
+        assert(!passes[1].usesPopoverBlur() && !passes[2].usesPopoverBlur());
+        assert(out.glassOverlay.front().menuSurface == 1);
+    }
+
     // 1. PopUpButton drawn BEFORE subsequent overlay checkboxes/labels (exact Settings sheet case)
     {
         PopUpButton popup;
@@ -379,13 +397,17 @@ static void overlayLayeringAndAllFloatingElements() {
         assert(out.uiOverlayRects.empty() && !out.uiMainRects.empty());
     }
 
-    // 7. Inactive window retains GlassVariant::Menu elevation shadow (does not collapse to 0.04)
-    {
-        ElementContext inactiveCtx = ctx;
-        inactiveCtx.windowActive = false;
-        inactiveCtx.darkMode = false;
-        auto g = makeGlassCmd(inactiveCtx, {20, 20, 200, 120}, 14.0f, GlassVariant::Menu);
-        assert(g.shadowAlpha > 0.15f);
+    // 7. Activation must not change either theme's menu elevation.
+    for (bool dark : {false, true}) {
+        ElementContext menuCtx = ctx;
+        menuCtx.darkMode = dark;
+        menuCtx.windowActive = true;
+        const Rect box{20, 20, 200, 120};
+        auto active = makeGlassCmd(menuCtx, box, 14.f, GlassVariant::Menu);
+        menuCtx.windowActive = false;
+        auto inactive = makeGlassCmd(menuCtx, box, 14.f, GlassVariant::Menu);
+        assert(active.shadowAlpha > 0.f && inactive.shadowAlpha == active.shadowAlpha);
+        assert(inactive.shadowBlur == active.shadowBlur && inactive.shadowOffsetY == active.shadowOffsetY);
     }
 
     // 8. Right-click (ContextMenu) inside open PopUpButton menu or on closed PopUpButton is consumed
