@@ -422,14 +422,13 @@ inline void drawTabLabel(const ElementContext &c, DrawList &out, const std::stri
     }
 }
 
-inline void drawLiftedTab(const ElementContext &c, DrawList &layer, Rect card, float t = 0,
-                          const GlassShineAnchor* shine = nullptr) {
+inline void drawLiftedTab(const ElementContext &c, DrawList &layer, Rect card, float t = 0) {
     if (t == 0) {
         auto glass = makeTabGlassCmd(c, card, 1, true);
-        if (shine && c.windowActive && (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true))) {
-            glass.pressAmount = 1.f;
-            shine->apply(glass, card);
-        }
+        glass.hdrHoverShine = 0.f;
+        glass.hdrPressShine = 0.f;
+        glass.hoverAmount = 0.f;
+        glass.pressAmount = 0.f;
         layer.glassOverlay.push_back(glass);
     } else {
         layer.uiOverlayRects.push_back(makeRectCmd(c, card, lerpf(15, 2, t),

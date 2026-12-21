@@ -204,6 +204,23 @@ void dragResistanceAndPreview() {
     drag.update(track, {track.right() + drag.detachPadX + 2.f, track.center().y});
     check(drag.outside && drag.preview);
 }
+void liftedTabHasNoPointerShine() {
+    ElementContext ctx;
+    ctx.windowActive = true;
+    ctx.displayHeadroom = 2.f;
+    ctx.hdrPressShine = .9f;
+    ctx.hdrHoverShine = .9f;
+    for (bool dark : {false, true}) {
+        ctx.darkMode = dark;
+        DrawList out;
+        drawLiftedTab(ctx, out, {20, 20, 180, 30});
+        check(out.glassOverlay.size() == 1);
+        const auto& glass = out.glassOverlay.front();
+        check(glass.hdrPressShine == 0.f && glass.hdrHoverShine == 0.f);
+        check(glass.pressAmount == 0.f && glass.hoverAmount == 0.f);
+        check(glass.hdrRestingExposure > 1.f);
+    }
+}
 } // namespace
 
 int main() {
@@ -211,4 +228,5 @@ int main() {
     capture();
     motion();
     dragResistanceAndPreview();
+    liftedTabHasNoPointerShine();
 }
