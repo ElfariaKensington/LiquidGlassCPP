@@ -132,7 +132,14 @@ class PopUpButton {
             effect.overlay = overlay;
             effect.radius = config.cornerRadius;
             if (!s.enabled) effect.style.opacity = effect.style.opacity.value_or(1.f) * .55f;
+            auto& layer = overlay ? out.glassOverlay : out.glassMain;
+            const size_t before = layer.size();
             effect.draw(ctx, out, r, s);
+            if (layer.size() > before) {
+                const bool tinted = effect.style.variant == GlassVariant::Tinted ||
+                    (glassStyle->tintColor && glassStyle->tintColor->w > 0.001f);
+                applyGlassButtonMaterial(ctx, layer.back(), &*glassStyle, tinted);
+            }
         } else drawPopUpButtonBackground(ctx, out, r, &config, s, {}, overlay);
         float pad = clampf(config.padX, 0, r.w * .5f);
         float width = drawIndicator || !indicator.empty() ? std::min(16.f, r.w - pad) : 0;

@@ -9,6 +9,9 @@
 #include "image_renderer.inl"
 #include "frame_history.hpp"
 #include "sf_icons.hpp"
+#ifdef LG_EMBED_SAFARIUM_FONTS
+#include "safarium_ui_fonts.hpp"
+#endif
 #include <unordered_map>
 #include <algorithm>
 #include <cstdio>
@@ -114,6 +117,32 @@ struct SharedTextAtlas {
 
 struct ImageTexture { id<MTLTexture> value = nil; };
 
+#ifdef LG_EMBED_SAFARIUM_FONTS
+static NSFont* bundledFont(float size, uint8_t weight) {
+    using namespace embedded_font;
+    const std::span<const unsigned char> fonts[] = {
+        Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf
+    };
+    auto descriptorFrom = [](std::span<const unsigned char> data) {
+        auto bytes = CFDataCreateWithBytesNoCopy(nullptr, data.data(), CFIndex(data.size()), kCFAllocatorNull);
+        if (!bytes) return static_cast<CTFontDescriptorRef>(nullptr);
+        auto descriptor = CTFontManagerCreateFontDescriptorFromData(bytes);
+        CFRelease(bytes);
+        return descriptor;
+    };
+    CTFontDescriptorRef primary = descriptorFrom(fonts[weight]);
+    if (!primary) return nil;
+    CTFontDescriptorRef symbols = descriptorFrom(NotoSansSymbols2_Regular_ttf);
+    NSDictionary* attributes = symbols ? @{(__bridge NSString*)kCTFontCascadeListAttribute: @[(__bridge id)symbols]} : @{};
+    CTFontDescriptorRef descriptor = CTFontDescriptorCreateCopyWithAttributes(primary, (__bridge CFDictionaryRef)attributes);
+    NSFont* result = CFBridgingRelease(CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
+    CFRelease(descriptor);
+    if (symbols) CFRelease(symbols);
+    CFRelease(primary);
+    return result;
+}
+#endif
+
 struct SharedMetalState {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
@@ -146,7 +175,12 @@ struct SharedMetalState {
         uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
         auto it = fontCache.find(key);
         if (it != fontCache.end()) return it->second;
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        NSFont* f = bundledFont(float(size10) * 0.1f, weight);
+        (void)nsWeight;
+#else
         NSFont* f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
+#endif
         if (f) fontCache.emplace(key, f);
         return f;
     }
@@ -522,7 +556,7 @@ struct MetalRenderer::Impl {
         auto r = u.frame;
         if (!setScissorBounds(enc,r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
         if (auto surf = image.nativeSurface()) {
-            surf->waitReady();
+            if (!surf->serializedOnRendererQueue()) surf->waitReady();
             if (void* mt = surf->metalTexture()) {
                 id<MTLTexture> nativeTex = (__bridge id<MTLTexture>)mt;
                 [enc setRenderPipelineState:pipeImage];
@@ -768,6 +802,14 @@ static SharedMetalState& sharedMetalState() {
     s.initialized = s.pipeBackdrop && s.pipePopupSource && s.pipeGlass && s.pipeImage &&
                     s.pipeUIRect && s.pipeText && s.pipeColorText;
     return s;
+}
+
+void* sharedMetalDeviceHandle() {
+    return (__bridge void*)sharedMetalState().device;
+}
+
+void* sharedMetalCommandQueueHandle() {
+    return (__bridge void*)sharedMetalState().queue;
 }
 
 bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
@@ -1020,6 +1062,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = target;
             rp.colorAttachments[0].loadAction = load;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             return [cb renderCommandEncoderWithDescriptor:rp];
         };

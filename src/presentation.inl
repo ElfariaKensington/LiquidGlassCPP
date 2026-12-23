@@ -55,6 +55,7 @@ public:
 
     bool isOpen() const { return visible_; }
     bool isRendered() const { return visible_ || closing_; }
+    bool animating() const { return (visible_ && lastP_ < 0.999f) || closing_; }
     Rect frame() const { return frame_; }
     void open() {
         if (!visible_) {

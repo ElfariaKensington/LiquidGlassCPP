@@ -271,7 +271,9 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.hoverRimBias = control ? .97f : 0.f;
     if (control) {
         cmd.hdrMaxHeadroom = toolbarGlassCeiling(cmd, GlassShine::pressedExposure);
-        if (cmd.hdrDisplayHeadroom > 1.02f && ctx.hdrRestingExposure <= 1.f) {
+        if (effVar == GlassVariant::Tinted) {
+            if (ctx.hdrRestingExposure <= 1.f) cmd.hdrRestingRimStrength = 0.f;
+        } else if (cmd.hdrDisplayHeadroom > 1.02f && ctx.hdrRestingExposure <= 1.f) {
             cmd.hdrRestingExposure = GlassShine::restingExposure;
             cmd.hdrRestingRimStrength = shine.rim;
         }
@@ -280,6 +282,35 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
     return cmd;
+}
+
+// Uniform SDR-at-rest white tint shared by all glass buttons across the app.
+inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
+                                     const GlassStyleOverride* explicitStyle = nullptr,
+                                     bool preserveTintFill = false) {
+    if (!explicitStyle || !explicitStyle->hdrRestingExposure) cmd.hdrRestingExposure = 1.0f;
+    if (!explicitStyle || !explicitStyle->hdrRestingRimStrength) cmd.hdrRestingRimStrength = 0.0f;
+    if (!explicitStyle || !explicitStyle->hdrRestingSheenOpacity) cmd.hdrRestingSheenOpacity = 0.0f;
+    if (preserveTintFill) {
+        if (!explicitStyle || !explicitStyle->faceWhite) cmd.faceWhite = std::min(cmd.faceWhite, 1.0f);
+        if (!explicitStyle || !explicitStyle->maxLuma) cmd.maxLuma = std::min(cmd.maxLuma, 1.0f);
+        return;
+    }
+    const bool dark = (cmd.darkMode != 0u);
+    if (!explicitStyle || !explicitStyle->fillColor)
+        cmd.fillColor = Vec4::hex(0xffffff, clampf((dark ? .045f : .15f) * ctx.optFillAlpha, 0.f, .95f));
+    if (!explicitStyle || !explicitStyle->rimHighlightAmount)
+        cmd.rimHighlightAmount = (dark ? .18f : .14f) * ctx.optRim;
+    if (!dark) {
+        if (!explicitStyle || !explicitStyle->faceWhite) cmd.faceWhite = 1.032f;
+        if (!explicitStyle || !explicitStyle->maxLuma) cmd.maxLuma = 1.032f;
+        if (!explicitStyle || !explicitStyle->faceBlack) cmd.faceBlack = .07f;
+        if (!explicitStyle || !explicitStyle->shadowAlpha) cmd.shadowAlpha = .012f * ctx.optShadow;
+    } else {
+        if (!explicitStyle || !explicitStyle->faceWhite) cmd.faceWhite = .80f;
+        if (!explicitStyle || !explicitStyle->maxLuma) cmd.maxLuma = .46f;
+        if (!explicitStyle || !explicitStyle->faceBlack) cmd.faceBlack = .05f;
+    }
 }
 
 inline UIRectCmdGPU makeRectCmd(const ElementContext& ctx, const Rect& r, float radius,
@@ -332,6 +363,11 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
     float effScale = (scale > 0.0f) ? scale : (effPress > 0.5f ? 0.965f : 1.0f);
     float radius = r.h * 0.5f;
     drawGlassSurface(ctx, out, r, radius, variant, tint, clip, overlay, effHover, effPress, effScale, sx, sy);
+    auto& btnLayer = overlay ? out.glassOverlay : out.glassMain;
+    if (!btnLayer.empty()) {
+        const bool tinted = (variant == GlassVariant::Tinted) || (tint.w > 0.001f);
+        applyGlassButtonMaterial(ctx, btnLayer.back(), nullptr, tinted);
+    }
     int tier = overlay ? 2 : 1;
     if (!sfIcon.empty()) {
         putTextCmd(ctx, out, sfIcon, r.x + 17.0f, r.center().y, 13.0f, FontWeight::Medium, textColor, 1, tier, clip, effScale);
@@ -1807,6 +1843,8 @@ inline Rect drawSidebarToggleButton(const ElementContext& ctx, DrawList& out, co
     auto variant = tb.glass.variant.value_or(GlassVariant::ControlPill);
     GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {}, effHover, effPress, 0.0f, effScale);
     applyGlassOverride(g, tb.glass, variant == GlassVariant::LensKnob && ctx.windowActive);
+    const bool tintedToggle = (variant == GlassVariant::Tinted) || (tb.glass.tintColor && tb.glass.tintColor->w > 0.001f);
+    applyGlassButtonMaterial(ctx, g, &tb.glass, tintedToggle);
     out.glassOverlay.push_back(g);
 
     if (tb.customRender) {

@@ -135,7 +135,12 @@ template<class D, class T, class Config> class ValueControl {
         if (seconds <= 0) return;
         if (animated) {
             position_.tick(seconds);
-            stepLensBubbleSpring(lift_, state_.pressed, seconds);
+            // A quick switch click can begin and end between frames.
+            // Keep the standard lens spring active during the thumb travel.
+            bool lifting = state_.pressed;
+            if constexpr (std::is_same_v<Config, SwitchConfig>)
+                lifting |= position_.running();
+            stepLensBubbleSpring(lift_, lifting, seconds);
             gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
         } else {
             position_.snap(float(value()));

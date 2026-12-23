@@ -57,6 +57,11 @@ float4 backdrop_frag(FullscreenOut inp) : SV_Target {
     float2 pt = inp.uv * float2(bp_viewportW, bp_viewportH);
     bool dark = (bp_darkMode != 0u);
 
+    if (bp_style == 4u) {
+        float3 blurFallback = dark ? float3(0.110, 0.110, 0.118) : float3(0.875, 0.875, 0.882);
+        return float4(blurFallback, 1.0);
+    }
+
     if (bp_style == 0u) {
         float3 winBg = dark ? float3(0.118, 0.118, 0.118) : float3(1.000, 1.000, 1.000);
         if (bp_sidebarWidth > 1.0 && pt.x < bp_sidebarWidth) {

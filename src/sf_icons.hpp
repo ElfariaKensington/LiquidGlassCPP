@@ -125,6 +125,58 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float box = std::fabs(sdBox(x,y,0,0,.68f,.68f,.22f))-.069f;
         return std::min({box,sdSeg(x,y,0,-.34f,0,.34f,.07f),sdSeg(x,y,-.34f,0,.34f,0,.07f)});
     }
+    if (name == "plus.square.on.square") {
+        const float front = sdBox(x,y,-.18f,.18f,.48f,.48f,.13f);
+        const float back = sdBox(x,y,.16f,-.16f,.48f,.48f,.13f);
+        const float stack = std::min(std::fabs(front)-.055f, std::max(std::fabs(back)-.055f, .11f-front));
+        return std::min({stack, sdSeg(x,y,-.40f,.18f,.04f,.18f,.055f),
+                         sdSeg(x,y,-.18f,-.04f,-.18f,.40f,.055f)});
+    }
+    if (name == "square.grid.2x2")
+        return std::fabs(sdBox(std::fabs(x), std::fabs(y), .38f, .38f, .28f, .28f, .075f)) - .055f;
+    if (name == "house") {
+        const float u = std::fabs(x);
+        return std::min({sdSeg(u,y,0,-.68f,.78f,-.02f,.06f),
+                         sdSeg(u,y,.56f,-.19f,.56f,.61f,.06f),
+                         sdSeg(u,y,.56f,.61f,.18f,.61f,.06f),
+                         sdSeg(u,y,.18f,.61f,.18f,.08f,.06f),
+                         sdSeg(u,y,.18f,.08f,0,.08f,.06f),
+                         sdSeg(x,y,.45f,-.32f,.45f,-.55f,.06f)});
+    }
+    if (name == "clock.arrow.circlepath") {
+        const float ring = std::fabs(sdCircle(x,y,.04f,0,.67f)) - .06f;
+        return std::min({std::max(ring,std::min(x+.32f,std::fabs(y-.12f)-.18f)),
+                         sdSeg(x,y,-.63f,-.06f,-.84f,-.35f,.06f),
+                         sdSeg(x,y,-.63f,-.06f,-.34f,-.26f,.06f),
+                         sdSeg(x,y,.04f,-.38f,.04f,0,.055f),
+                         sdSeg(x,y,.04f,0,.30f,.16f,.055f)});
+    }
+    if (name == "textformat.size") {
+        auto letter = [&](float center, float size) {
+            const float u = std::fabs(x-center);
+            return std::min(sdSeg(u,y,0,.53f-size,.36f*size,.53f,.06f),
+                            sdSeg(u,y,0,.53f-.31f*size,.25f*size,.53f-.31f*size,.055f));
+        };
+        return std::min(letter(-.54f,.68f),letter(.34f,1.14f));
+    }
+    if (name == "ladybug") {
+        const float u = std::fabs(x);
+        const float body = sdCircle(x,y,0,.16f,.51f);
+        return std::min({std::fabs(body)-.055f, std::max(body,std::fabs(x)-.05f),
+                         std::max(std::fabs(sdCircle(x,y,0,-.32f,.29f))-.055f,y+.28f),
+                         sdSeg(u,y,.15f,-.54f,.31f,-.76f,.055f),
+                         sdSeg(u,y,.43f,-.11f,.69f,-.32f,.055f),
+                         sdSeg(u,y,.52f,.15f,.77f,.15f,.055f),
+                         sdSeg(u,y,.42f,.45f,.62f,.67f,.055f),
+                         sdCircle(u,y,.25f,.06f,.075f),sdCircle(u,y,.22f,.35f,.075f)});
+    }
+    if (name == "plus.square.on.square") {
+        const float front = sdBox(x,y,-.18f,.18f,.48f,.48f,.13f);
+        const float back = sdBox(x,y,.16f,-.16f,.48f,.48f,.13f);
+        const float stack = std::min(std::fabs(front)-.055f, std::max(std::fabs(back)-.055f, .11f-front));
+        return std::min({stack, sdSeg(x,y,-.40f,.18f,.04f,.18f,.055f),
+                         sdSeg(x,y,-.18f,-.04f,-.18f,.40f,.055f)});
+    }
     if (name == "bell") {
         float cap = sdCircle(x,y,0,-.19f,.47f);
         float body = sdBox(x,y,0,.10f,.47f,.34f,.05f);

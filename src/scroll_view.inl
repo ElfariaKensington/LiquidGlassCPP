@@ -22,6 +22,10 @@ public:
     ControlState state() const {
         return {.hovered=hovered_, .pressed=drag_!=Drag::Idle, .focused=focused_, .enabled=enabled};
     }
+    bool animating() const {
+        return drag_ != Drag::Idle || direct_ || momentum_ || velocity_.lenSq() > 1.f || excess_.lenSq() > 0.f ||
+               (showsIndicators && autoHide && visible_ > 0.f && maxOffset().lenSq() > 0.f);
+    }
     void focus() { focused_ = enabled; }
     void blur() { focused_ = false; }
 

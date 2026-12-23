@@ -595,6 +595,12 @@ public:
         return false;
     }
 
+    float visibleHeight() const {
+        if (!hasMenus() || deferredToGlobalMenu) return 0.f;
+        const float hidden = 1.f - barProgress_;
+        return style.height * (1.f - hidden * hidden * hidden);
+    }
+
     void draw(const ElementContext& ctx, DrawList& dl, Renderer& r, float topY = 0.0f) {
         lastViewportW_ = ctx.vpW > 0 ? ctx.vpW : 1280.0f;
         lastViewportH_ = ctx.vpH > 0 ? ctx.vpH : 840.0f;
@@ -602,7 +608,7 @@ public:
         if (barProgress_ <= 0.001f && !isDropdownOpen()) return;
 
         float easedBar = 1.0f - (1.0f - barProgress_) * (1.0f - barProgress_) * (1.0f - barProgress_);
-        float h = style.height * easedBar;
+        float h = visibleHeight();
         Rect strip{0.0f, topY, lastViewportW_, h};
         layoutTopBar({0.0f, topY, lastViewportW_, style.height}, &r);
         barFrame_ = strip;

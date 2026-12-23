@@ -12,11 +12,16 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <dwrite.h>
+#ifdef LG_EMBED_SAFARIUM_FONTS
+#include <dwrite_3.h>
+#include "safarium_ui_fonts.hpp"
+#endif
 #include <wrl/client.h>
 
 #include "renderer.hpp"
 #include "image_renderer.inl"
 #include "frame_history.hpp"
+#include "frame_pacing_win32.hpp"
 #include <wincodec.h>
 #include "sf_icons.hpp"
 #include "png_writer.hpp"
@@ -347,9 +352,17 @@ struct MetalRenderer::Impl {
     int popupDibW = 0, popupDibH = 0;
 
     ~Impl() {
+        if (detail::Win32FramePacer::forWindow(hwnd) == &framePacer)
+            RemovePropW(hwnd, detail::Win32FramePacer::property);
+        if (framePacer.event) CloseHandle(framePacer.event);
         if (popupMemDC && popupOldBmp) SelectObject(popupMemDC, popupOldBmp);
         if (popupDib) DeleteObject(popupDib);
         if (popupMemDC) DeleteDC(popupMemDC);
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        embeddedFallback.Reset();
+        embeddedCollection.Reset();
+        if (embeddedLoader) dwFactory->UnregisterFontFileLoader(embeddedLoader.Get());
+#endif
     }
 
     static constexpr int kAtlasSize = 2048;
@@ -362,12 +375,52 @@ struct MetalRenderer::Impl {
     ComPtr<IDWriteGdiInterop>      dwGdiInterop;
     ComPtr<IDWriteRenderingParams> dwParams;
     std::wstring uiFontFamily = L"Segoe UI";
+#ifdef LG_EMBED_SAFARIUM_FONTS
+    ComPtr<IDWriteInMemoryFontFileLoader> embeddedLoader;
+    ComPtr<IDWriteFontCollection1> embeddedCollection;
+    ComPtr<IDWriteFontFallback> embeddedFallback;
+
+    bool loadEmbeddedFonts() {
+        using namespace embedded_font;
+        ComPtr<IDWriteFactory5> factory;
+        if (FAILED(dwFactory.As(&factory))) return false;
+        ComPtr<IDWriteInMemoryFontFileLoader> loader;
+        if (FAILED(factory->CreateInMemoryFontFileLoader(&loader)) ||
+            FAILED(factory->RegisterFontFileLoader(loader.Get()))) return false;
+        embeddedLoader = std::move(loader);
+        ComPtr<IDWriteFontSetBuilder1> builder;
+        if (FAILED(factory->CreateFontSetBuilder(&builder))) return false;
+        const std::span<const unsigned char> fonts[] = {
+            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
+        };
+        for (auto font : fonts) {
+            ComPtr<IDWriteFontFile> file;
+            if (FAILED(embeddedLoader->CreateInMemoryFontFileReference(factory.Get(), font.data(),
+                    static_cast<UINT32>(font.size()), nullptr, &file)) ||
+                FAILED(builder->AddFontFile(file.Get()))) return false;
+        }
+        ComPtr<IDWriteFontSet> set;
+        if (FAILED(builder->CreateFontSet(&set)) ||
+            FAILED(factory->CreateFontCollectionFromFontSet(set.Get(), &embeddedCollection))) return false;
+        ComPtr<IDWriteFontFallbackBuilder> fallback;
+        DWRITE_UNICODE_RANGE all{0, 0x10ffff};
+        const wchar_t* symbols[] = {L"Noto Sans Symbols 2"};
+        if (FAILED(factory->CreateFontFallbackBuilder(&fallback)) ||
+            FAILED(fallback->AddMapping(&all, 1, symbols, 1, embeddedCollection.Get())) ||
+            FAILED(fallback->CreateFontFallback(&embeddedFallback))) return false;
+        uiFontFamily = L"Inter";
+        return true;
+    }
+#endif
 
     int pixelW = 0;
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
     bool nextPresentImmediate = true;
+    bool nextPresentCanSkip = false;
+    UINT swapchainFlags = 0;
+    detail::Win32FramePacer framePacer;
     HDRFrameCompletion pendingHDRCompletion;
 
     ComPtr<ID3D11Buffer> makeCB(size_t bytes) {
@@ -419,8 +472,9 @@ struct MetalRenderer::Impl {
         bool configured = false;
         for (int attempt = 0; attempt < 2; ++attempt) {
             DXGI_FORMAT format = wantHDR ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
-            HRESULT hr = swapchain->ResizeBuffers(2,(UINT)pixelW,(UINT)pixelH,format,0);
+            HRESULT hr = swapchain->ResizeBuffers(2,(UINT)pixelW,(UINT)pixelH,format,swapchainFlags);
             if (SUCCEEDED(hr)) {
+                framePacer.ready = false;
                 auto colorSpace = wantHDR ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
                 configured = SUCCEEDED(swapchain->SetColorSpace1(colorSpace));
                 if (configured || !wantHDR) { hdrSwapchain = wantHDR; break; }
@@ -770,7 +824,11 @@ struct MetalRenderer::Impl {
         }
 
         ComPtr<IDWriteTextFormat> fmt;
-        dwFactory->CreateTextFormat(uiFontFamily.c_str(), nullptr, dwWeight,
+        IDWriteFontCollection* collection = nullptr;
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        collection = embeddedCollection.Get();
+#endif
+        dwFactory->CreateTextFormat(uiFontFamily.c_str(), collection, dwWeight,
                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                     sizePt * scale, L"en-us", &fmt);
         if (!fmt) {
@@ -781,6 +839,11 @@ struct MetalRenderer::Impl {
 
         ComPtr<IDWriteTextLayout> layout;
         dwFactory->CreateTextLayout(wtext.c_str(), (UINT32)wtext.size(), fmt.Get(), 4096.0f, 1024.0f, &layout);
+        if (!layout) return textCache.emplace(key, CachedTextRun{}).first->second;
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        ComPtr<IDWriteTextLayout2> layout2;
+        if (SUCCEEDED(layout.As(&layout2))) layout2->SetFontFallback(embeddedFallback.Get());
+#endif
         DWRITE_TEXT_METRICS tm{};
         DWRITE_OVERHANG_METRICS ohm{};
         layout->GetMetrics(&tm);
@@ -999,12 +1062,27 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
             sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
             ComPtr<IDXGISwapChain1> sc1;
-            if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
+            auto createSwapchain = [&] {
+                sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                HRESULT hr = factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1);
+                if (FAILED(hr)) {
+                    sd.Flags = 0;
+                    hr = factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1);
+                }
+                return SUCCEEDED(hr);
+            };
+            if (!createSwapchain()) {
                 impl_->hdrSwapchain = false;
                 sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                if (FAILED(factory->CreateSwapChainForHwnd(impl_->device.Get(), impl_->hwnd, &sd, nullptr, nullptr, &sc1))) {
-                    return false;
-                }
+                if (!createSwapchain()) return false;
+            }
+            impl_->swapchainFlags = sd.Flags;
+            ComPtr<IDXGISwapChain2> latencySwapchain;
+            if (sd.Flags && SUCCEEDED(sc1.As(&latencySwapchain)) &&
+                SUCCEEDED(latencySwapchain->SetMaximumFrameLatency(1))) {
+                impl_->framePacer.event = latencySwapchain->GetFrameLatencyWaitableObject();
+                if (impl_->framePacer.event)
+                    SetPropW(impl_->hwnd, detail::Win32FramePacer::property, &impl_->framePacer);
             }
             factory->MakeWindowAssociation(impl_->hwnd, DXGI_MWA_NO_ALT_ENTER);
             sc1.As(&impl_->swapchain);
@@ -1119,12 +1197,15 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     impl_->device->CreateTexture2D(&ad, nullptr, &impl_->atlasTex);
     impl_->device->CreateShaderResourceView(impl_->atlasTex.Get(), nullptr, &impl_->atlasSRV);
 
-    // DirectWrite setup (prefer Segoe UI Variable Text on Win11, fallback Segoe UI)
+    // DirectWrite setup.
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                         reinterpret_cast<IUnknown**>(impl_->dwFactory.GetAddressOf()));
     if (impl_->dwFactory) {
         impl_->dwFactory->GetGdiInterop(&impl_->dwGdiInterop);
         impl_->dwFactory->CreateRenderingParams(&impl_->dwParams);
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        if (!impl_->loadEmbeddedFonts()) return false;
+#else
         ComPtr<IDWriteFontCollection> sysFonts;
         if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
             UINT32 idx = 0; BOOL exists = FALSE;
@@ -1132,6 +1213,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
                 impl_->uiFontFamily = L"Segoe UI Variable Text";
             }
         }
+#endif
     }
 
     return true;
@@ -1194,6 +1276,7 @@ bool MetalRenderer::renderIfChanged(const DrawList& list) {
     if (reusable && impl_->history.matches(list)) return false;
     impl_->inputCache.ready = reusable && impl_->history.matchesInput(list, impl_->inputCache.source);
     impl_->nextPresentImmediate = false;
+    impl_->nextPresentCanSkip = !hasPendingCapture() && impl_->framePacer.event;
     if (!renderImmediate(list, false, {})) return false;
     if (reusable) impl_->history.remember(list);
     return true;
@@ -1210,6 +1293,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
     invalidateFrame();
     bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
+    const bool canSkip = std::exchange(impl_->nextPresentCanSkip, false);
     impl_->imageCache.prune();
     if (!impl_->device || !impl_->ctx || impl_->pixelW < 2 || impl_->pixelH < 2) {
         if (onCompleted) onCompleted(false);
@@ -1219,6 +1303,16 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     float vpH = list.backdrop.viewportH;
     impl_->ctx->RSSetState(impl_->rastScissor.Get());
 
+    // In SDR the swapchain already clamps RGB to [0, 1]. Composite the
+    // final layer there during normal frames to skip the full-window copy.
+    RenderTarget2D displayTarget;
+    if (!immediatePresent && !impl_->hdrSwapchain && impl_->backbufferRTV && !hasPendingCapture() &&
+        !(list.popupTarget && list.popupTarget->popupFrame.w > 0)) {
+        displayTarget.rtv = impl_->backbufferRTV;
+        displayTarget.w = impl_->pixelW;
+        displayTarget.h = impl_->pixelH;
+    }
+    auto* finalTarget = displayTarget.rtv ? &displayTarget : &impl_->finalTex;
     RenderTarget2D* current = nullptr;
     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
@@ -1228,7 +1322,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     auto backdrop = [&](bool last, detail::GlassInput input) {
         // Overflow windows sample the unadorned backdrop, even without main glass.
         const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
-        current = last && !preserve ? &impl_->finalTex : &impl_->sceneTex;
+        current = last && !preserve ? finalTarget : &impl_->sceneTex;
         if (impl_->inputCache.begin(input, reuseInput)) return true;
         impl_->unbindSRVs();
         ID3D11RenderTargetView* rtv = current->rtv.Get();
@@ -1245,7 +1339,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
 
         ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
         if (preserve) {
-            auto target = last ? &impl_->finalTex : &impl_->midSceneTex;
+            auto target = last ? finalTarget : &impl_->midSceneTex;
             impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
             current = target;
         }
@@ -1256,7 +1350,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
         if (impl_->inputCache.needsBlur(region, popover)) impl_->runBlurPyramid(*current, region, popover);
         auto other = current == &impl_->midSceneTex ? &impl_->chromeSceneTex : &impl_->midSceneTex;
-        auto target = last ? &impl_->finalTex : other;
+        auto target = last ? finalTarget : other;
         auto scratch = last ? other : &impl_->finalTex;
         if (frost && !frost->horizontal.empty() && impl_->inputCache.needsHorizontal(frost->horizontal)) {
             ID3D11RenderTargetView* rtv = scratch->rtv.Get();
@@ -1275,24 +1369,27 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     // --- Present to Swapchain (with scRGB HDR conversion when Windows HDR is active) ---
     if (impl_->swapchain && impl_->backbufferRTV) {
         impl_->unbindSRVs();
-        ID3D11RenderTargetView* bbRtv = impl_->backbufferRTV.Get();
-        impl_->ctx->OMSetRenderTargets(1, &bbRtv, nullptr);
-        impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
-        impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
-        PresentParamsCB pp{impl_->hdrSwapchain ? 1.0f : 0.0f, impl_->sdrWhiteScale, 0.0f, 0.0f};
-        impl_->updateCB(impl_->cbPresent.Get(), &pp, sizeof(pp));
-        impl_->ctx->IASetInputLayout(nullptr);
-        impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
-        impl_->ctx->PSSetShader(impl_->psPresent.Get(), nullptr, 0);
-        impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbPresent.GetAddressOf());
-        ID3D11ShaderResourceView* finalSRV = impl_->finalTex.srv.Get();
-        impl_->ctx->PSSetShaderResources(0, 1, &finalSRV);
-        impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
-        impl_->ctx->Draw(3, 0);
-        impl_->unbindSRVs();
+        if (!displayTarget.rtv) {
+            ID3D11RenderTargetView* bbRtv = impl_->backbufferRTV.Get();
+            impl_->ctx->OMSetRenderTargets(1, &bbRtv, nullptr);
+            impl_->ctx->OMSetBlendState(impl_->blendOpaque.Get(), nullptr, 0xFFFFFFFFu);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            PresentParamsCB pp{impl_->hdrSwapchain ? 1.0f : 0.0f, impl_->sdrWhiteScale, 0.0f, 0.0f};
+            impl_->updateCB(impl_->cbPresent.Get(), &pp, sizeof(pp));
+            impl_->ctx->IASetInputLayout(nullptr);
+            impl_->ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            impl_->ctx->VSSetShader(impl_->vsFullscreen.Get(), nullptr, 0);
+            impl_->ctx->PSSetShader(impl_->psPresent.Get(), nullptr, 0);
+            impl_->ctx->PSSetConstantBuffers(0, 1, impl_->cbPresent.GetAddressOf());
+            ID3D11ShaderResourceView* finalSRV = impl_->finalTex.srv.Get();
+            impl_->ctx->PSSetShaderResources(0, 1, &finalSRV);
+            impl_->ctx->PSSetSamplers(0, 1, impl_->samplerLinear.GetAddressOf());
+            impl_->ctx->Draw(3, 0);
+            impl_->unbindSRVs();
+        }
         UINT syncInterval = immediatePresent ? 0u : 1u;
-        HRESULT hr = impl_->swapchain->Present(syncInterval, 0);
+        HRESULT hr = impl_->swapchain->Present(syncInterval, canSkip ? DXGI_PRESENT_DO_NOT_WAIT : 0);
+        impl_->framePacer.ready = false;
         if (hr == DXGI_STATUS_OCCLUDED && !immediatePresent && !hasPendingCapture()) return false;
         if (FAILED(hr)) {
             if (onCompleted) onCompleted(false);

@@ -35,6 +35,7 @@ struct NativeImageSurface {
     virtual bool readTopRowsRGBA(int maxRows, std::vector<uint8_t>& outRgba) const { return false; }
     virtual bool sampleMeaningful() const { return true; }
     virtual void waitReady() const {}
+    virtual bool serializedOnRendererQueue() const { return false; }
 };
 
 namespace detail {

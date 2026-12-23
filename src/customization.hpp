@@ -385,6 +385,7 @@ struct WindowConfig {
     bool animateWindowVisibility = true; // Let the native host animate window show and hide.
     bool openAtCursor = false; // Place new window titlebar at cursor (clamped to screen) instead of centering.
     bool macOSNativeWindowButtons = false; // AppKit owns the titlebar buttons and window management menu.
+    bool showsApplicationMenuBar = true;
 };
 
 struct SearchBarConfig {
