@@ -73,13 +73,14 @@ struct View : ViewEvents {
     // The control must outlive its registration. Pass a renderer for fields.
     template<class T> static View control(std::string id, T& item, Renderer* renderer = nullptr) {
         View view(std::move(id));
-        view.focusable = true;
+        view.focusable = !std::is_same_v<T, InteractiveGlass>;
         if constexpr (requires { item.isSecureEntry(); }) {
             view.protectedValue = [&item] { return item.isSecureEntry(); };
             if (item.isSecureEntry()) { view.semantics.role = "secureTextField"; view.semantics.secureEntry = true; }
         }
         view.enabled = [&item] { return item.state().enabled; };
-        view.syncFocus = [&item](bool focused) { if (focused) item.focus(); else item.blur(); };
+        if constexpr (!std::is_same_v<T, InteractiveGlass>)
+            view.syncFocus = [&item](bool focused) { if (focused) item.focus(); else item.blur(); };
         if constexpr (requires { item.endEditing(); }) {
             view.endEditing = [&item] { return item.endEditing(); };
             view.hasFocus = [&item] { return item.state().focused; };
@@ -297,7 +298,10 @@ class ViewHost {
         auto old = std::exchange(hover_,id);
         if (auto previous = find(old)) {
             auto callback = previous->onHover;
-            send(old,InputEvent::signal(InputEvent::PointerLeave));
+            auto leave = InputEvent::signal(InputEvent::PointerLeave);
+            leave.x = pointer_.x;
+            leave.y = pointer_.y;
+            send(old,leave);
             if (callback) callback(false);
         }
         if (auto node = find(id)) if (auto callback = node->onHover) callback(true);
@@ -549,7 +553,7 @@ class ViewHost {
                 else if (!capture_.empty()) cancel();
                 return send(i->id,e);
             }
-        if (e.type==E::PointerLeave) { hover({}); moved_=true; return !capture_.empty(); }
+        if (e.type==E::PointerLeave) { pointer_ = {e.x,e.y}; hover({}); moved_=true; return !capture_.empty(); }
         if (e.type==E::KeyDown) {
             if (e.keyCode==KeyCode::Tab && !e.ctrl && !e.cmd && !e.alt) return advanceFocus(e.shift);
             if (e.keyCode==KeyCode::Escape && !capture_.empty()) { cancel(); return true; }

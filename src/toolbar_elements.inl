@@ -80,27 +80,7 @@ inline void drawToolbarArtwork(const ElementContext &c, DrawList &out, const Too
 }
 // Truncate at a UTF-8 boundary, using the backend that will draw the label.
 inline std::string fitToolbarLabel(Renderer &renderer, const std::string &text, float width) {
-    if (width < 13) return {};
-    auto fits = [&](const std::string &value) {
-        return renderer.measureTextWidth(value, 13, FontWeight::Regular) <= width;
-    };
-    if (text.size() < 256 && fits(text)) return text;
-    size_t lo = 0, hi = std::min<size_t>(text.size(), 256);
-    auto prefix = [&](size_t n) {
-        while (n && n < text.size() && (text[n] & 0xc0) == 0x80)
-            --n;
-        while (n && text[n - 1] == ' ')
-            --n;
-        return text.substr(0, n) + "…";
-    };
-    while (lo + 1 < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (fits(prefix(mid)))
-            lo = mid;
-        else
-            hi = mid;
-    }
-    return prefix(lo);
+    return renderer.fitText(text, width, 13, FontWeight::Regular);
 }
 
 struct ToolbarIcon {

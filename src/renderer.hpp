@@ -312,6 +312,14 @@ struct HDRFrameStats {
 };
 using HDRFrameCompletion = std::function<void(HDRFrameStats)>;
 
+// Hit and miss counts span the renderer's lifetime. Entry counts reflect
+// the current scale and atlas only.
+struct TextMetricsStats {
+    uint64_t widthHits = 0, widthMisses = 0;
+    uint64_t fitHits = 0, fitMisses = 0;
+    size_t widthEntries = 0, fitEntries = 0;
+};
+
 class MetalRenderer {
 public:
     MetalRenderer();
@@ -325,10 +333,12 @@ public:
     // and diagnostics always submit, including when the commands are identical.
     bool renderIfChanged(const DrawList& list);
     void invalidateFrame();
-    bool hasPendingCapture() const;
 #endif
+    bool hasPendingCapture() const;
 #ifdef __APPLE__
     bool canPauseDisplayLink() const;
+    // Release temporary Metal targets while keeping the presented frame.
+    void releaseTransientResources();
 #endif
     // Immediately encodes and submits a replacement frame on the UI thread.
     // Does not guarantee physical display scanout or OS capture timing.
@@ -340,10 +350,15 @@ public:
     // One pending diagnostic. Completion runs on the render caller's thread.
     bool measureNextFrameHDR(HDRFrameCompletion completion);
 #ifdef _WIN32
+    bool canReuseFrame() const;
     // The window host refreshes swapchain format and headroom when the monitor or HDR mode changes.
     float refreshDisplayHeadroom();
 #endif
     float measureTextWidth(const std::string& text, float sizePt, FontWeight weight);
+    // End-truncate a label on a UTF-8 boundary, probing up to 256 bytes.
+    // Widths smaller than one em produce an empty label.
+    std::string fitText(const std::string& text, float width, float sizePt, FontWeight weight);
+    TextMetricsStats textMetricsStats() const;
 
 private:
     struct Impl;

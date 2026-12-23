@@ -156,6 +156,11 @@ struct GlassInteractionState {
             stretchSpring.step(dt);
         }
     }
+    bool moving() const {
+        return hoverSpring.moving() || pressSpring.moving() || scaleSpring.moving() ||
+               offsetSpring.x.moving() || offsetSpring.y.moving() ||
+               stretchSpring.x.moving() || stretchSpring.y.moving();
+    }
     float effectiveHover(bool active) const {
         if (!active) return 0.0f;
         return ticked ? clampf(hoverSpring.value, 0.0f, 1.0f) : (hovered ? 1.0f : 0.0f);
@@ -175,6 +180,75 @@ struct GlassInteractionState {
     Vec2 effectiveStretch(bool active, bool motion) const {
         if (!active || !motion) return {1.0f, 1.0f};
         return ticked ? stretchSpring.value() : targetStretch();
+    }
+};
+
+// A single feedback-only surface for custom content. Hit testing always
+// uses the original frame, even while the material is displaced or stretched.
+// Use GlassButton for activation, and GlassEffect for passive decoration.
+class InteractiveGlass {
+    GlassInteractionState motion_;
+    bool enabled_ = true;
+public:
+    GlassEffect effect;
+    Rect frame{};
+    std::function<bool(Rect, Vec2)> hitTest;
+
+    Rect bounds() const { return frame; }
+    ControlState state() const {
+        return {.hovered=motion_.hovered, .pressed=motion_.pressed, .enabled=enabled_};
+    }
+    void setEnabled(bool enabled) {
+        enabled_ = enabled;
+        if (!enabled) motion_.reset();
+    }
+    bool needsAnimation() const { return motion_.moving(); }
+    void tick(float seconds, bool reducedMotion = false) {
+        motion_.step(seconds, enabled_, reducedMotion);
+    }
+    bool input(const InputEvent& e) {
+        using E = InputEvent;
+        if (!enabled_) return false;
+        if (e.type == E::Cancel || e.type == E::FocusLost ||
+            (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) {
+            const bool held = motion_.captured;
+            motion_.reset();
+            return held;
+        }
+        if (e.type != E::MouseMove && e.type != E::MouseDown &&
+            e.type != E::MouseUp && e.type != E::PointerLeave) return false;
+        const Vec2 p{e.x, e.y};
+        const bool inside = e.type != E::PointerLeave && frame.w > 0 && frame.h > 0 &&
+            (hitTest ? hitTest(frame, p) : frame.contains(p));
+        const Rect edge = hitTest ? Rect{} : frame;
+        if (e.type == E::MouseDown) {
+            if (inside) motion_.onPointerDown(p);
+            return inside;
+        }
+        const bool held = motion_.captured;
+        if (e.type == E::MouseUp) motion_.onPointerUp(p, inside, edge);
+        else motion_.onPointerMove(p, inside, edge);
+        return held;
+    }
+    void draw(const ElementContext& ctx, DrawList& out) const {
+        if (frame.w <= 0 || frame.h <= 0) return;
+        const bool active = enabled_ && ctx.windowActive &&
+            effect.style.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
+        Vec2 delta = motion_.effectiveOffset(active, true);
+        Rect r{frame.x + delta.x, frame.y + delta.y, frame.w, frame.h};
+        auto& layer = effect.overlay ? out.glassOverlay : out.glassMain;
+        const auto first = layer.size();
+        effect.draw(ctx, out, r, state());
+        if (effect.identity || first == layer.size()) return;
+        auto& cmd = layer[first];
+        motion_.applyShinePoint(cmd);
+        cmd.hoverAmount = motion_.effectiveHover(active);
+        cmd.pressAmount = motion_.effectivePress(active);
+        auto& shape = cmd.shapes[0];
+        shape.scale = motion_.effectiveScale(active, true);
+        const auto stretch = motion_.effectiveStretch(active, true);
+        shape.stretchX = stretch.x;
+        shape.stretchY = stretch.y;
     }
 };
 
@@ -265,6 +339,9 @@ class GlassButton {
     }
     bool performKeyEquivalent(const InputEvent& e) {
         return !captured_ && keyEquivalent.matches(e) && performClick();
+    }
+    bool needsAnimation() const {
+        return interaction_.moving() || (continuous && state_.pressed && repeatInterval > 0);
     }
     // Coalesce missed repeats into one per tick. The callback may remove this button.
     void tick(float seconds, bool reducedMotion = false) {

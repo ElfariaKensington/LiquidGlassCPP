@@ -66,6 +66,7 @@ struct Spring1D {
     Spring1D(float init, float resp = 0.28f, float damp = 0.72f)
         : value(init), velocity(0.0f), target(init), response(resp), dampingRatio(damp) {}
 
+    bool moving() const { return value != target || velocity != 0; }
     void snap(float v) { value = target = v; velocity = 0.0f; }
 
     void step(float dt) {

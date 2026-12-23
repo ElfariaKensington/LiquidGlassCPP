@@ -167,6 +167,20 @@ static void reuse() {
     assert(!history.matches(list));
     assert(history.matchesInput(list, GlassInput::Backdrop));
     assert(!history.matchesInput(list, GlassInput::Main));
+    auto foreground = Image::fromPixels(1, 1, rgba);
+    list.drawImage(foreground, {5, 6, 7, 8}, {.layer=ImageLayer::Main});
+    assert(history.matchesInput(list, GlassInput::Backdrop));
+    history.remember(list);
+    assert(foreground.update(rgba) && !history.matches(list));
+    assert(history.matchesInput(list, GlassInput::Backdrop));
+    assert(!history.matchesInput(list, GlassInput::Main));
+    list.images.back().style.layer = ImageLayer::Overlay;
+    history.remember(list);
+    list.images.pop_back();
+    assert(!history.matches(list) && history.matchesInput(list, GlassInput::Main));
+    list.images.front().style.layer = ImageLayer::Main;
+    assert(!history.matchesInput(list, GlassInput::Backdrop));
+    list.images.front().style.layer = ImageLayer::Backdrop;
     list.texts.front().text = "Changed";
     assert(!history.matchesInput(list, GlassInput::Backdrop));
     history.remember(list);
@@ -217,7 +231,157 @@ static void overflow() {
     assert(region.right > 0 && region.bottom > 0);
 }
 
+static void stableInputs() {
+    DrawList list;
+    FrameHistory history;
+    list.glassMain.push_back(pill(110, 60));
+    history.remember(list);
+    auto& g = list.glassMain.front();
+    g.pointerX = 10;
+    g.pointerY = 20;
+    assert(history.matches(list));
+    g.hoverAmount = .001f;
+    assert(!history.matches(list));
+    history.remember(list);
+    g.pointerX += 1;
+    assert(!history.matches(list));
+    g.hoverAmount = 0;
+    g.pressAmount = .75f;
+    history.remember(list);
+    g.pointerY -= 1;
+    assert(!history.matches(list));
+
+    list.backdrop.style = uint32_t(BackdropStyle::BehindWindowBlur);
+    history.remember(list);
+    list.backdrop.time += 1;
+    assert(history.matches(list));
+    assert(constantGlassInput(list, GlassInput::Backdrop));
+    for (auto style : {BackdropStyle::TahoeMesh, BackdropStyle::SunsetPhoto}) {
+        list.backdrop.style = uint32_t(style);
+        history.remember(list);
+        list.backdrop.time += 1;
+        assert(!history.matches(list));
+        assert(!constantGlassInput(list, GlassInput::Backdrop));
+    }
+    list.backdrop.style = uint32_t(BackdropStyle::PureSurface);
+    list.backdrop.sidebarWidth = 10;
+    assert(!constantGlassInput(list, GlassInput::Backdrop));
+    list.backdrop.sidebarWidth = 0;
+    list.uiMainRects.push_back({});
+    assert(constantGlassInput(list, GlassInput::Backdrop));
+    assert(!constantGlassInput(list, GlassInput::Main));
+    list.texts.push_back({.text="Base", .tier=0});
+    assert(!constantGlassInput(list, GlassInput::Backdrop));
+    list.texts.clear();
+    g.refractionHeight = 0;
+    assert(!constantGlassInput(list, GlassInput::Backdrop));
+    g.refractionHeight = 9;
+    const uint8_t rgba[]{0, 0, 0, 255};
+    list.drawImage(Image::fromPixels(1, 1, rgba), {1, 2, 3, 4}, {.layer=ImageLayer::Backdrop});
+    assert(!constantGlassInput(list, GlassInput::Backdrop));
+}
+
+static void compositeReuse() {
+    DrawList list;
+    FrameHistory history;
+    list.glassMain = {pill(20, 40), pill(53, 40)};
+    auto remember = [&] {
+        history.remember(list);
+        return ScenePlan(list).last;
+    };
+    auto resume = [&](GlassSlice previous, const std::string& expected) {
+        ScenePlan plan(list);
+        assert(plan.last == previous);
+        assert(!history.matches(list));
+        assert(history.matchesInput(list, GlassInput::Composite, previous));
+        std::string trace;
+        plan.composite(list, [&](bool, GlassInput) { assert(false); return false; },
+            [&](const auto&, const ToolbarFrost*, bool, bool last) {
+                assert(last);
+                trace += 'G';
+            }, [&](auto, auto, auto, ImageLayer level, int, size_t) {
+                trace += level == ImageLayer::Main ? 'm' : 'o';
+            }, true);
+        assert(trace == expected);
+    };
+    auto main = remember();
+    list.glassMain.back().pressAmount = .7f;
+    resume(main, "Gm");
+    list.uiMainRects.push_back({});
+    list.texts.push_back({.text="Updated", .tier=1});
+    resume(main, "Gm");
+    list.glassMain.back().shapes[0].cx = 700;
+    assert(ScenePlan(list).last != main); // Overlap changed, cannot resume.
+
+    list.glassChrome.push_back(pill(190, 80));
+    list.uiOverlayRects.push_back({});
+    auto chrome = remember();
+    list.glassChrome.back().hoverAmount = .5f;
+    resume(chrome, "Go");
+    list.uiOverlayRects[0].radius = 2;
+    resume(chrome, "Go");
+    list.uiMainRects[0].radius = 2;
+    assert(!history.matchesInput(list, GlassInput::Composite, chrome));
+    list.glassOverlay = {pill(280, 40), pill(315, 40)};
+    list.glassTopLens.push_back(pill(320, 40));
+    auto lens = remember();
+    list.glassTopLens.back().shapes[0].cx += 2;
+    resume(lens, "G");
+    list.uiOverlayRects[0].radius = 1;
+    assert(!history.matchesInput(list, GlassInput::Composite, lens));
+
+    list.beginOverlayGroup(DrawList::OverlayLayer::Popover);
+    list.glassOverlay.push_back(pill(340, 40));
+    list.glassOverlay.back().menuSurface = 1;
+    list.uiOverlayRects.push_back({});
+    list.beginOverlayGroup(DrawList::OverlayLayer::Tooltip);
+    list.texts.push_back({.text="Tooltip", .tier=2});
+    auto popup = remember();
+    assert(popup.tier == GlassSlice::Overlay && popup.first == 2 && popup.count == 1);
+    list.glassOverlay.back().shapes[0].cy += 11;
+    resume(popup, "Goo");
+    list.glassTopLens.back().shapes[0].cy += 1;
+    assert(!history.matchesInput(list, GlassInput::Composite, popup));
+    history.remember(list);
+    list.overlayStarts.front().priority++;
+    assert(!history.matchesInput(list, GlassInput::Composite, popup));
+    history.remember(list);
+    list.glassOverlay.erase(list.glassOverlay.begin());
+    assert(!history.matchesInput(list, GlassInput::Composite, popup));
+}
+
+static void metalBounds() {
+    auto g = pill(150, 150);
+    g.shadowAlpha = .065f;
+    g.shadowOffsetY = 12;
+    g.shadowBlur = 16;
+    auto box = metalRasterBounds(g, 2560, 1600, 2);
+    auto full = rasterBounds(g);
+    assert(box.x0 > full.x0 && box.x1 < full.x1);
+    assert(box.y0 > full.y0 && box.y1 < full.y1);
+    assert(box.y1 - 150 > 150 - box.y0); // Downward shadow
+    for (float a : {.07f, .25f, 1.f}) {
+        g.shadowAlpha = a;
+        box = metalRasterBounds(g, 2560, 1600, 2);
+        const float z = 2 * (box.x1 - 200) / g.shadowBlur;
+        const float alpha = a * (.5f - .5f * std::tanh(.797885f * z * (1 + .044715f * z * z)));
+        assert(alpha < .001f);
+    }
+    g.shadowAlpha = 0;
+    box = metalRasterBounds(g, 2560, 1600, 2);
+    assert(box.x0 < 100 - 4.5f && box.y0 < 132 - 4.5f); // Focus ring
+    assert(metalRasterBounds(g, 1900, 1100, 2).x0 == full.x0);
+    g.menuSurface = 2;
+    assert(metalRasterBounds(g, 2560, 1600, 2).x0 == full.x0);
+    g.menuSurface = 0;
+    g.refractionHeight = 0;
+    assert(metalRasterBounds(g, 2560, 1600, 2).x0 == full.x0);
+}
+
 int main() {
+    metalBounds();
+    stableInputs();
+    compositeReuse();
     composition();
     blur();
     separatedControls();

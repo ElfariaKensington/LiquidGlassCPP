@@ -128,6 +128,7 @@ struct OverlayPass {
     std::span<const DrawList::TextCall> texts;
     std::span<const ImageCall> images;
     size_t rectOffset = 0;
+    GlassSlice slice{};
     // GPU menuSurface 2 is reserved for a single rectangular popover.
     bool usesPopoverBlur() const { return glass.size() == 1 && glass.front().menuSurface == 2u; }
 };
@@ -140,7 +141,8 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
     auto emitLens = [&]() {
         if (lensEmitted) return;
         lensEmitted = true;
-        passes.push_back({list.glassTopLens, {}, {}, {}, 0});
+        passes.push_back({list.glassTopLens, {}, {}, {}, 0,
+                          {GlassSlice::Lens, 0, list.glassTopLens.size()}});
     };
     for (const auto& group : overlayGroups(list)) {
         if (!lensEmitted && group.priority >= kLensPriority) emitLens();
@@ -150,12 +152,15 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
             std::any_of(group.images.begin(), group.images.end(), [](const auto& i) { return i.style.layer == ImageLayer::Overlay; });
         if (layers.empty() && !hasUI) continue;
         if (layers.empty()) passes.emplace_back();
+        size_t first = group.glass.empty() ? 0 : size_t(group.glass.data() - list.glassOverlay.data());
         for (auto& layer : layers) {
             // Only a standalone, arrowless popover gets the tighter blur.
             const bool panel = group.priority == static_cast<uint8_t>(DrawList::OverlayLayer::Popover) &&
                                layer.size() == 1 && layer.front().menuSurface && layer.front().shapeCount == 1;
             if (panel) layer.front().menuSurface = 2u;
-            passes.push_back({std::move(layer), {}, {}, {}, 0});
+            GlassSlice slice{GlassSlice::Overlay, first, layer.size()};
+            first += layer.size();
+            passes.push_back({std::move(layer), {}, {}, {}, 0, slice});
         }
         auto& pass = passes.back();
         pass.rects = group.rects;
@@ -171,35 +176,61 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
 // Only a glass layer samples the completed scene. Keep all intervening UI on
 // the current target, and write the last sampling pass directly to the output.
 // In particular, a frame without glass needs just the backdrop pass.
+struct ScenePlan {
+    std::vector<std::vector<GlassCmdGPU>> main;
+    std::vector<OverlayPass> overlays;
+    size_t count;
+    GlassSlice last;
+    GlassInput input = GlassInput::None;
+
+    explicit ScenePlan(const DrawList& list)
+        : main(splitIntoDepthLayers(list.glassMain)), overlays(overlayPasses(list, splitIntoDepthLayers)),
+          count(main.size() + !list.glassChrome.empty()) {
+        if (!main.empty())
+            last = {GlassSlice::Main, list.glassMain.size() - main.back().size(), main.back().size()};
+        if (!list.glassChrome.empty()) last = {GlassSlice::Chrome, 0, list.glassChrome.size()};
+        for (const auto& pass : overlays) {
+            if (pass.glass.empty()) continue;
+            ++count;
+            last = pass.slice;
+        }
+        if (count == 1) {
+            if (!main.empty()) input = GlassInput::Backdrop;
+            else if (!list.glassChrome.empty() || !overlays.front().glass.empty()) input = GlassInput::Main;
+        }
+    }
+
+    // A renderer that retained the input of the final pass can resume there.
+    // Foreground UI, including any later UI-only groups, must still be drawn.
+    template<class Backdrop, class Glass, class UI>
+    void composite(const DrawList& list, Backdrop backdrop, Glass glass, UI ui, bool resume = false) {
+        size_t remaining = count;
+        const bool reused = resume || backdrop(remaining == 0, input);
+        for (auto& layer : main) {
+            --remaining;
+            if (resume && remaining != 0) continue;
+            ToolbarFrost frost(layer);
+            glass(layer, &frost, false, remaining == 0);
+        }
+        if ((!resume || !remaining) && (!reused || input != GlassInput::Main))
+            ui(list.uiMainRects, list.images, list.texts, ImageLayer::Main, 1, 0);
+        if (!list.glassChrome.empty()) {
+            --remaining;
+            if (!resume || remaining == 0) glass(list.glassChrome, nullptr, false, remaining == 0);
+        }
+        for (const auto& pass : overlays) {
+            if (!pass.glass.empty()) --remaining;
+            if (resume && remaining != 0) continue;
+            if (!pass.glass.empty()) glass(pass.glass, nullptr, pass.usesPopoverBlur(), remaining == 0);
+            if (!pass.rects.empty() || !pass.images.empty() || !pass.texts.empty())
+                ui(pass.rects, pass.images, pass.texts, ImageLayer::Overlay, 2, pass.rectOffset);
+        }
+    }
+};
+
 template<class Backdrop, class Glass, class UI>
 void compositeScene(const DrawList& list, Backdrop backdrop, Glass glass, UI ui) {
-    auto main = splitIntoDepthLayers(list.glassMain);
-    auto overlays = overlayPasses(list, splitIntoDepthLayers);
-    size_t remaining = main.size() + !list.glassChrome.empty();
-    for (const auto& pass : overlays) remaining += !pass.glass.empty();
-
-    // Only a single glass layer leaves its input and pyramid intact. An
-    // overlay with preceding overlay UI does not have a simple input tier.
-    GlassInput input = GlassInput::None;
-    if (remaining == 1) {
-        if (!main.empty()) input = GlassInput::Backdrop;
-        else if (!list.glassChrome.empty() || !overlays.front().glass.empty()) input = GlassInput::Main;
-    }
-    const bool reused = backdrop(remaining == 0, input);
-    for (auto& layer : main) {
-        ToolbarFrost frost(layer);
-        glass(layer, &frost, false, --remaining == 0);
-    }
-    if (!reused || input != GlassInput::Main)
-        ui(list.uiMainRects, list.images, list.texts, ImageLayer::Main, 1, 0);
-    if (!list.glassChrome.empty())
-        glass(list.glassChrome, nullptr, false, --remaining == 0);
-    for (const auto& pass : overlays) {
-        if (!pass.glass.empty())
-            glass(pass.glass, nullptr, pass.usesPopoverBlur(), --remaining == 0);
-        if (!pass.rects.empty() || !pass.images.empty() || !pass.texts.empty())
-            ui(pass.rects, pass.images, pass.texts, ImageLayer::Overlay, 2, pass.rectOffset);
-    }
+    ScenePlan(list).composite(list, backdrop, glass, ui);
 }
 
 // Preserve submission order with rectangles in each tier. Text follows both.

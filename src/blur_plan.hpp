@@ -4,7 +4,33 @@
 
 namespace lg::detail {
 
-enum class GlassInput { None, Backdrop, Main };
+enum class GlassInput { None, Backdrop, Main, Composite };
+
+// Identity of the final sampling pass in the original (unsorted) draw list.
+// Changing overlap can split a group even if only one command moved.
+struct GlassSlice {
+    enum Tier { None, Main, Chrome, Overlay, Lens } tier = None;
+    size_t first = 0, count = 0;
+    bool operator==(const GlassSlice&) const = default;
+};
+
+// Only a single-layer input without artwork is spatially constant. Keep
+// dimension-dependent Gaussian toolbar passes on their full resolution grid.
+inline bool constantGlassInput(const DrawList& list, GlassInput input) {
+    const auto& u = list.backdrop;
+    if (u.style != uint32_t(BackdropStyle::BehindWindowBlur) &&
+        !(u.style == uint32_t(BackdropStyle::PureSurface) && u.sidebarWidth <= 0)) return false;
+    const bool main = input == GlassInput::Main;
+    if ((!main && input != GlassInput::Backdrop) || !list.backdropRects.empty() ||
+        (main && !list.uiMainRects.empty())) return false;
+    for (const auto& text : list.texts) if (text.tier <= int(main)) return false;
+    for (const auto& image : list.images)
+        if (image.style.layer == ImageLayer::Backdrop || (main && image.style.layer == ImageLayer::Main))
+            return false;
+    for (const auto* commands : {&list.glassMain, &list.glassChrome, &list.glassOverlay, &list.glassTopLens})
+        for (const auto& g : *commands) if (g.refractionHeight <= 0) return false;
+    return true;
+}
 
 // sampleDualBlur uses just sharp and medium below 0.5. Rim bleed can
 // independently select the deep texture on menus and arrow popovers.

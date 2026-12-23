@@ -1765,6 +1765,13 @@ static void ensureMacSystemSessionObservers() {
         });
     __weak LiquidGlassHostDelegate* weakHost = self;
     self.window.wakeDisplay = ^{ [weakHost wakeDisplay]; };
+    // A producer can finish after this window closes. Copy the weak host
+    // into the block, never the lifetime of a worker's C++ closure.
+    self.app->setFrameWake([weakHost] {
+        __weak LiquidGlassHostDelegate* target = weakHost;
+        if (NSThread.isMainThread) [target wakeDisplay];
+        else dispatch_async(dispatch_get_main_queue(), ^{ [target wakeDisplay]; });
+    });
     lg::detail::WindowAccess::attachWindowManagement(*self.app,
         [weakWin, weakHost](float widthPt, float heightPt, lg::WindowResizeOptions options) -> bool {
             NSWindow* w = weakWin;
@@ -2285,7 +2292,9 @@ static void ensureMacSystemSessionObservers() {
     _renderer.invalidateFrame();
     // A display link can pause while a window is covered or on another Space.
     // Draw the current key state as soon as the window becomes visible again.
-    if (self.displayLink && (self.window.occlusionState & NSWindowOcclusionStateVisible))
+    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible))
+        _renderer.releaseTransientResources();
+    else if (self.displayLink)
         [self onDisplayLink:self.displayLink];
 }
 
@@ -2444,6 +2453,16 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
             {}};
 }
 
+- (BOOL)pauseSettledFrame {
+    const double delay = self.app->frameDelay();
+    if (delay == 0 || _windowResizeActive || self.window.inLiveResize ||
+        self.popup.isVisible || !_renderer.canPauseDisplayLink()) return NO;
+    [self requestIdleWithWakeAfter:delay];
+    self.displayLink.paused = YES;
+    _renderer.releaseTransientResources();
+    return YES;
+}
+
 - (void)onDisplayLink:(CADisplayLink*)link {
     if (!self.app) return;
     lg::detail::WindowAccess::FrameScope frameScope(self.app);
@@ -2488,6 +2507,8 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     NSScreen* display = self.window.screen;
     lg::detail::WindowAccess::updateDisplayHeadroom(*self.app, display ? float(display.maximumExtendedDynamicRangeColorComponentValue) : 1.0f);
     if (!self.app) return;
+    // Skip application work as well as GPU submission on irrelevant events.
+    if ([self pauseSettledFrame]) return;
     self.app->tick(dt);
     if (!self.app) return;
     if (!(self.window.occlusionState & NSWindowOcclusionStateVisible) &&
@@ -2515,12 +2536,14 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     if (!behindBlur) [self.metalView syncBehindWindowBlur:NO darkMode:darkBackdrop];
     _unchangedFrames = rendered ? 0 : (_unchangedFrames + 1);
     [self syncPopupAfterRender];
-    // Only the application knows when its animations, timers and producers
-    // are settled. Unchanged pixels alone cannot justify stopping tick().
+    if (!self.app || [self pauseSettledFrame]) return;
+    // Legacy callers opt into idle explicitly. Unchanged pixels alone cannot
+    // justify stopping tick().
     if (self.idleRequested && _unchangedFrames >= 2 &&
         !_windowResizeActive && !self.window.inLiveResize &&
         _renderer.canPauseDisplayLink() && !self.popup.isVisible) {
         self.displayLink.paused = YES;
+        _renderer.releaseTransientResources();
     }
 }
 

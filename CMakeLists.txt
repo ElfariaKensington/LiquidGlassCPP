@@ -102,6 +102,32 @@ if(LG_BUILD_DEMO)
     )
 endif()
 
+option(LG_BUILD_STARTER "Build the event-driven application example" OFF)
+if(LG_BUILD_STARTER)
+    add_executable(GlassStarter examples/starter.cpp)
+    target_link_libraries(GlassStarter PRIVATE LiquidGlass)
+    if(APPLE)
+        set_target_properties(GlassStarter PROPERTIES
+            MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_BUNDLE_NAME "GlassStarter"
+            MACOSX_BUNDLE_BUNDLE_VERSION "1"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "org.liquidglasscpp.GlassStarter")
+        target_compile_options(GlassStarter PRIVATE -mmacosx-version-min=14.0)
+        target_link_options(GlassStarter PRIVATE -mmacosx-version-min=14.0)
+        target_sources(GlassStarter PRIVATE "${LG_SHADER_FILE}")
+        set_source_files_properties("${LG_SHADER_FILE}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    else()
+        if(MSVC)
+            target_compile_options(GlassStarter PRIVATE /utf-8)
+            target_link_options(GlassStarter PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+        endif()
+        add_custom_command(TARGET GlassStarter POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:GlassStarter>/")
+    endif()
+endif()
+
 option(LG_BUILD_TESTS "Build customization and interaction tests" OFF)
 if(LG_BUILD_TESTS)
     enable_testing()
@@ -109,7 +135,7 @@ if(LG_BUILD_TESTS)
                           field_customization sidebar_customization value_customization layout_customization
                           view_customization selection_customization toolbar_model
                           popup_button text_area scroll_view images presentation platform_services
-                          date_picker table_outline menu_bar_view render_plan)
+                          date_picker table_outline menu_bar_view render_plan async_images text_metrics glass_app)
         add_executable(${test} tests/${test}.cpp)
         target_link_libraries(${test} PRIVATE LiquidGlass)
         if(MSVC)
