@@ -37,6 +37,12 @@ void main() {
     vec2 pt = vPtUV * vec2(u.viewportW, u.viewportH);
     bool dark = (u.darkMode != 0u);
 
+    if (u.style == 4u) {
+        vec3 blurFallback = dark ? vec3(0.110, 0.110, 0.118) : vec3(0.875, 0.875, 0.882);
+        fragColor = vec4(blurFallback, 1.0);
+        return;
+    }
+
     if (u.style == 0u) {
         vec3 winBg = dark ? vec3(0.118, 0.118, 0.118) : vec3(1.000, 1.000, 1.000);
         if (u.sidebarWidth > 1.0 && pt.x < u.sidebarWidth) {

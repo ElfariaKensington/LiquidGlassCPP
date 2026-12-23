@@ -28,6 +28,7 @@
 #include <atomic>
 
 #include "elements.hpp"
+#include "frame_pacing_win32.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -150,6 +151,8 @@ struct Win32Host {
     wchar_t highSurrogate = 0;
     UINT trackedButton = 0;
     bool trackingLeave = false;
+    bool trackingNcLeave = false;
+    bool ncMaxButtonPressed = false;
     bool textCursor = false;
     double zoomDistance = 0;
     POINT panPoint{};
@@ -160,7 +163,7 @@ struct Win32Host {
     bool wheelGesture = false;
     InputEvent lastWheelEvent = InputEvent::signal(InputEvent::Scroll);
     std::chrono::steady_clock::time_point wheelDeadline{};
-    std::chrono::steady_clock::time_point lastWheelTime{};
+    std::optional<DWORD> lastWheelMessageTime;
     std::optional<QueuedFileDialog> queuedDialog;
     IFileDialog* activeDialog = nullptr;
     struct Win32AuthJob {
@@ -207,6 +210,19 @@ struct Win32Host {
 // radius for restored client windows, with a rectangular region when maximized.
 #include "platform_win32_drag.inl"
 
+static bool isWin32WindowSnapped(HWND hwnd, const RECT& bounds) {
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    const auto& w = mi.rcWork;
+    const bool touchL = std::abs(bounds.left - w.left) <= 2;
+    const bool touchR = std::abs(bounds.right - w.right) <= 2;
+    const bool touchT = std::abs(bounds.top - w.top) <= 2;
+    const bool touchB = std::abs(bounds.bottom - w.bottom) <= 2;
+    return (touchT && touchB) || (int(touchL) + int(touchR) + int(touchT) + int(touchB) >= 2 && (touchT || touchB));
+}
+
 static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
     if (!host.app || !hwnd || IsIconic(hwnd)) return;
     RECT bounds{};
@@ -214,7 +230,7 @@ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
     if (width <= 0 || height <= 0) return;
-    const bool rectangular = host.fullscreen || IsZoomed(hwnd);
+    const bool rectangular = host.fullscreen || IsZoomed(hwnd) || isWin32WindowSnapped(hwnd, bounds);
     const int radius = rectangular ? 0 : std::clamp(
         static_cast<int>(std::lround(host.app->windowConfig().cornerRadius * host.scale)),
         0, std::min(width, height) / 2);
@@ -236,6 +252,12 @@ static void updateWindowCornerRegion(Win32Host& host, HWND hwnd) {
         host.cornerRegionHeight = previousHeight;
         host.cornerRegionRadius = previousRadius;
     }
+}
+
+// Wheel messages have no release phase. End scroll promptly after input goes
+// quiet. Keep the longer grace period for Ctrl+wheel pinch.
+static DWORD wheelIdleMilliseconds(InputEvent::Type type) {
+    return type == InputEvent::Scroll ? 64 : 160;
 }
 
 static void finishWheelGesture(Win32Host& host, ScrollPhase phase = ScrollPhase::Ended) {
@@ -650,6 +672,12 @@ static Win32MenuBarState& win32MenuBar() {
     return st;
 }
 static void syncWin32MenuBar(Win32Host& host, uint64_t& lastRevealRev) {
+    if (!host.app->windowConfig().showsApplicationMenuBar || host.fullscreen) {
+        if (host.menuBarView.hasMenus()) host.menuBarView.setMenuBar({});
+        host.menuBarRevision = 0;
+        detail::WindowAccess::updateApplicationMenuBarInset(*host.app, 0);
+        return;
+    }
     auto& st = win32MenuBar();
     if (host.menuBarRevision != st.revision) {
         host.menuBarView.setMenuBar(st.menuBar);
@@ -823,6 +851,11 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             if (host->fullscreen) return HTCLIENT;
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            POINT cl = pt;
+            ScreenToClient(hwnd, &cl);
+            float lx = (float)cl.x / host->scale;
+            float ly = (float)cl.y / host->scale;
+            const bool overMaxButton = host->resizable && host->app && host->app->isMaximizeButton(lx, ly);
             RECT wr{};
             GetWindowRect(hwnd, &wr);
             if (host->resizable && !IsZoomed(hwnd)) {
@@ -837,17 +870,101 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (B && R) return HTBOTTOMRIGHT;
                 if (L) return HTLEFT;
                 if (R) return HTRIGHT;
-                if (T) return HTTOP;
+                if (T && !overMaxButton) return HTTOP;
                 if (B) return HTBOTTOM;
             }
-            POINT cl = pt;
-            ScreenToClient(hwnd, &cl);
-            float lx = (float)cl.x / host->scale;
-            float ly = (float)cl.y / host->scale;
+            // Expose HTMAXBUTTON to Windows 11 DWM so hovering the Maximize/Zoom button or pressing
+            // Win+Z invokes native Windows 11 Snap Layouts full-screen/split-screen tiling.
+            if (overMaxButton) {
+                return HTMAXBUTTON;
+            }
             if (host->app->windowConfig().movableByTitlebar && host->app->isEmptyTitlebar(lx, ly)) {
                 return HTCAPTION;
             }
             return HTCLIENT;
+        }
+        case WM_NCMOUSEMOVE: {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(hwnd, &pt);
+            if (!host->trackingNcLeave) {
+                TRACKMOUSEEVENT tracking{sizeof(TRACKMOUSEEVENT), TME_LEAVE | TME_NONCLIENT, hwnd, 0};
+                host->trackingNcLeave = TrackMouseEvent(&tracking) != FALSE;
+            }
+            if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                host->ncMaxButtonPressed = false;
+                InputEvent up{};
+                up.type = InputEvent::MouseUp;
+                up.x = -100.0f; up.y = -100.0f;
+                fillMods(up);
+                host->app->onInput(up);
+            }
+            InputEvent ie{};
+            ie.type = InputEvent::MouseMove;
+            ie.x = (float)pt.x / host->scale;
+            ie.y = (float)pt.y / host->scale;
+            fillMods(ie);
+            host->app->onInput(ie);
+            if (wp == HTMAXBUTTON) return 0;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        case WM_NCMOUSELEAVE: {
+            host->trackingNcLeave = false;
+            POINT spt{};
+            GetCursorPos(&spt);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            POINT cpt = spt;
+            ScreenToClient(hwnd, &cpt);
+            if (!PtInRect(&client, cpt)) {
+                if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                    host->ncMaxButtonPressed = false;
+                    InputEvent up{};
+                    up.type = InputEvent::MouseUp;
+                    up.x = -100.0f; up.y = -100.0f;
+                    fillMods(up);
+                    host->app->onInput(up);
+                }
+                InputEvent ie{};
+                ie.type = InputEvent::PointerLeave;
+                ie.x = (float)cpt.x / host->scale;
+                ie.y = (float)cpt.y / host->scale;
+                host->app->onInput(ie);
+            }
+            return 0;
+        }
+        case WM_NCLBUTTONDOWN: {
+            if (wp == HTMAXBUTTON) {
+                if (GetForegroundWindow() != hwnd) SetForegroundWindow(hwnd);
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ScreenToClient(hwnd, &pt);
+                host->ncMaxButtonPressed = true;
+                InputEvent ie{};
+                ie.type = InputEvent::MouseDown;
+                ie.x = (float)pt.x / host->scale;
+                ie.y = (float)pt.y / host->scale;
+                ie.clickCount = 1;
+                fillMods(ie);
+                host->app->onInput(ie);
+                return 0; // Suppress classic Win32 GDI button draw over D3D11 chrome
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        case WM_NCLBUTTONUP: {
+            if (wp == HTMAXBUTTON) {
+                POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ScreenToClient(hwnd, &pt);
+                if (host->ncMaxButtonPressed) {
+                    host->ncMaxButtonPressed = false;
+                    InputEvent ie{};
+                    ie.type = InputEvent::MouseUp;
+                    ie.x = (float)pt.x / host->scale;
+                    ie.y = (float)pt.y / host->scale;
+                    fillMods(ie);
+                    host->app->onInput(ie);
+                }
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_PAINT:
         case WM_DISPLAYCHANGE:
@@ -931,7 +1048,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KILLFOCUS:
             finishWheelGesture(*host, ScrollPhase::Cancelled);
             cancelNativeGesture(*host);
-            host->lastWheelTime = {};
+            host->lastWheelMessageTime.reset();
             host->altDownSolo = false;
             host->menuBarView.input(InputEvent::signal(InputEvent::FocusLost), host->renderer);
             cancelCapture(*host, hwnd);
@@ -954,6 +1071,15 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (host->ncMaxButtonPressed && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                host->ncMaxButtonPressed = false;
+                InputEvent up{};
+                up.type = InputEvent::MouseUp;
+                up.x = (float)GET_X_LPARAM(lp) / host->scale;
+                up.y = (float)GET_Y_LPARAM(lp) / host->scale;
+                fillMods(up);
+                host->app->onInput(up);
+            }
             if (!host->trackingLeave) {
                 RECT client{};
                 GetClientRect(hwnd, &client);
@@ -1113,11 +1239,15 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const auto now = std::chrono::steady_clock::now();
             if (host->nativeGestureActive && now < host->nativeGestureDeadline) return 0;
             cancelNativeGesture(*host);
-            if (host->wheelGesture && now >= host->wheelDeadline) finishWheelGesture(*host);
+            // Measure the gap when Windows queued the messages. A blocked
+            // present can deliver a whole burst at the start of the next frame.
+            const DWORD messageTime = DWORD(GetMessageTime());
+            const DWORD gap = host->lastWheelMessageTime ? messageTime - *host->lastWheelMessageTime : MAXDWORD;
+            if (host->wheelGesture && gap >= wheelIdleMilliseconds(host->lastWheelEvent.type))
+                finishWheelGesture(*host);
             const bool continuing = host->wheelGesture;
-            const bool rapidStream = host->lastWheelTime.time_since_epoch().count() != 0 &&
-                now - host->lastWheelTime < std::chrono::milliseconds(45);
-            host->lastWheelTime = now;
+            const bool rapidStream = gap < 45;
+            host->lastWheelMessageTime = messageTime;
             // Some virtualized precision touchpads report alternating whole and
             // fractional deltas or identify as a mouse. Keep the current stream
             // stable instead of changing its phase classification per message.
@@ -1134,6 +1264,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ie.dx = ie.dy = 0.f;
             }
             if (ie.precise) {
+                ie.inferredWheelPhase = ie.type == InputEvent::Scroll;
                 if (host->wheelGesture && host->lastWheelEvent.type != ie.type) finishWheelGesture(*host);
                 if (!host->wheelGesture) {
                     auto begin = ie;
@@ -1144,7 +1275,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 ie.phase = ScrollPhase::Changed;
                 host->lastWheelEvent = ie;
-                host->wheelDeadline = now + std::chrono::milliseconds(160);
+                host->wheelDeadline = now + std::chrono::milliseconds(wheelIdleMilliseconds(ie.type));
             } else {
                 finishWheelGesture(*host);
             }
@@ -1156,8 +1287,10 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == VK_MENU && host->altDownSolo) {
                 host->altDownSolo = false;
                 syncWin32MenuBar(*host, host->menuRevealRevision);
-                host->menuBarView.handleStandaloneAltToggle();
-                win32MenuBar().revealed = host->menuBarView.isRevealed();
+                if (host->menuBarView.hasMenus()) {
+                    host->menuBarView.handleStandaloneAltToggle();
+                    win32MenuBar().revealed = host->menuBarView.isRevealed();
+                }
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -2389,7 +2522,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                     mctx.vpH = std::max(1.0f, float(ch) / h.scale);
                     mctx.darkMode = dl.backdrop.darkMode > 0.5f;
                     mctx.windowActive = (GetForegroundWindow() == h.hwnd);
-                    h.menuBarView.draw(mctx, dl, r, a.windowConfig().titlebarHeight);
+                    h.menuBarView.draw(mctx, dl, r, a.applicationMenuBarTop());
                 }
                 if (h.textCursor != dl.textCursor) {
                     h.textCursor = dl.textCursor;
@@ -2463,6 +2596,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         if (!running || appHost.quitRequested) break;
         bool presented = false;
         bool visible = false;
+        bool scrolling = false;
+        HANDLE frameEvents[MAXIMUM_WAIT_OBJECTS - 1];
+        detail::Win32FramePacer* busyWindows[MAXIMUM_WAIT_OBJECTS - 1];
+        DWORD busyCount = 0;
         for (auto it=windows.begin();it!=windows.end();) {
             auto& window = **it;
             auto& host = window.host;
@@ -2481,12 +2618,21 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             float dt = std::chrono::duration<float>(now - lastTime).count();
             lastTime = now;
             detail::WindowAccess::FrameScope frameScope(&app);
-            if (host.wheelGesture && now >= host.wheelDeadline) finishWheelGesture(host);
+            if (host.wheelGesture && now >= host.wheelDeadline) {
+                // A busy present may leave fresh wheel messages queued while
+                // this frame is running. Do not synthesize a release before
+                // the queued input has been dispatched.
+                MSG queuedWheel{};
+                if (!PeekMessageW(&queuedWheel, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) &&
+                    !PeekMessageW(&queuedWheel, hwnd, WM_MOUSEHWHEEL, WM_MOUSEHWHEEL, PM_NOREMOVE))
+                    finishWheelGesture(host);
+            }
             if (host.nativeGestureActive && now >= host.nativeGestureDeadline) cancelNativeGesture(host);
             stepResizeAnimation(host, now);
             stepAlphaAnimation(host, now);
             syncWin32MenuBar(host, host.menuRevealRevision);
             host.menuBarView.tick(dt, app.prefersReducedMotion());
+            detail::WindowAccess::updateApplicationMenuBarInset(app, host.menuBarView.visibleHeight());
             detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
             if (!host.hwnd) continue;
             app.tick(dt);
@@ -2499,6 +2645,15 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 continue;
             }
             visible = true;
+            scrolling |= host.wheelGesture || host.nativeGestureActive;
+            if (auto* pacer = detail::Win32FramePacer::forWindow(hwnd);
+                pacer && !renderer.hasPendingCapture() && !pacer->tryAcquire()) {
+                if (busyCount < MAXIMUM_WAIT_OBJECTS - 1) {
+                    frameEvents[busyCount] = pacer->event;
+                    busyWindows[busyCount++] = pacer;
+                }
+                continue;
+            }
             window.popupList.clear();
             drawList.popupTarget = &window.popupList;
             drawList.popupRoom = computeWin32PopupRoom(host);
@@ -2511,7 +2666,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 mctx.vpH = std::max(1.0f, float(cr.bottom - cr.top) / host.scale);
                 mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
                 mctx.windowActive = (GetForegroundWindow() == hwnd);
-                host.menuBarView.draw(mctx, drawList, renderer, app.windowConfig().titlebarHeight);
+                host.menuBarView.draw(mctx, drawList, renderer, app.applicationMenuBarTop());
             }
             if (host.textCursor != drawList.textCursor) {
                 host.textCursor = drawList.textCursor;
@@ -2533,10 +2688,11 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         }
         if (!presented && running && !appHost.quitRequested &&
             (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
-            // With no vsynced Present there is no implicit wait. New input
-            // wakes immediately, even if a nested message loop saw it first.
-            DWORD waitMs = visible ? 16 : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
-            MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            // Wake on input, an available back buffer, or the next CEF tick.
+            const DWORD waitMs = visible ? (scrolling ? 8 : 16) : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
+            const DWORD ready = MsgWaitForMultipleObjectsEx(busyCount, frameEvents, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (ready < WAIT_OBJECT_0 + busyCount)
+                busyWindows[ready - WAIT_OBJECT_0]->ready = true;
         }
     }
     if (!appHost.terminated) {

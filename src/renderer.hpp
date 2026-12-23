@@ -11,10 +11,11 @@
 namespace lg {
 
 enum class BackdropStyle : uint32_t {
-    TahoeMesh = 0,     // Rich vibrant macOS-style flowing mesh + colorful cards
-    OpticalGrid = 1,   // High-contrast calibration stripes & grid to inspect refraction
-    SunsetPhoto = 2,   // Warm editorial gradient + crisp botanical/geometric forms
-    PureSurface = 3,   // Clean macOS 27 window canvas
+    PureSurface = 0,      // Clean macOS 27 window canvas
+    OpticalGrid = 1,      // High-contrast calibration stripes & grid to inspect refraction
+    TahoeMesh = 2,        // Rich vibrant macOS-style flowing mesh + colorful cards
+    SunsetPhoto = 3,      // Warm editorial gradient + crisp botanical/geometric forms
+    BehindWindowBlur = 4, // Transparent canvas revealing native behind-window Gaussian blur
 };
 
 struct alignas(16) BackdropUniforms {
@@ -351,5 +352,12 @@ private:
 
 // Platform-neutral alias (Metal on macOS, Direct3D 11 on Windows, OpenGL 3.3 on Linux).
 using Renderer = MetalRenderer;
+
+#ifdef __APPLE__
+// Shared Metal device & serial command queue so external IOSurface blits can
+// serialize on the GPU without blocking the main CPU thread on waitUntilCompleted.
+void* sharedMetalDeviceHandle();
+void* sharedMetalCommandQueueHandle();
+#endif
 
 } // namespace lg

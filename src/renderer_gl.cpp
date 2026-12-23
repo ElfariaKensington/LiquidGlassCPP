@@ -10,6 +10,9 @@
 #include <GL/glx.h>
 
 #include <ft2build.h>
+#ifdef LG_EMBED_SAFARIUM_FONTS
+#include "safarium_ui_fonts.hpp"
+#endif
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
 
@@ -169,6 +172,7 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
     return map;
 }
 
+#ifndef LG_EMBED_SAFARIUM_FONTS
 std::string findFontPath(int fcWeight) {
     FcPattern* pat = FcPatternCreate();
     FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
@@ -188,6 +192,7 @@ std::string findFontPath(int fcWeight) {
     FcPatternDestroy(pat);
     return path;
 }
+#endif
 
 std::vector<uint32_t> decodeUTF8(const std::string& s) {
     std::vector<uint32_t> cps;
@@ -285,6 +290,7 @@ struct MetalRenderer::Impl {
 
     FT_Library ftLib = nullptr;
     FT_Face ftFaces[4]{nullptr, nullptr, nullptr, nullptr};
+    FT_Face symbolFace = nullptr;
 
     int pixelW = 0;
     int pixelH = 0;
@@ -621,19 +627,19 @@ struct MetalRenderer::Impl {
             return textCache.emplace(key, run).first->second;
         }
 
-        FT_Face face = ftFaces[(int)weight];
-        if (!face) face = ftFaces[0];
-        if (!face) {
+        FT_Face primary = ftFaces[(int)weight] ? ftFaces[(int)weight] : ftFaces[0];
+        if (!primary) {
             CachedTextRun empty{};
             return textCache.emplace(key, empty).first->second;
         }
 
         int pxSize = std::max(8, (int)std::round(sizePt * scale));
-        FT_Set_Pixel_Sizes(face, 0, (FT_UInt)pxSize);
+        FT_Set_Pixel_Sizes(primary, 0, (FT_UInt)pxSize);
+        if (symbolFace) FT_Set_Pixel_Sizes(symbolFace, 0, (FT_UInt)pxSize);
 
         auto cps = decodeUTF8(text);
-        int ascPx = (int)(face->size->metrics.ascender >> 6);
-        int descPx = (int)(-(face->size->metrics.descender >> 6));
+        int ascPx = (int)(primary->size->metrics.ascender >> 6);
+        int descPx = (int)(-(primary->size->metrics.descender >> 6));
         if (ascPx <= 0) ascPx = pxSize;
         if (descPx <= 0) descPx = std::max(2, pxSize / 4);
 
@@ -641,21 +647,31 @@ struct MetalRenderer::Impl {
         int penX = 0;
         int minX = 0, maxX = 0;
         FT_UInt prevGlyph = 0;
-        for (uint32_t cp : cps) {
-            FT_UInt gi = FT_Get_Char_Index(face, cp);
-            if (prevGlyph && gi && FT_HAS_KERNING(face)) {
+        FT_Face previousFace = nullptr;
+        auto loadGlyph = [&](uint32_t cp) {
+            FT_Face face = primary;
+            FT_UInt gi = FT_Get_Char_Index(primary, cp);
+            if (!gi && symbolFace) {
+                gi = FT_Get_Char_Index(symbolFace, cp);
+                if (gi) face = symbolFace;
+            }
+            if (face == previousFace && prevGlyph && gi && FT_HAS_KERNING(face)) {
                 FT_Vector kern{};
                 FT_Get_Kerning(face, prevGlyph, gi, FT_KERNING_DEFAULT, &kern);
                 penX += (int)(kern.x >> 6);
             }
-            if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0) {
+            previousFace = face;
+            prevGlyph = gi;
+            return FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0 ? face : nullptr;
+        };
+        for (uint32_t cp : cps) {
+            if (auto face = loadGlyph(cp)) {
                 int gx0 = penX + face->glyph->bitmap_left;
                 int gx1 = gx0 + (int)face->glyph->bitmap.width;
                 minX = std::min(minX, gx0);
                 maxX = std::max(maxX, gx1);
                 penX += (int)(face->glyph->advance.x >> 6);
             }
-            prevGlyph = gi;
         }
 
         int pad = 2;
@@ -667,14 +683,9 @@ struct MetalRenderer::Impl {
         penX = pad - std::min(0, minX);
         int baseY = pad + ascPx;
         prevGlyph = 0;
+        previousFace = nullptr;
         for (uint32_t cp : cps) {
-            FT_UInt gi = FT_Get_Char_Index(face, cp);
-            if (prevGlyph && gi && FT_HAS_KERNING(face)) {
-                FT_Vector kern{};
-                FT_Get_Kerning(face, prevGlyph, gi, FT_KERNING_DEFAULT, &kern);
-                penX += (int)(kern.x >> 6);
-            }
-            if (FT_Load_Glyph(face, gi, FT_LOAD_RENDER) == 0) {
+            if (auto face = loadGlyph(cp)) {
                 const FT_Bitmap& bm = face->glyph->bitmap;
                 int dstX0 = penX + face->glyph->bitmap_left;
                 int dstY0 = baseY - face->glyph->bitmap_top;
@@ -691,7 +702,6 @@ struct MetalRenderer::Impl {
                 }
                 penX += (int)(face->glyph->advance.x >> 6);
             }
-            prevGlyph = gi;
         }
         CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)std::max(penX - pad, 0) / scale);
         return textCache.emplace(key, run).first->second;
@@ -800,6 +810,7 @@ struct MetalRenderer::Impl {
         destroyAllTargets();
         if (atlasTex) glDeleteTextures(1, &atlasTex);
         for (int i = 0; i < 4; ++i) if (ftFaces[i]) FT_Done_Face(ftFaces[i]);
+        if (symbolFace) FT_Done_Face(symbolFace);
         if (ftLib) FT_Done_FreeType(ftLib);
     }
 };
@@ -905,12 +916,24 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     if (FT_Init_FreeType(&impl_->ftLib) == 0) {
+#ifdef LG_EMBED_SAFARIUM_FONTS
+        using namespace embedded_font;
+        const std::span<const unsigned char> fonts[] = {
+            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
+        };
+        for (int i = 0; i < 5; ++i) {
+            auto* face = i < 4 ? &impl_->ftFaces[i] : &impl_->symbolFace;
+            if (FT_New_Memory_Face(impl_->ftLib, fonts[i].data(), FT_Long(fonts[i].size()), 0, face) != 0)
+                return false;
+        }
+#else
         FcInit();
         const int weights[4] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_DEMIBOLD, FC_WEIGHT_BOLD};
         for (int i = 0; i < 4; ++i) {
             std::string fp = findFontPath(weights[i]);
             if (!fp.empty()) FT_New_Face(impl_->ftLib, fp.c_str(), 0, &impl_->ftFaces[i]);
         }
+#endif
     }
 
     return true;

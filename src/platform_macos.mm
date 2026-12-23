@@ -14,6 +14,13 @@
 
 @class LGAccessibleElement;
 
+@interface GlassBehindWindowBlurView : NSVisualEffectView
+@end
+
+@interface GlassMetalSurfaceView : NSView
+@property (strong, readonly) CAMetalLayer* metalLayer;
+@end
+
 @interface GlassMetalView : NSView <NSDraggingDestination, NSDraggingSource> {
 @public
     uint32_t _dragSourceAllowedOps;
@@ -21,6 +28,13 @@
     lg::DragData _cachedDragData;
     NSInteger _cachedDragSequence;
 }
+@property (strong, readonly) CAMetalLayer* metalLayer;
+@property (strong) GlassBehindWindowBlurView* backdropBlurView;
+@property (strong) GlassMetalSurfaceView* metalSurfaceView;
+@property (nonatomic) BOOL behindWindowBlurActive;
+@property (nonatomic) BOOL behindWindowBlurDark;
+@property (nonatomic) BOOL behindWindowBlurInitialized;
+- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark;
 @property (nonatomic) lg::MetalRenderer* renderer;
 @property (nonatomic) lg::PlatformApp* app;
 @property (nonatomic) NSInteger trackedButton;
@@ -142,15 +156,51 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
 }
 @end
 
+@implementation GlassBehindWindowBlurView
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
+@implementation GlassMetalSurfaceView
++ (Class)layerClass { return [CAMetalLayer class]; }
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        CAMetalLayer* ml = [CAMetalLayer layer];
+        ml.opaque = YES;
+        self.layer = ml;
+        _metalLayer = ml;
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (NSView*)hitTest:(NSPoint)point { (void)point; return nil; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
 @implementation GlassMetalView
 
-+ (Class)layerClass { return [CAMetalLayer class]; }
+- (CAMetalLayer*)metalLayer { return self.metalSurfaceView.metalLayer; }
 
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.wantsLayer = YES;
-        self.layer = [CAMetalLayer layer];
+        GlassBehindWindowBlurView* blur = [[GlassBehindWindowBlurView alloc] initWithFrame:self.bounds];
+        blur.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        blur.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        blur.material = NSVisualEffectMaterialUnderWindowBackground;
+        blur.state = NSVisualEffectStateFollowsWindowActiveState;
+        blur.hidden = YES;
+        [self addSubview:blur];
+        _backdropBlurView = blur;
+
+        GlassMetalSurfaceView* surface = [[GlassMetalSurfaceView alloc] initWithFrame:self.bounds];
+        surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [self addSubview:surface];
+        _metalSurfaceView = surface;
+
         self.allowedTouchTypes = NSTouchTypeMaskIndirect;
         self.wantsRestingTouches = YES;
         self.indirectContactCount = -1;
@@ -165,6 +215,34 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
     return self;
 }
 
+- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark {
+    if (_behindWindowBlurInitialized && _behindWindowBlurActive == enabled && (!enabled || _behindWindowBlurDark == dark)) {
+        return;
+    }
+    _behindWindowBlurInitialized = YES;
+    _behindWindowBlurActive = enabled;
+    _behindWindowBlurDark = dark;
+    if (enabled) {
+        NSAppearanceName appName = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+        self.backdropBlurView.appearance = [NSAppearance appearanceNamed:appName];
+        self.backdropBlurView.hidden = NO;
+        self.metalSurfaceView.metalLayer.opaque = NO;
+        if (self.window) {
+            self.window.opaque = NO;
+            self.window.backgroundColor = NSColor.clearColor;
+        }
+    } else {
+        self.metalSurfaceView.metalLayer.opaque = YES;
+        if (self.window) {
+            self.window.backgroundColor = dark
+                ? [NSColor colorWithSRGBRed:0.11 green:0.11 blue:0.118 alpha:1.0]
+                : NSColor.whiteColor;
+            self.window.opaque = YES;
+        }
+        self.backdropBlurView.hidden = YES;
+    }
+}
+
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent*)event { return YES; }
 - (BOOL)isFlipped { return YES; }
@@ -172,6 +250,8 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
 
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
+    self.backdropBlurView.frame = self.bounds;
+    self.metalSurfaceView.frame = self.bounds;
     if (self.renderer && self.app) {
         CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
         self.app->setViewport((float)newSize.width, (float)newSize.height);
@@ -320,6 +400,9 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)ev {
     if (ev.type == NSEventTypeKeyDown) {
+        const NSEventModifierFlags chordMods =
+            ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+        if (!chordMods) return NO;
         if (NSApp.mainMenu && NSApp.mainMenu.numberOfItems > 0 &&
             [NSApp.mainMenu performKeyEquivalent:ev]) {
             return YES;
@@ -328,7 +411,7 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
             return [self dispatchKeyEvent:ev];
         }
     }
-    return [super performKeyEquivalent:ev];
+    return NO;
 }
 - (void)keyDown:(NSEvent*)ev {
     [self dispatchKeyEvent:ev];
@@ -799,10 +882,35 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 }
 @end
 
-@interface GlassWindow : NSWindow
+@interface GlassWindow : NSWindow {
+    BOOL _pointerWasInside;
+}
 @property (copy) void (^wakeDisplay)(void);
 @end
+@interface LGUnifiedChromeToolbar : NSToolbar <NSToolbarDelegate>
+@property (weak, nonatomic) NSWindow* hostWindow;
+@property (nonatomic) BOOL allowFullscreenHide;
+@end
+
+@implementation LGUnifiedChromeToolbar
+- (NSArray<NSToolbarItemIdentifier>*)toolbarAllowedItemIdentifiers:(NSToolbar*)toolbar { (void)toolbar; return @[]; }
+- (NSArray<NSToolbarItemIdentifier>*)toolbarDefaultItemIdentifiers:(NSToolbar*)toolbar { (void)toolbar; return @[]; }
+- (void)setVisible:(BOOL)shown {
+    if (!shown) {
+        NSWindow* w = self.hostWindow;
+        const BOOL inFullscreen = w && ((w.styleMask & NSWindowStyleMaskFullScreen) != 0);
+        if (!self.allowFullscreenHide && !inFullscreen) {
+            if (!super.isVisible) [super setVisible:YES];
+            return;
+        }
+    }
+    [super setVisible:shown];
+}
+@end
+
 @implementation GlassWindow
+- (void)toggleToolbarShown:(id)sender { (void)sender; }
+- (void)runToolbarCustomizationPalette:(id)sender { (void)sender; }
 // AppKit may consume Control-Tab for key-view traversal before keyDown:.
 - (BOOL)handleTabShortcut:(NSEvent*)event {
     if (event.type != NSEventTypeKeyDown || event.keyCode != lg::KeyCode::Tab ||
@@ -811,6 +919,11 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
     if (self.wakeDisplay) self.wakeDisplay();
+    if (event.type == NSEventTypeKeyDown) {
+        const NSEventModifierFlags chordMods =
+            event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+        if (!chordMods) return NO;
+    }
     return [self handleTabShortcut:event] || [super performKeyEquivalent:event];
 }
 - (BOOL)pointOverStandardWindowButton:(NSPoint)winPt {
@@ -823,7 +936,15 @@ sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     return NO;
 }
 - (void)sendEvent:(NSEvent*)event {
-    if (self.wakeDisplay) self.wakeDisplay();
+    if (event.type == NSEventTypeMouseMoved) {
+        const NSRect winBounds = NSMakeRect(-2.0, -2.0, self.frame.size.width + 4.0, self.frame.size.height + 4.0);
+        const BOOL inside = !self.ignoresMouseEvents && NSPointInRect(event.locationInWindow, winBounds);
+        const BOOL shouldWake = inside || _pointerWasInside;
+        _pointerWasInside = inside;
+        if (shouldWake && self.wakeDisplay) self.wakeDisplay();
+    } else {
+        if (self.wakeDisplay) self.wakeDisplay();
+    }
     if ([self handleTabShortcut:event]) return;
     if ([self.contentView isKindOfClass:GlassMetalView.class]) {
         GlassMetalView* view = (GlassMetalView*)self.contentView;
@@ -1028,7 +1149,27 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
     return nsItem;
 }
 
+static void stripNonChordKeyEquivalents(NSMenu* menu) {
+    if (!menu) return;
+    for (NSMenuItem* item in menu.itemArray) {
+        if (item.keyEquivalent.length > 0) {
+            const NSEventModifierFlags chordMods =
+                item.keyEquivalentModifierMask & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+            if (!chordMods) {
+                unichar ch = [item.keyEquivalent characterAtIndex:0];
+                const bool isFunctionKey = (ch >= NSF1FunctionKey && ch <= NSF35FunctionKey);
+                if (!isFunctionKey) {
+                    item.keyEquivalent = @"";
+                    item.keyEquivalentModifierMask = 0;
+                }
+            }
+        }
+        if (item.submenu) stripNonChordKeyEquivalents(item.submenu);
+    }
+}
+
 - (void)validateItemsInMenu:(NSMenu*)menu {
+    stripNonChordKeyEquivalents(menu);
     for (NSMenuItem* nsItem in menu.itemArray) {
         if (nsItem.isSeparatorItem) continue;
         LGMenuItemBox* box = [nsItem.representedObject isKindOfClass:[LGMenuItemBox class]]
@@ -1085,13 +1226,24 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
     return box.binding->enabled ? YES : NO;
 }
 
+static void wakeAllMacHostDisplays();
+
 - (void)invokeMenuItem:(NSMenuItem*)sender {
     LGMenuItemBox* box = [sender.representedObject isKindOfClass:[LGMenuItemBox class]]
         ? (LGMenuItemBox*)sender.representedObject : nil;
     if (!box || !box.binding || !box.binding->onAction) return;
     auto cb = box.binding->onAction;
-    if (NSThread.isMainThread) cb();
-    else dispatch_async(dispatch_get_main_queue(), ^{ cb(); });
+    if (NSThread.isMainThread) {
+        wakeAllMacHostDisplays();
+        cb();
+        wakeAllMacHostDisplays();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            wakeAllMacHostDisplays();
+            cb();
+            wakeAllMacHostDisplays();
+        });
+    }
 }
 
 - (void)applyMenuBar:(lg::AppMenuBar)menuBar {
@@ -1118,10 +1270,16 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
         if (top.role == lg::MenuBarRole::WindowsMenu) windowsMenu = sub;
         if (top.role == lg::MenuBarRole::HelpMenu) helpMenu = sub;
     }
+    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+        @"NSFullScreenMenuItemEverywhere": @NO,
+        @"NSDisabledDictationMenuItem": @YES,
+        @"NSDisabledCharacterPaletteMenuItem": @YES,
+    }];
     NSApplication* app = [NSApplication sharedApplication];
     app.mainMenu = mainMenu;
     if (windowsMenu) app.windowsMenu = windowsMenu;
     if (helpMenu) app.helpMenu = helpMenu;
+    stripNonChordKeyEquivalents(mainMenu);
 }
 
 - (void)clearMenuBar {
@@ -1197,6 +1355,44 @@ static MacLifecycleState& macLifecycle() {
     }
     if (NSThread.isMainThread) cb(std::move(res));
     else dispatch_async(dispatch_get_main_queue(), ^{ cb(std::move(res)); });
+}
+@end
+
+@interface LGEmbeddedAuthScaleHost : NSView
+@property (nonatomic) CGFloat scale;
+@property (nonatomic) NSSize naturalSize;
+- (void)applyScaleTransform;
+@end
+
+@implementation LGEmbeddedAuthScaleHost
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    if ((self = [super initWithFrame:frameRect])) {
+        _scale = 1.0;
+        _naturalSize = NSMakeSize(64.0, 64.0);
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = YES;
+    }
+    return self;
+}
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)setScale:(CGFloat)scale {
+    _scale = scale;
+    [self applyScaleTransform];
+}
+- (void)updateLayer { [self applyScaleTransform]; }
+- (void)layout {
+    [super layout];
+    [self applyScaleTransform];
+}
+- (void)applyScaleTransform {
+    if (!self.layer) return;
+    self.layer.masksToBounds = YES;
+    self.layer.cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.5;
+    self.layer.sublayerTransform = CATransform3DMakeScale(_scale, _scale, 1.0);
+}
+- (NSView*)hitTest:(NSPoint)point {
+    (void)point;
+    return nil;
 }
 @end
 
@@ -1323,13 +1519,52 @@ static void ensureMacSystemSessionObservers() {
     NSRect _windowResizeFrom;
     NSRect _windowResizeTo;
     double _windowResizeDuration;
+    int _unchangedFrames;
+    NSTimer* _wakeTimer;
+    std::chrono::steady_clock::time_point _wakeDeadline;
+}
+
+- (void)cancelScheduledWake {
+    if (_wakeTimer) {
+        [_wakeTimer invalidate];
+        _wakeTimer = nil;
+    }
 }
 
 - (void)wakeDisplay {
+    [self cancelScheduledWake];
     self.idleRequested = NO;
+    _unchangedFrames = 0;
     if (self.displayLink.paused) {
         _lastTime = std::chrono::steady_clock::now();
         self.displayLink.paused = NO;
+    }
+}
+
+- (void)requestIdleWithWakeAfter:(double)nextWakeSeconds {
+    self.idleRequested = YES;
+    if (nextWakeSeconds > 0.0 && std::isfinite(nextWakeSeconds)) {
+        const double clamped = std::max(0.004, nextWakeSeconds);
+        const auto due = std::chrono::steady_clock::now() +
+                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(clamped));
+        if (_wakeTimer && _wakeTimer.isValid) {
+            const double diff = std::abs(std::chrono::duration<double>(due - _wakeDeadline).count());
+            if (due >= _wakeDeadline - std::chrono::milliseconds(8) && diff < 0.020) return;
+        }
+        [self cancelScheduledWake];
+        _wakeDeadline = due;
+        __weak LiquidGlassHostDelegate* weakSelf = self;
+        _wakeTimer = [NSTimer timerWithTimeInterval:clamped repeats:NO block:^(NSTimer* _Nonnull timer) {
+            LiquidGlassHostDelegate* strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (strongSelf->_wakeTimer == timer) strongSelf->_wakeTimer = nil;
+            [strongSelf wakeDisplay];
+        }];
+        _wakeTimer.tolerance = (clamped <= 0.030) ? 0.0 : std::min(0.050, clamped * 0.15);
+        [[NSRunLoop mainRunLoop] addTimer:_wakeTimer forMode:NSRunLoopCommonModes];
+    } else {
+        [self cancelScheduledWake];
     }
 }
 
@@ -1357,6 +1592,7 @@ static void ensureMacSystemSessionObservers() {
         auto cb = st.config.onBackgroundTick;
         cb(dt);
     }];
+    lc.backgroundTimer.tolerance = std::min(0.25, interval * 0.25);
     [[NSRunLoop mainRunLoop] addTimer:lc.backgroundTimer forMode:NSRunLoopCommonModes];
 }
 
@@ -1475,7 +1711,13 @@ static void ensureMacSystemSessionObservers() {
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
     self.window.title = [NSString stringWithUTF8String:wc.title.c_str()] ?: @"";
-    NSToolbar* tb = [[NSToolbar alloc] initWithIdentifier:@"UnifiedChromeToolbar"];
+    NSString* tbIdent = [NSString stringWithFormat:@"UnifiedChromeToolbar.%p", self.window];
+    LGUnifiedChromeToolbar* tb = [[LGUnifiedChromeToolbar alloc] initWithIdentifier:tbIdent];
+    tb.hostWindow = self.window;
+    tb.delegate = tb;
+    tb.displayMode = NSToolbarDisplayModeIconOnly;
+    tb.allowsUserCustomization = NO;
+    tb.autosavesConfiguration = NO;
     self.window.toolbar = tb;
     self.window.toolbarStyle = NSWindowToolbarStyleUnified;
     self.window.movable = wc.movableByTitlebar ? YES : NO;
@@ -1501,7 +1743,7 @@ static void ensureMacSystemSessionObservers() {
     }];
 
     CGFloat scale = self.window.backingScaleFactor > 0 ? self.window.backingScaleFactor : 2.0;
-    if (!_renderer.init((__bridge void*)self.metalView.layer, (float)scale)) {
+    if (!_renderer.init((__bridge void*)self.metalView.metalLayer, (float)scale)) {
         fprintf(stderr, "MetalRenderer init failed!\n");
         if (self.gestureMonitor) { [NSEvent removeMonitor:self.gestureMonitor]; self.gestureMonitor = nil; }
         return NO;
@@ -1747,16 +1989,39 @@ static void ensureMacSystemSessionObservers() {
                 return true;
             }
             if (!lg::queryDeviceAuthCapabilities().biometricsOrCompanion) return false;
+            const CGFloat stageW = MAX(1.0, boundsPt->w);
+            const CGFloat stageH = MAX(1.0, boundsPt->h);
+            const CGFloat viewY = host.metalView.isFlipped
+                ? boundsPt->y
+                : (host.metalView.bounds.size.height - boundsPt->y - stageH);
+            const NSRect hostFrame = NSMakeRect(boundsPt->x, viewY, stageW, stageH);
             if (!host.embeddedAuthContext || !host.embeddedAuthView) {
                 LAContext* ctx = [[LAContext alloc] init];
                 ctx.touchIDAuthenticationAllowableReuseDuration = 0;
                 ctx.localizedFallbackTitle = @"Use Password…";
                 LAAuthenticationView* authView = [[LAAuthenticationView alloc] initWithContext:ctx controlSize:NSControlSizeRegular];
+                NSSize natural = authView.fittingSize;
+                if (natural.width < 1.0 || natural.height < 1.0) natural = authView.frame.size;
+                if (natural.width < 1.0 || natural.height < 1.0) natural = NSMakeSize(64.0, 64.0);
+                authView.translatesAutoresizingMaskIntoConstraints = YES;
+                authView.frame = NSMakeRect(0.0, 0.0, natural.width, natural.height);
+                LGEmbeddedAuthScaleHost* scaleHost = [[LGEmbeddedAuthScaleHost alloc] initWithFrame:hostFrame];
+                scaleHost.naturalSize = natural;
+                scaleHost.scale = MIN(stageW, stageH) / MAX(natural.width, natural.height);
+                [scaleHost addSubview:authView];
                 host.embeddedAuthContext = ctx;
-                host.embeddedAuthView = authView;
-                [host.metalView addSubview:authView];
+                host.embeddedAuthView = scaleHost;
+                [host.metalView addSubview:scaleHost];
+            } else {
+                if (!NSEqualRects(host.embeddedAuthView.frame, hostFrame))
+                    host.embeddedAuthView.frame = hostFrame;
+                if ([host.embeddedAuthView isKindOfClass:[LGEmbeddedAuthScaleHost class]]) {
+                    LGEmbeddedAuthScaleHost* scaleHost = (LGEmbeddedAuthScaleHost*)host.embeddedAuthView;
+                    const NSSize natural = scaleHost.naturalSize;
+                    scaleHost.scale = MIN(stageW, stageH) / MAX(1.0, MAX(natural.width, natural.height));
+                    [scaleHost applyScaleTransform];
+                }
             }
-            host.embeddedAuthView.frame = NSMakeRect(boundsPt->x, boundsPt->y, boundsPt->w, boundsPt->h);
             return true;
         });
     ensureMacSystemSessionObservers();
@@ -1935,6 +2200,7 @@ static void ensureMacSystemSessionObservers() {
 
 - (void)windowWillClose:(NSNotification*)note {
     if (!self.displayLink) return;
+    [self cancelScheduledWake];
     [self.displayLink invalidate];
     self.displayLink = nil;
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -1969,13 +2235,35 @@ static void ensureMacSystemSessionObservers() {
 - (void)windowDidResize:(NSNotification*)note { [self wakeDisplay]; }
 - (void)windowDidBecomeKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 - (void)windowDidResignKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
+- (void)windowWillEnterFullScreen:(NSNotification*)note {
+    (void)note;
+    if ([self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
+        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
+        tb.allowFullscreenHide = YES;
+        tb.visible = NO;
+    }
+}
 - (void)windowDidEnterFullScreen:(NSNotification*)note {
     (void)note;
     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, true);
 }
+- (void)restoreUnifiedToolbarAfterFullScreen {
+    if ([self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
+        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
+        tb.allowFullscreenHide = NO;
+        if (!tb.isVisible) tb.visible = YES;
+        if (self.window.toolbarStyle != NSWindowToolbarStyleUnified)
+            self.window.toolbarStyle = NSWindowToolbarStyleUnified;
+    }
+}
 - (void)windowDidExitFullScreen:(NSNotification*)note {
     (void)note;
+    [self restoreUnifiedToolbarAfterFullScreen];
     if (self.app) lg::detail::WindowAccess::updateFullscreen(*self.app, false);
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)window {
+    (void)window;
+    [self restoreUnifiedToolbarAfterFullScreen];
 }
 - (void)applicationDidBecomeActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 - (void)applicationDidResignActive:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
@@ -2123,7 +2411,11 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
         };
     }
 
+    const BOOL behindBlurImmediate = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
+    const BOOL darkImmediate = (_drawList.backdrop.darkMode != 0u);
+    if (behindBlurImmediate) [self.metalView syncBehindWindowBlur:YES darkMode:darkImmediate];
     bool submitted = _renderer.renderImmediate(_drawList, options.waitForCompletion, std::move(onGpuDone));
+    if (!behindBlurImmediate) [self.metalView syncBehindWindowBlur:NO darkMode:darkImmediate];
     [self syncPopupAfterRender];
     [CATransaction flush];
 
@@ -2175,7 +2467,7 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
             [CATransaction commit];
             layer.presentsWithTransaction = previous;
         }
-    } presentation(_windowResizeActive ? (CAMetalLayer*)self.metalView.layer : nil);
+    } presentation(_windowResizeActive ? self.metalView.metalLayer : nil);
     if (_windowResizeActive) {
         double elapsed = std::chrono::duration<double>(now - _windowResizeStart).count();
         double t = std::clamp(elapsed / _windowResizeDuration, 0.0, 1.0);
@@ -2202,6 +2494,11 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
         !_windowResizeActive && !self.popup.isVisible && !_renderer.hasPendingCapture()) return;
     const BOOL nativeButtons = self.app->windowConfig().macOSNativeWindowButtons;
     if (nativeButtons != self.nativeButtonsVisible) [self applyNativeWindowButtons:nativeButtons];
+    if (nativeButtons && (self.window.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
+        [self.window.toolbar isKindOfClass:LGUnifiedChromeToolbar.class]) {
+        LGUnifiedChromeToolbar* tb = (LGUnifiedChromeToolbar*)self.window.toolbar;
+        if (!tb.allowFullscreenHide && !tb.isVisible) tb.visible = YES;
+    }
     _popupList.clear();
     _drawList.popupTarget = &_popupList;
     _drawList.popupRoom = std::max(0.0, NSMaxX(self.window.screen.visibleFrame) - NSMaxX(self.window.frame));
@@ -2211,11 +2508,17 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     lg::CursorShape nextCursor = effectiveCursorShape(_drawList);
     if (prevCursor != nextCursor && self.window.isKeyWindow)
         [nsCursorForShape(nextCursor) set];
-    _renderer.renderIfChanged(_drawList);
+    const BOOL behindBlur = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
+    const BOOL darkBackdrop = (_drawList.backdrop.darkMode != 0u);
+    if (behindBlur) [self.metalView syncBehindWindowBlur:YES darkMode:darkBackdrop];
+    const bool rendered = _renderer.renderIfChanged(_drawList);
+    if (!behindBlur) [self.metalView syncBehindWindowBlur:NO darkMode:darkBackdrop];
+    _unchangedFrames = rendered ? 0 : (_unchangedFrames + 1);
     [self syncPopupAfterRender];
     // Only the application knows when its animations, timers and producers
     // are settled. Unchanged pixels alone cannot justify stopping tick().
-    if (self.idleRequested && !_windowResizeActive && !self.window.inLiveResize &&
+    if (self.idleRequested && _unchangedFrames >= 2 &&
+        !_windowResizeActive && !self.window.inLiveResize &&
         _renderer.canPauseDisplayLink() && !self.popup.isVisible) {
         self.displayLink.paused = YES;
     }
@@ -2311,6 +2614,13 @@ didReceiveNotificationResponse:(UNNotificationResponse*)response
     completionHandler();
 }
 @end
+
+static void wakeAllMacHostDisplays() {
+    if (!activeHosts) return;
+    for (LiquidGlassHostDelegate* host in activeHosts) {
+        [host wakeDisplay];
+    }
+}
 
 namespace lg {
 
@@ -2661,10 +2971,10 @@ void triggerApplicationReopen() {
     else dispatch_async(dispatch_get_main_queue(), ^{ cb(liveWindowCount() > 0); });
 }
 
-void setMacDisplayLinkIdle(PlatformApp& app, bool idle) {
+void setMacDisplayLinkIdle(PlatformApp& app, bool idle, double nextWakeSeconds) {
     for (LiquidGlassHostDelegate* host in activeHosts) {
         if (host.app != &app) continue;
-        if (idle) host.idleRequested = YES;
+        if (idle) [host requestIdleWithWakeAfter:nextWakeSeconds];
         else [host wakeDisplay];
         break;
     }

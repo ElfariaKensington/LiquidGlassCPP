@@ -14,15 +14,15 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
         panel.menuSurface = 1u;
         panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
         panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
-        panel.saturation = 1.24f;
-        panel.faceWhite = ctx.darkMode ? 0.78f : 1.00f;
-        panel.faceBlack = ctx.darkMode ? 0.22f : 0.18f;
-        panel.maxLuma = ctx.darkMode ? 0.44f : 0.99f;
-        panel.bleedAmount = 0.14f * ctx.optRefract;
-        panel.rimHighlightAmount = (ctx.darkMode ? 0.68f : 0.78f) * ctx.optRim;
-        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.24f, 0.245f, 0.265f, 0.34f)
-                                       : Vec4::rgba(0.985f, 0.985f, 0.995f, 0.36f);
-        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
+        panel.saturation = (ctx.darkMode ? 1.50f : 1.48f) * ctx.optSaturation;
+        panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
+        panel.faceBlack = ctx.darkMode ? 0.08f : 0.16f;
+        panel.maxLuma = ctx.darkMode ? 0.56f : 0.99f;
+        panel.bleedAmount = 0.18f * ctx.optRefract;
+        panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
+        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
+                                       : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.40f);
+        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.12f) * ctx.optShadow * xf.opacity;
         applyMenuShadow(ctx, panel, xf.scale);
         applyGlassOverride(panel, glassStyle);
         if (glassStyle.cornerRadius)
@@ -53,6 +53,7 @@ inline void drawGlassCloseButton(const ElementContext &ctx, DrawList &local, Rec
     Rect disk = xf.rect(clear.inset(-press));
     auto button =
         makeGlassCmd(ctx, disk, disk.w * .5f, GlassVariant::ControlPill, {}, {}, hover, press);
+    applyGlassButtonMaterial(ctx, button);
     button.shadowAlpha *= .26f * xf.opacity;
     button.shadowBlur = 5.f * xf.scale;
     button.shadowOffsetY = 2.f * xf.scale;

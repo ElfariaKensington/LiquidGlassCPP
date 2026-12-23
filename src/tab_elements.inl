@@ -171,7 +171,7 @@ inline TabControls tabControls(Rect r, bool showPageDisclosure = false, bool mid
                                bool hasIndicator = false) {
     // The compact field and the full-width address field have different
     // accessory spacing. Use these centers for both drawing and tracking.
-    const bool disclosure = showPageDisclosure && r.w >= 150;
+    const bool disclosure = showPageDisclosure && r.w >= (hasIndicator ? 112.f : 150.f);
     const bool wide = !disclosure && r.w >= 190;
     float page = r.right() - (showPageDisclosure && middle ? 15.5f : 23.f);
     // Lay out the three accessories from the trailing edge. The full-size
@@ -399,7 +399,8 @@ inline void drawMoreOptions(const ElementContext &c, DrawList &out, Vec2 center,
             makeRectCmd(c, {x, center.y - 4.3f + j * 3.75f, 12.f - 2 * j, 1.2f}, .6f, toolbarInk(c, opacity)));
 }
 inline void drawAddressText(const ElementContext &c, DrawList &out, Renderer &renderer, Rect r, TextEditState &edit,
-                            const std::string &prompt, std::optional<Vec4> selectionColor = {}) {
+                            const std::string &prompt, std::optional<Vec4> selectionColor = {},
+                            std::string_view inlineSuffix = {}, bool suffixSelected = false) {
     float start = r.x, end = r.right(), cy = r.center().y, titleX = start - 2;
     bool dark = c.darkMode;
     Vec4 clip{start, cy - 8, std::max(1.f, end - start), 16};
@@ -408,8 +409,70 @@ inline void drawAddressText(const ElementContext &c, DrawList &out, Renderer &re
     theme.accentBlue = toolbarInk(c, .92f);
     Rect textRow = r;
     textRow.y -= .5f;
+    if (inlineSuffix.empty() || edit.text.empty()) {
+        drawEditableTextContent(c, out, renderer, theme, textRow, edit, prompt, c.windowActive, titleX, 13,
+                                FontWeight::Regular, toolbarInk(c, 1), toolbarInk(c, .52f), clip, 1, false, &selection);
+        return;
+    }
+    auto fitInlineSuffix = [&](std::string_view sfx, float maxW) -> std::string {
+        if (sfx.empty() || maxW <= 8.f) return {};
+        std::string full(sfx);
+        if (renderer.measureTextWidth(full, 13, FontWeight::Regular) <= maxW) return full;
+        const std::string ell = "…";
+        const float ellW = renderer.measureTextWidth(ell, 13, FontWeight::Regular);
+        if (ellW > maxW) return {};
+        size_t cut = full.size();
+        while (cut > 0) {
+            --cut;
+            while (cut > 0 && (static_cast<unsigned char>(full[cut]) & 0xC0u) == 0x80u) --cut;
+            if (renderer.measureTextWidth(full.substr(0, cut), 13, FontWeight::Regular) + ellW <= maxW)
+                return full.substr(0, cut) + ell;
+        }
+        return {};
+    };
+    if (suffixSelected && c.windowActive) {
+        edit.clampOffsets();
+        float fontScale = c.custom ? clampf(c.custom->theme.fontScale, .5f, 2.5f) : 1.f;
+        edit.updateLayoutCache(renderer, titleX, clip.z, 13.f * fontScale, FontWeight::Regular);
+        float totalW = edit.charXs.empty() ? 0.0f : edit.charXs.back();
+        float viewW = std::max(8.0f, clip.z - 4.0f);
+        const size_t selStartByte = edit.hasSelection() ? edit.selMin() : edit.caret;
+        float prefixEndLocal = edit.xAtByte(selStartByte);
+        if (prefixEndLocal - edit.scrollX > viewW * 0.75f) edit.scrollX = prefixEndLocal - viewW * 0.75f;
+        if (prefixEndLocal - edit.scrollX < 0.0f) edit.scrollX = 0.0f;
+        edit.scrollX = clampf(edit.scrollX, 0.0f, std::max(0.0f, totalW - viewW));
+        float drawX = edit.lastTextOriginX - edit.scrollX;
+        float textEndX = drawX + totalW;
+        std::string fitted = fitInlineSuffix(inlineSuffix, std::max(0.f, end - 2.f - textEndX));
+        float fittedW = fitted.empty() ? 0.f : renderer.measureTextWidth(fitted, 13, FontWeight::Regular);
+        float x0 = drawX + prefixEndLocal;
+        float x1 = fitted.empty() ? (drawX + edit.xAtByte(edit.selMax())) : (textEndX + fittedW);
+        if (x1 > x0 + 0.5f) {
+            float selH = clampf(textRow.h - 10.0f, 15.0f, 20.0f);
+            out.uiMainRects.push_back(makeRectCmd(c, {x0 - 0.5f, textRow.center().y - selH * 0.5f,
+                                                      std::max(3.0f, x1 - x0 + 1.5f), selH},
+                                                  0.f, selection, {}, 0.0f, {}, 0.0f, 0.0f, clip));
+        }
+        putTextCmd(c, out, edit.displayText(), drawX, textRow.center().y, 13,
+                   FontWeight::Regular, toolbarInk(c, 1), 0, 1, clip);
+        if (!fitted.empty()) {
+            putTextCmd(c, out, fitted, textEndX, textRow.center().y, 13,
+                       FontWeight::Regular, toolbarInk(c, dark ? .52f : .44f), 0, 1, clip);
+        }
+        return;
+    }
     drawEditableTextContent(c, out, renderer, theme, textRow, edit, prompt, c.windowActive, titleX, 13,
                             FontWeight::Regular, toolbarInk(c, 1), toolbarInk(c, .52f), clip, 1, false, &selection);
+    if (c.windowActive && !edit.hasSelection()) {
+        float totalW = edit.charXs.empty() ? 0.0f : edit.charXs.back();
+        float drawX = edit.lastTextOriginX - edit.scrollX;
+        float suffixX = drawX + totalW;
+        std::string fitted = fitInlineSuffix(inlineSuffix, std::max(0.f, end - 2.f - suffixX));
+        if (!fitted.empty()) {
+            putTextCmd(c, out, fitted, suffixX, textRow.center().y, 13,
+                       FontWeight::Regular, toolbarInk(c, dark ? .42f : .38f), 0, 1, clip);
+        }
+    }
 }
 inline void drawTabLabel(const ElementContext &c, DrawList &out, const std::string &label, float titleX, float cy,
                          float left, float right, bool current = false) {

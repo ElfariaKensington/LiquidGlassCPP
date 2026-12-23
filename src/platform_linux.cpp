@@ -8,6 +8,9 @@
 #include <cctype>
 
 #include <X11/Xlib.h>
+#ifdef LG_USE_XSHAPE
+#include <X11/extensions/shape.h>
+#endif
 #ifdef LG_USE_XINPUT2
 #include <X11/extensions/XInput2.h>
 #endif
@@ -304,6 +307,33 @@ struct LinuxWindow {
     bool xdndPendingDrop = false;
     DragData xdndData;
 
+    void updateWindowCorners() {
+#ifdef LG_USE_XSHAPE
+        int eventBase = 0, errorBase = 0;
+        if (!XShapeQueryExtension(dpy, &eventBase, &errorBase)) return;
+        const int radius = fullscreen ? 0 : std::clamp(
+            int(std::lround(app.windowConfig().cornerRadius * scale)), 0, std::min(winW, winH) / 2);
+        if (radius == 0) {
+            XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, None, ShapeSet);
+            return;
+        }
+        std::vector<XRectangle> rows;
+        rows.reserve(2 * radius + 1);
+        auto append = [&](int y, int inset, int height) {
+            if (height > 0) rows.push_back({short(inset), short(y), static_cast<unsigned short>(winW - 2 * inset),
+                                            static_cast<unsigned short>(height)});
+        };
+        auto insetAt = [&](int y) {
+            const float dy = radius - y - .5f;
+            return int(std::ceil(radius - std::sqrt(radius * float(radius) - dy * dy) - .5f));
+        };
+        for (int y = 0; y < radius; ++y) append(y, insetAt(y), 1);
+        append(radius, 0, winH - 2 * radius);
+        for (int y = radius - 1; y >= 0; --y) append(winH - y - 1, insetAt(y), 1);
+        XShapeCombineRectangles(dpy, win, ShapeBounding, 0, 0, rows.data(), int(rows.size()), ShapeSet, YXBanded);
+#endif
+    }
+
     bool setWindowFullscreen(bool enable) {
         if (!running || !dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return false;
         XEvent ev{};
@@ -320,6 +350,7 @@ struct LinuxWindow {
         XFlush(dpy);
         if (fullscreen != enable) {
             fullscreen = enable;
+            updateWindowCorners();
             detail::WindowAccess::updateFullscreen(app, fullscreen);
         }
         return true;
@@ -342,6 +373,7 @@ struct LinuxWindow {
         }
         if (fullscreen != isFs) {
             fullscreen = isFs;
+            updateWindowCorners();
             detail::WindowAccess::updateFullscreen(app, fullscreen);
         }
     }
@@ -787,6 +819,7 @@ struct LinuxWindow {
         colormap = swa.colormap;
         XStoreName(dpy, win, wc.title.c_str());
         setBorderlessHints(dpy, win);
+        updateWindowCorners();
         if (XSizeHints* sh = XAllocSizeHints()) {
             sh->flags = PMinSize | (wc.resizable ? 0 : PMaxSize);
             sh->min_width  = wc.resizable ? (int)std::round(wc.minWidth * scale) : winW;
@@ -855,6 +888,12 @@ struct LinuxWindow {
         app.onInput(InputEvent::signal(InputEvent::Cancel));
     }
     void syncMenuBar() {
+        if (!app.windowConfig().showsApplicationMenuBar || fullscreen) {
+            if (menuBarView.hasMenus()) menuBarView.setMenuBar({});
+            menuBarRevision = 0;
+            detail::WindowAccess::updateApplicationMenuBarInset(app, 0);
+            return;
+        }
         auto& st = linuxMenuBar();
         if (menuBarRevision != st.revision) {
             menuBarView.setMenuBar(st.menuBar);
@@ -864,7 +903,7 @@ struct LinuxWindow {
         menuBarView.visibility = st.visibility;
         menuBarView.toggleBinding = st.toggleBinding;
         menuBarView.style = st.style;
-        menuBarView.deferredToGlobalMenu = st.globalMenuActive;
+        menuBarView.deferredToGlobalMenu = st.style.preferGlobalMenuOnLinux && st.globalMenuActive;
         if (menuRevealRevision != st.revealRevision) {
             menuBarView.setRevealed(st.revealed);
             menuRevealRevision = st.revealRevision;
@@ -998,6 +1037,7 @@ struct LinuxWindow {
                 winH = std::max(2, ev.xconfigure.height);
                 app.setViewport((float)winW / scale, (float)winH / scale);
                 renderer->resize(winW, winH, scale);
+                updateWindowCorners();
             }
         } else if (ev.type == FocusIn || ev.type == FocusOut) {
             if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
@@ -1137,8 +1177,10 @@ struct LinuxWindow {
             if ((ks == XK_Alt_L || ks == XK_Alt_R) && altDownSolo) {
                 altDownSolo = false;
                 syncMenuBar();
-                menuBarView.handleStandaloneAltToggle();
-                linuxMenuBar().revealed = menuBarView.isRevealed();
+                if (menuBarView.hasMenus()) {
+                    menuBarView.handleStandaloneAltToggle();
+                    linuxMenuBar().revealed = menuBarView.isRevealed();
+                }
             }
         } else if (ev.type == KeyPress) {
             char buf[32]{};
@@ -1184,6 +1226,7 @@ struct LinuxWindow {
         stepAlphaAnimation(now);
         syncMenuBar();
         menuBarView.tick(dt, app.prefersReducedMotion());
+        detail::WindowAccess::updateApplicationMenuBarInset(app, menuBarView.visibleHeight());
         app.tick(dt);
         popupList.clear();
         drawList.popupTarget = &popupList;
@@ -1195,7 +1238,7 @@ struct LinuxWindow {
             mctx.vpH = std::max(1.0f, (float)winH / scale);
             mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
             mctx.windowActive = focused;
-            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
+            menuBarView.draw(mctx, drawList, *renderer, app.applicationMenuBarTop());
         }
         if (textCursor != drawList.textCursor) {
             textCursor = drawList.textCursor;
@@ -1249,7 +1292,7 @@ struct LinuxWindow {
             mctx.vpH = std::max(1.0f, (float)winH / scale);
             mctx.darkMode = drawList.backdrop.darkMode > 0.5f;
             mctx.windowActive = focused;
-            menuBarView.draw(mctx, drawList, *renderer, app.windowConfig().titlebarHeight);
+            menuBarView.draw(mctx, drawList, *renderer, app.applicationMenuBarTop());
         }
         if (textCursor != drawList.textCursor) {
             textCursor = drawList.textCursor;
@@ -1559,7 +1602,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             return false;
         }
         auto* w = window.get();
-        if (desktop.bus) {
+        if (desktop.bus && target.windowConfig().showsApplicationMenuBar) {
             linuxMenuBar().globalMenuActive = LinuxGlobalMenuExporter::queryRegistrarActive(desktop.bus);
             w->globalMenu = std::make_unique<LinuxGlobalMenuExporter>(desktop.bus, dpy, w->win);
             w->syncMenuBar();

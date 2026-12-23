@@ -56,6 +56,7 @@ struct InputEvent {
     std::string text;
     ScrollPhase phase = ScrollPhase::Unspecified;
     bool precise = false;
+    bool inferredWheelPhase = false; // Wheel stream has no physical contact or momentum phases.
     float magnification = 0; // Relative zoom delta, +0.1 means 10% larger.
     int contactCount = -1;   // -1 means the current count is unknown
     GestureContactSource contactSource = GestureContactSource::Unknown;
@@ -794,14 +795,26 @@ public:
     virtual void onWindowClosed() {}
     virtual ~PlatformApp() = default;
     virtual const WindowConfig& windowConfig() const = 0;
+    virtual float applicationMenuBarTop() const { return windowConfig().titlebarHeight; }
+    float applicationMenuBarInset() const { return applicationMenuBarInset_; }
     virtual void setViewport(float widthPt, float heightPt) = 0;
     virtual void setWindowActionCallback(std::function<void(int)> cb) = 0;
     virtual bool isEmptyTitlebar(float x, float y) const = 0;
+    virtual bool isMaximizeButton(float x, float y) const {
+        const auto& wc = windowConfig();
+        if (!wc.resizable || !wc.trafficLights.visible || !wc.trafficLights.showZoom) return false;
+        const auto& c = wc.trafficLights;
+        const float step = c.spacing > 0.0f ? c.spacing : 23.0f;
+        const float d = c.diameter > 0.0f ? c.diameter : 14.0f;
+        const Rect tr{c.offsetX + 2.0f * step, c.offsetY, d, d};
+        return c.hitTest ? c.hitTest(2, tr, {x, y}) : tr.inset(-3.0f).contains({x, y});
+    }
     virtual void onInput(const InputEvent& ev) = 0;
     virtual void tick(float dt) = 0;
     virtual void buildDrawList(DrawList& out, MetalRenderer& renderer) = 0;
 private:
     friend struct detail::WindowAccess;
+    float applicationMenuBarInset_ = 0;
     std::function<bool(std::shared_ptr<PlatformApp>,WindowKind)> open_;
     std::function<void()> close_;
     std::function<bool(float, float, WindowResizeOptions)> resizeWindow_;
@@ -864,6 +877,9 @@ private:
 
 namespace detail {
 struct WindowAccess {
+    static void updateApplicationMenuBarInset(PlatformApp& app, float height) {
+        app.applicationMenuBarInset_ = height;
+    }
     template<class Open, class Close> static void attach(PlatformApp& app, Open open, Close close) {
         app.open_ = std::move(open);
         app.close_ = std::move(close);
