@@ -19,6 +19,7 @@
 #include <wrl/client.h>
 
 #include "renderer.hpp"
+#include "text_metrics.hpp"
 #include "image_renderer.inl"
 #include "frame_history.hpp"
 #include "frame_pacing_win32.hpp"
@@ -370,6 +371,7 @@ struct MetalRenderer::Impl {
     ComPtr<ID3D11ShaderResourceView> atlasSRV;
     int atlasX = 2, atlasY = 2, atlasRowH = 0;
     std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
+    detail::TextMetricsCache textMetrics;
 
     ComPtr<IDWriteFactory>         dwFactory;
     ComPtr<IDWriteGdiInterop>      dwGdiInterop;
@@ -775,6 +777,7 @@ struct MetalRenderer::Impl {
         }
         if (atlasY + ph + 2 >= kAtlasSize) {
             textCache.clear();
+            textMetrics.clear();
             atlasX = 2; atlasY = 2; atlasRowH = 0;
         }
         D3D11_BOX box{(UINT)atlasX, (UINT)atlasY, 0, (UINT)(atlasX + pw), (UINT)(atlasY + ph), 1};
@@ -1020,6 +1023,8 @@ MetalRenderer::~MetalRenderer() { delete impl_; }
 bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     impl_->hwnd = static_cast<HWND>(nativeWindowHandle);
     impl_->scale = (scaleFactor > 0.0f) ? scaleFactor : 1.0f;
+    impl_->textCache.clear();
+    impl_->textMetrics.clear();
 
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -1224,6 +1229,7 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
     if (std::fabs(impl_->scale - scaleFactor) > 0.05f && scaleFactor > 0.0f) {
         impl_->scale = scaleFactor;
         impl_->textCache.clear();
+        impl_->textMetrics.clear();
         impl_->atlasX = 2; impl_->atlasY = 2; impl_->atlasRowH = 0;
     }
     impl_->rebuildTargets(pixelW, pixelH);
@@ -1259,15 +1265,30 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
 }
 
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
-    if (text.empty()) return 0.0f;
-    if (!impl_->device || !impl_->ctx) return float(text.size()) * sizePt * 0.52f;
-    return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
+    return impl_->textMetrics.measure(text, sizePt, weight, [&] {
+        if (!impl_->device || !impl_->ctx) return float(text.size()) * sizePt * 0.52f;
+        return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
+    });
+}
+
+std::string MetalRenderer::fitText(const std::string& text, float width, float sizePt, FontWeight weight) {
+    return impl_->textMetrics.fit(text, width, sizePt, weight, [&](const std::string& label) {
+        return measureTextWidth(label, sizePt, weight);
+    });
+}
+
+TextMetricsStats MetalRenderer::textMetricsStats() const {
+    return impl_->textMetrics.stats();
 }
 
 void MetalRenderer::invalidateFrame() { impl_->history.invalidate(); }
 
 bool MetalRenderer::hasPendingCapture() const {
     return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
+}
+
+bool MetalRenderer::canReuseFrame() const {
+    return impl_->history.valid() && !hasPendingCapture();
 }
 
 bool MetalRenderer::renderIfChanged(const DrawList& list) {

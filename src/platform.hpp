@@ -810,6 +810,10 @@ public:
         return c.hitTest ? c.hitTest(2, tr, {x, y}) : tr.inset(-3.0f).contains({x, y});
     }
     virtual void onInput(const InputEvent& ev) = 0;
+    // Zero keeps the legacy display loop. Negative waits for input or an
+    // explicit wake. Positive waits at most this many seconds (a deadline).
+    virtual double frameDelay() const { return 0; }
+    virtual void setFrameWake(std::function<void()> wake) {}
     virtual void tick(float dt) = 0;
     virtual void buildDrawList(DrawList& out, MetalRenderer& renderer) = 0;
 private:
@@ -1044,6 +1048,7 @@ struct WindowAccess {
         }
     }
     static void detach(PlatformApp& app) {
+        app.setFrameWake({});
         unregisterSessionApp(&app);
         detachDialogs(app);
         detachDeviceAuth(app);

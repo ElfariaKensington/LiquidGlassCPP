@@ -1,5 +1,6 @@
 #if defined(__linux__)
 #include "renderer.hpp"
+#include "text_metrics.hpp"
 #include "image_renderer.inl"
 #include <png.h>
 #include "sf_icons.hpp"
@@ -287,6 +288,7 @@ struct MetalRenderer::Impl {
     GLuint atlasTex = 0;
     int atlasX = 2, atlasY = 2, atlasRowH = 0;
     std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
+    detail::TextMetricsCache textMetrics;
 
     FT_Library ftLib = nullptr;
     FT_Face ftFaces[4]{nullptr, nullptr, nullptr, nullptr};
@@ -595,6 +597,7 @@ struct MetalRenderer::Impl {
         }
         if (atlasY + ph + 2 >= kAtlasSize) {
             textCache.clear();
+            textMetrics.clear();
             atlasX = 2; atlasY = 2; atlasRowH = 0;
         }
         glBindTexture(GL_TEXTURE_2D, atlasTex);
@@ -821,6 +824,8 @@ MetalRenderer::~MetalRenderer() { delete impl_; }
 bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->headless = (nativeContextFlag == nullptr);
     impl_->scale = (scaleFactor > 0.0f) ? scaleFactor : 1.0f;
+    impl_->textCache.clear();
+    impl_->textMetrics.clear();
     if (!impl_->gl.load()) {
         fprintf(stderr, "Failed to load OpenGL 3.3 Core functions\n");
         return false;
@@ -943,6 +948,7 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
     if (std::fabs(impl_->scale - scaleFactor) > 0.05f && scaleFactor > 0.0f) {
         impl_->scale = scaleFactor;
         impl_->textCache.clear();
+        impl_->textMetrics.clear();
         impl_->atlasX = 2; impl_->atlasY = 2; impl_->atlasRowH = 0;
     }
     impl_->rebuildTargets(pixelW, pixelH);
@@ -959,9 +965,24 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     return true;
 }
 
+bool MetalRenderer::hasPendingCapture() const {
+    return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
+}
+
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
-    if (text.empty()) return 0.0f;
-    return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
+    return impl_->textMetrics.measure(text, sizePt, weight, [&] {
+        return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
+    });
+}
+
+std::string MetalRenderer::fitText(const std::string& text, float width, float sizePt, FontWeight weight) {
+    return impl_->textMetrics.fit(text, width, sizePt, weight, [&](const std::string& label) {
+        return measureTextWidth(label, sizePt, weight);
+    });
+}
+
+TextMetricsStats MetalRenderer::textMetricsStats() const {
+    return impl_->textMetrics.stats();
 }
 
 void MetalRenderer::render(const DrawList& list) {

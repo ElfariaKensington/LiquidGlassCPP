@@ -131,9 +131,16 @@ template<class D, class T, class Config> class ValueControl {
         state_.enabled = enabled;
         if (!enabled) blur();
     }
-    void tick(float seconds) {
+    bool needsAnimation() const {
+        if (!animated) return false;
+        // Once the lens has retracted its invisible gel need not keep
+        // waking the window. The next gesture starts with a fresh tracker.
+        return position_.running() || lift_.moving() ||
+               (state_.pressed && (std::abs(gel_.dragVelX) > .01f || gel_.wobble.moving()));
+    }
+    void tick(float seconds, bool reducedMotion = false) {
         if (seconds <= 0) return;
-        if (animated) {
+        if (animated && !reducedMotion) {
             position_.tick(seconds);
             // A quick switch click can begin and end between frames.
             // Keep the standard lens spring active during the thumb travel.
@@ -145,6 +152,7 @@ template<class D, class T, class Config> class ValueControl {
         } else {
             position_.snap(float(value()));
             lift_.snap(state_.pressed);
+            gel_.reset();
         }
     }
     bool input(const InputEvent& e) {

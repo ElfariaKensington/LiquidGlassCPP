@@ -73,6 +73,7 @@ template<class T> class ImageCache;
 class Image {
     std::shared_ptr<detail::ImageData> data_;
     template<class T> friend class detail::ImageCache;
+    friend class AsyncImages;
     friend Image loadImage(std::span<const uint8_t>);
 public:
     explicit operator bool() const { return bool(data_); }

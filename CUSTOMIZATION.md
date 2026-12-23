@@ -1,10 +1,43 @@
 # Customizing LiquidGlassCPP
 
+## Event-driven windows
+
+Include [glass_app.hpp](src/glass_app.hpp), link `LiquidGlass` and start with [examples/starter.cpp](examples/starter.cpp). Create controls once. Their references remain valid for the lifetime of the window object. Place controls in `app.layout(width, height)`, which runs when the viewport changes. Register a row before its children. Among overlapping controls, the last registered enabled hit target receives the press.
+
+```cpp
+auto& row = app.add<lg::InteractiveGlass>({24, 80, 320, 54});
+row.effect.radius = 18;
+row.effect.content = [](const lg::ElementContext& c, lg::DrawList& out,
+                        lg::Rect r, lg::ControlState) {
+    lg::putTextCmd(c, out, "Read later", r.x + 20, r.center().y, 15,
+                   lg::FontWeight::Medium, lg::themeFor(c).textPrimary);
+};
+auto& toggle = app.add<lg::Switch>({270, 94, 46, 26});
+```
+
+The row tracks the pointer over its full frame. Pressing the switch gives it exclusive capture. Use an actionable `GlassButton` for a command, including icon-only commands. Its original bounds decide activation. Dragging out disarms a click while keeping the material captured. Returning inside rearms it. Escape, cancellation and focus loss end capture. Reduced motion retains contact lighting and stops the spring travel. Tab transfers keyboard focus between actionable controls.
+
+### Invalidation and scheduling
+
+- A control updates its own commands on input and while its animation runs. A custom `app.layer(paint)` records local commands. Use the supplied list for rectangles, images, text and glass. The host owns the backdrop uniforms, cursor selection and window-level popup canvas. Keep a single cached layer per independently changing region.
+- Call `app.invalidate(part)` after changing application data, frames, values or styles that affect that part. Use `app.invalidate()` for shared changes. Mutating a C++ field cannot notify the host on its own. Use `app.setVisible(part, false)` to release cached commands and cancel tracking. For large lists register a bounded number of slots, reuse them for visible rows and invalidate changed slots.
+- Set `app.unhandled` for application events such as scrolling. Invalidate the affected content after updating the scroll position. Use `app.animate(step)` for a custom animation. Invalidate affected parts in the step and return true for another frame. A second animation replaces the first. The built-in controls schedule their springs automatically.
+- `app.wakeAfter(seconds, callback)` arms one replaceable deadline on the UI thread. A callback may schedule its successor. Use a monotonic clock for elapsed wall time across pauses. For worker updates, copy `app.wakeCallback()` on the UI thread, publish data under synchronization, then invoke the copy. Calls coalesce until the next tick. Delivery invalidates the window's components. All control mutations belong on the UI thread.
+- Use `app.stats()` for layout calls, component builds and reuses, animation steps, producer wakes, command counts and last list build time in milliseconds. That duration excludes GPU submission and display wait. `renderer.textMetricsStats()` reports hits, misses and retained entries. `renderer.fitText(text, width, sizePt, weight)` caches end truncation for short labels, preserving the toolbar's 256-byte probe limit and UTF-8 boundaries.
+
+GlassApp supports GlassButton, InteractiveGlass, Switch, Slider and SegmentedControl directly. For specialized menu, editor, popup or streaming hosts use the lower-level interfaces below. A legacy PlatformApp defaults to continuous updates. Only implement `frameDelay()` if every producer can wake the host. Return zero to tick, a positive number of seconds to schedule a deadline or a negative number to wait for events. The macOS host supplies a thread-safe callback through `setFrameWake` and clears it on detach. Other desktop hosts check deadlines in their event pumps.
+
+## Custom hosts
+
 Include `elements.hpp` and link `LiquidGlass`. The library uses explicit layout and draw calls. Retain interactive controls between frames. Create controls with your own content and assign callbacks once. Send events to them, advance time in seconds, and draw into the host's `DrawList`.
 
 ## Images and live frames
 
-[Image](src/image.hpp) stores a shared, top-down raster. Load files once and keep the handle. `loadImageFile` takes a filesystem path and `loadImage` accepts encoded bytes. PNG works with ImageIO on macOS, Windows Imaging Component on Windows and libpng 1.6 on Linux. Other formats depend on the system decoder. Empty handles signal failure. Limits are 128 MiB of encoded input, 16,384 pixels on either axis and 67,108,864 pixels per image.
+For file-backed content use `app.images.request(path)` before first display and again from the relevant layer. It returns an empty handle while the single worker decodes the full-resolution file. GlassApp wakes when results arrive. A standalone [AsyncImages](src/async_images.hpp) needs a worker-safe `setWake` callback. Keep an existing image until its replacement is ready when that matters to presentation.
+
+The default 32 MiB budget covers retained decoded RGBA pixels. Pass a byte count to the GlassApp or AsyncImages constructor to change it. In-flight decoding, GPU textures and handles retained by your app or draw lists are additional. Treat returned pixels as immutable. Size the budget for the visible working set and the largest individual asset. The cache tracks request order, coalesces duplicates, caps queued and active loads at 64 and holds at most 512 ready entries. Under pressure a request can be dropped and retried on the next lookup. Missing, corrupt or oversized files return empty and stay in a bounded failure history. Use `retry(path)` after correcting a failure, or `clear()` to discard all entries and pending results. Inspect `stats()` for bytes, pending jobs, hits, misses, evictions, drops and failures. Destruction waits for any active file read.
+
+For synchronous setup outside the draw loop, [Image](src/image.hpp) stores a shared, top-down raster. Load files once and keep the handle. `loadImageFile` takes a filesystem path and `loadImage` accepts encoded bytes. PNG works with ImageIO on macOS, Windows Imaging Component on Windows and libpng 1.6 on Linux. Other formats depend on the system decoder. Empty handles signal failure. Limits are 128 MiB of encoded input, 16,384 pixels on either axis and 67,108,864 pixels per image.
 
 ```cpp
 lg::Image icon = lg::loadImageFile("icon.png");

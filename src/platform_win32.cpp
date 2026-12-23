@@ -2635,6 +2635,12 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             detail::WindowAccess::updateApplicationMenuBarInset(app, host.menuBarView.visibleHeight());
             detail::WindowAccess::updateDisplayHeadroom(app,renderer.refreshDisplayHeadroom());
             if (!host.hwnd) continue;
+            if (app.frameDelay() != 0 && renderer.canReuseFrame() &&
+                !host.menuBarView.hasMenus() && !(host.popupHwnd && IsWindowVisible(host.popupHwnd)) &&
+                !IsIconic(hwnd) && IsWindowVisible(hwnd)) {
+                visible = true;
+                continue;
+            }
             app.tick(dt);
             if (!host.hwnd) continue;
             // Keep timers, CEF, and background services alive without building

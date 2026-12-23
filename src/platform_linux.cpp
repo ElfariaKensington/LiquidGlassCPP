@@ -284,6 +284,7 @@ struct LinuxWindow {
     Window popupWin = 0;
     Colormap popupColormap = 0;
     bool popupMapped = false;
+    bool needsRepaint = true;
     bool popupIgnoresMouse = false;
     int popupX = 0, popupY = 0, popupW = 0, popupH = 0;
     float windowAlpha = 1.0f;
@@ -911,6 +912,8 @@ struct LinuxWindow {
     }
 
     void handle(XEvent& ev) {
+        if (ev.type == Expose || ev.type == MapNotify || ev.type == ConfigureNotify)
+            needsRepaint = true;
         const auto& wc = app.windowConfig();
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == aDel) {
             if (!sheet) running = false;
@@ -1227,6 +1230,9 @@ struct LinuxWindow {
         syncMenuBar();
         menuBarView.tick(dt, app.prefersReducedMotion());
         detail::WindowAccess::updateApplicationMenuBarInset(app, menuBarView.visibleHeight());
+        if (!needsRepaint && !popupMapped && !menuBarView.hasMenus() &&
+            app.frameDelay() != 0 && !renderer->hasPendingCapture()) return;
+        needsRepaint = false;
         app.tick(dt);
         popupList.clear();
         drawList.popupTarget = &popupList;

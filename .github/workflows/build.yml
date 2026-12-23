@@ -12,6 +12,20 @@ permissions:
   contents: write
 
 jobs:
+  integration:
+    name: Control tracking and cache limits
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the starter and integration tests
+        run: |
+          cmake -S . -B checks -DCMAKE_BUILD_TYPE=Release -DLG_BUILD_DEMO=OFF -DLG_BUILD_STARTER=ON -DLG_BUILD_TESTS=ON
+          cmake --build checks --parallel 3 --target GlassStarter glass_app render_plan text_metrics async_images
+      - name: Check idle work, gestures, invalidation and cache limits
+        run: ctest --test-dir checks --output-on-failure -R '^(glass_app|render_plan|text_metrics|async_images)$'
+
   macos:
     name: macOS (${{ matrix.arch }})
     runs-on: macos-15
@@ -41,7 +55,9 @@ jobs:
       - name: Package macOS artifact
         run: |
           STAGE="dist/LiquidGlassDemo-macos-${{ matrix.arch }}"
-          mkdir -p "$STAGE/include"
+          mkdir -p "$STAGE/include" "$STAGE/examples"
+          cp AGENTS.md CUSTOMIZATION.md "$STAGE/"
+          cp examples/starter.cpp "$STAGE/examples/"
           cp -R build/LiquidGlassDemo.app "$STAGE/"
           cp build/LiquidGlassDemo build/libLiquidGlass.a build/shaders.metal "$STAGE/"
           cp src/*.hpp src/*.inl "$STAGE/include/"
@@ -71,7 +87,7 @@ jobs:
       - name: Configure CMake (${{ matrix.arch }})
         shell: pwsh
         run: |
-          cmake -B build -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }}
+          cmake -B build -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }} -DLG_BUILD_STARTER=ON
 
       - name: Build Release (${{ matrix.arch }})
         shell: pwsh
@@ -105,6 +121,9 @@ jobs:
         run: |
           $stage = "dist/LiquidGlassDemo-windows-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path "$stage/include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/examples" | Out-Null
+          Copy-Item AGENTS.md,CUSTOMIZATION.md "$stage/"
+          Copy-Item examples/starter.cpp "$stage/examples/"
           Copy-Item build/Release/LiquidGlassDemo.exe "$stage/"
           Copy-Item build/Release/LiquidGlass.lib "$stage/"
           Copy-Item build/Release/shaders.hlsl "$stage/"
@@ -151,7 +170,7 @@ jobs:
 
       - name: Configure & Build Release (${{ matrix.arch }})
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DLG_BUILD_STARTER=ON
           cmake --build build -j"$(nproc)"
 
       - name: Verify ELF architecture
@@ -166,7 +185,9 @@ jobs:
       - name: Package Linux artifact
         run: |
           STAGE="dist/LiquidGlassDemo-linux-${{ matrix.arch }}"
-          mkdir -p "$STAGE/include"
+          mkdir -p "$STAGE/include" "$STAGE/examples"
+          cp AGENTS.md CUSTOMIZATION.md "$STAGE/"
+          cp examples/starter.cpp "$STAGE/examples/"
           cp build/LiquidGlassDemo build/libLiquidGlass.a build/shaders.glsl "$STAGE/"
           cp src/*.hpp src/*.inl "$STAGE/include/"
           tar -czf "dist/LiquidGlassDemo-linux-${{ matrix.arch }}.tar.gz" -C dist "LiquidGlassDemo-linux-${{ matrix.arch }}"

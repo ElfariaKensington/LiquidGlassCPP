@@ -2,6 +2,41 @@
 
 A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, and native frameless window chrome across **macOS**, **Windows**, and **Linux**.
 
+## Start an application
+
+Use [GlassApp](src/glass_app.hpp) and the [event-driven starter](examples/starter.cpp) for new applications. GlassApp owns control lifetimes, capture, focus, pointer-following shine, spring updates and retained drawing commands. A held control can sleep at equilibrium and resume on the next drag. The showcase deliberately exercises animated scenes.
+
+```cpp
+#include "glass_app.hpp"
+
+int main() {
+    lg::GlassApp app;
+    app.window.title = "Bookmarks";
+    auto& save = app.button("Save", {40, 80, 120, 38}, [&] {
+        app.setWindowTitle("Saved");
+    });
+    save.config.icon = "sf:bookmark";
+    return lg::runPlatformApp(app);
+}
+```
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLG_BUILD_STARTER=ON -DLG_BUILD_TESTS=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Open `build/GlassStarter.app` on macOS, run `build/GlassStarter` on Linux or launch `build/Release/GlassStarter.exe` on Windows. The starter accepts an optional local PNG backdrop. See the [integration guide](CUSTOMIZATION.md#event-driven-windows) and [coding agent checklist](AGENTS.md). Ship the matching shader beside the executable.
+
+| Intended behavior | Create once |
+|---|---|
+| Action with press, elastic drag and release | `app.button(label, frame, action)` |
+| Custom touch-responsive surface without activation | `app.add<lg::InteractiveGlass>(frame)` |
+| Animated value control | `app.add<lg::Slider>(frame)`, `Switch` or `SegmentedControl` |
+| Static text, images or a passive panel | `app.layer(paint)` |
+
+Use `drawLabel` for custom button content and `effect.content` on an interactive surface. The low-level drawing primitives paint the state you provide. They have no event loop of their own.
+
 ## Backends
 
 | Platform | Architectures | GPU Backend | Typography & Icons | Window Chrome |
@@ -11,6 +46,8 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 | **Linux** | `x86_64`, `arm64` | OpenGL 3.3 Core (`GL_RGBA16F`) | FreeType + Fontconfig + analytic vector SF icons | Frameless X11 window + traffic lights |
 
 ## Idle rendering
+
+GlassApp skips settled application work before constructing another frame. The macOS host pauses the display link. The Windows and Linux hosts keep pumping platform services and can skip settled app draws. Legacy `PlatformApp` subclasses keep their existing continuous tick contract.
 
 The macOS and Windows window hosts reuse a presented frame when the draw commands and image revisions match. Updates through a shared image, resize, display changes, popup composition, immediate submissions and diagnostic captures still redraw. Custom hosts can use `renderer.renderIfChanged(list)` on these backends and call `renderer.invalidateFrame()` when a drawable needs repainting. The regular `render` and `renderImmediate` calls always submit.
 
