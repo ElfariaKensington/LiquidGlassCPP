@@ -2,6 +2,8 @@
 #include "elements.hpp"
 #include <gio/gio.h>
 #include <unistd.h>
+#include <poll.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -54,7 +56,56 @@ LinuxClipboardState& clipState() {
     return s;
 }
 
-float detectLinuxScale() {
+float parseXftDpiScale(Display* dpy) {
+    if (!dpy) return 0.0f;
+    const char* rms = XResourceManagerString(dpy);
+    if (!rms) return 0.0f;
+    const char* p = rms;
+    while (*p) {
+        const char* lineStart = p;
+        while (*p && *p != '\n') ++p;
+        const char* lineEnd = p;
+        if (*p == '\n') ++p;
+        while (lineStart < lineEnd && std::isspace(static_cast<unsigned char>(*lineStart))) ++lineStart;
+        constexpr const char kPrefix[] = "Xft.dpi:";
+        constexpr size_t kPrefixLen = sizeof(kPrefix) - 1;
+        if (static_cast<size_t>(lineEnd - lineStart) > kPrefixLen &&
+            std::strncmp(lineStart, kPrefix, kPrefixLen) == 0) {
+            const char* valStart = lineStart + kPrefixLen;
+            while (valStart < lineEnd && std::isspace(static_cast<unsigned char>(*valStart))) ++valStart;
+            char* endPtr = nullptr;
+            float dpi = std::strtof(valStart, &endPtr);
+            if (endPtr > valStart && dpi >= 48.0f && dpi <= 768.0f) {
+                return std::clamp(dpi / 96.0f, 1.0f, 4.0f);
+            }
+        }
+    }
+    return 0.0f;
+}
+
+float queryGnomeInterfaceScale() {
+    GSettingsSchemaSource* src = g_settings_schema_source_get_default();
+    if (!src) return 0.0f;
+    GSettingsSchema* schema = g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", TRUE);
+    if (!schema) return 0.0f;
+    GSettings* settings = g_settings_new("org.gnome.desktop.interface");
+    float factor = 0.0f;
+    if (settings) {
+        guint scaling = g_settings_get_uint(settings, "scaling-factor");
+        double textScale = g_settings_get_double(settings, "text-scaling-factor");
+        if (scaling >= 1u && scaling <= 4u) {
+            factor = static_cast<float>(scaling);
+        }
+        if (textScale > 1.01 && textScale <= 4.0) {
+            factor = (factor > 0.0f ? factor : 1.0f) * static_cast<float>(textScale);
+        }
+        g_object_unref(settings);
+    }
+    g_settings_schema_unref(schema);
+    return factor >= 1.0f ? std::clamp(factor, 1.0f, 4.0f) : 0.0f;
+}
+
+float detectLinuxScale(Display* dpy = nullptr) {
     if (const char* gdk = std::getenv("GDK_SCALE")) {
         float v = std::strtof(gdk, nullptr);
         if (v >= 1.0f && v <= 4.0f) return v;
@@ -63,7 +114,14 @@ float detectLinuxScale() {
         float v = std::strtof(qt, nullptr);
         if (v >= 1.0f && v <= 4.0f) return v;
     }
-    return 1.0f;
+    const float xft = parseXftDpiScale(dpy);
+    if (xft > 1.01f) {
+        return xft;
+    }
+    if (float gnome = queryGnomeInterfaceScale(); gnome > 1.01f) {
+        return gnome;
+    }
+    return xft >= 1.0f ? xft : 1.0f;
 }
 
 void setBorderlessHints(Display* dpy, Window win) {
@@ -149,6 +207,56 @@ GLXContext createCoreContext(Display* dpy, GLXFBConfig fbc) {
         if (ctx) return ctx;
     }
     return glXCreateNewContext(dpy, fbc, GLX_RGBA_TYPE, nullptr, True);
+}
+
+void setGlxSwapInterval(Display* dpy, GLXDrawable drawable, int interval) {
+    if (!dpy || !drawable) return;
+    using SwapExtFn = void (*)(Display*, GLXDrawable, int);
+    using SwapMesaFn = int (*)(unsigned int);
+    using SwapSgiFn = int (*)(int);
+    static SwapExtFn fnExt = reinterpret_cast<SwapExtFn>(
+        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalEXT")));
+    static SwapMesaFn fnMesa = reinterpret_cast<SwapMesaFn>(
+        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalMESA")));
+    static SwapSgiFn fnSgi = reinterpret_cast<SwapSgiFn>(
+        glXGetProcAddressARB(reinterpret_cast<const GLubyte*>("glXSwapIntervalSGI")));
+    if (fnExt) {
+        fnExt(dpy, drawable, interval);
+    } else if (fnMesa) {
+        fnMesa(static_cast<unsigned int>(std::max(0, interval)));
+    } else if (fnSgi && interval >= 1) {
+        fnSgi(interval);
+    }
+}
+
+bool isScreenComposited(Display* dpy, int screen) {
+    if (!dpy) return false;
+    std::string cmName = "_NET_WM_CM_S" + std::to_string(screen);
+    Atom aCm = XInternAtom(dpy, cmName.c_str(), False);
+    return aCm != None && XGetSelectionOwner(dpy, aCm) != None;
+}
+
+int detectDisplayRefreshHz(Display* dpy, int screen) {
+    if (!dpy) return 60;
+    void* lib = dlopen("libXrandr.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libXrandr.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return 60;
+    using GetInfoFn = void* (*)(Display*, Window);
+    using GetRateFn = short (*)(void*);
+    using FreeInfoFn = void (*)(void*);
+    auto getInfo = reinterpret_cast<GetInfoFn>(dlsym(lib, "XRRGetScreenInfo"));
+    auto getRate = reinterpret_cast<GetRateFn>(dlsym(lib, "XRRConfigCurrentRate"));
+    auto freeInfo = reinterpret_cast<FreeInfoFn>(dlsym(lib, "XRRFreeScreenConfigInfo"));
+    int hz = 60;
+    if (getInfo && getRate && freeInfo) {
+        if (void* cfg = getInfo(dpy, RootWindow(dpy, screen))) {
+            short rate = getRate(cfg);
+            if (rate >= 30 && rate <= 240) hz = int(rate);
+            freeInfo(cfg);
+        }
+    }
+    dlclose(lib);
+    return hz;
 }
 
 struct XShapeProcs {
@@ -254,13 +362,127 @@ struct LinuxWindow {
     PlatformApp& app;
     std::unique_ptr<MetalRenderer> renderer;
     DrawList drawList;
-    float scale = detectLinuxScale();
+    float scale = 1.0f;
     int winW = 0, winH = 0;
     Cursor iBeam = 0;
     bool textCursor = false, running = true, focused = false;
     Time lastClickTime = 0;
     int lastClickX = 0, lastClickY = 0, clickCount = 1;
     unsigned int trackedButton = 0;
+    bool wheelGesture = false;
+    bool wheelTouchpad = false;
+    bool momentumActive = false;
+    unsigned long lastWheelXTime = 0;
+    unsigned long lastXiScrollXTime = 0;
+    std::chrono::steady_clock::time_point lastScrollSteady{};
+    std::chrono::steady_clock::time_point wheelDeadline{};
+    float wheelVelX = 0.0f, wheelVelY = 0.0f;
+    int wheelEventCount = 0;
+    InputEvent lastWheelEvent{};
+#ifdef LG_USE_XINPUT2
+    struct XiScrollAxis {
+        int scrollType = 0;
+        double increment = 1.0;
+        bool isTouchpad = false;
+        bool hasLast = false;
+        double lastValue = 0.0;
+    };
+    std::map<std::pair<int,int>, XiScrollAxis> xiScrollAxes;
+    static bool isTouchpadDeviceInfo(const XIDeviceInfo& dev) {
+        for (int c = 0; c < dev.num_classes; ++c) {
+            if (!dev.classes[c]) continue;
+#ifdef XITouchClass
+            if (dev.classes[c]->type == XITouchClass) {
+                const auto* tc = reinterpret_cast<const XITouchClassInfo*>(dev.classes[c]);
+                if (tc->mode == XIDependentTouch) return true;
+            }
+#endif
+        }
+        if (!dev.name) return false;
+        std::string lower(dev.name);
+        for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        for (const char* kw : {"touchpad", "trackpad", "glidepoint", "synaptics", "apple mtp", "bcm5974", "elan", "alps"}) {
+            if (lower.find(kw) != std::string::npos) return true;
+        }
+        return false;
+    }
+    void refreshXiScrollAxes(int deviceId = XIAllDevices) {
+        if (deviceId == XIAllDevices || deviceId == XIAllMasterDevices) {
+            xiScrollAxes.clear();
+            deviceId = XIAllDevices;
+        } else {
+            for (auto it = xiScrollAxes.begin(); it != xiScrollAxes.end();) {
+                if (it->first.first == deviceId) it = xiScrollAxes.erase(it);
+                else ++it;
+            }
+        }
+        int count = 0;
+        XIDeviceInfo* info = XIQueryDevice(dpy, deviceId, &count);
+        if (!info) return;
+        for (int i = 0; i < count; ++i) {
+            const auto& dev = info[i];
+            const bool touchpad = isTouchpadDeviceInfo(dev);
+            for (int c = 0; c < dev.num_classes; ++c) {
+                if (!dev.classes[c] || dev.classes[c]->type != XIScrollClass) continue;
+                const auto* sc = reinterpret_cast<const XIScrollClassInfo*>(dev.classes[c]);
+                if (std::abs(sc->increment) < 1e-6) continue;
+                xiScrollAxes[{dev.deviceid, sc->number}] = {sc->scroll_type, sc->increment, touchpad, false, 0.0};
+            }
+        }
+        XIFreeDeviceInfo(info);
+    }
+    void resetXiScrollBaselines(int deviceId = -1) {
+        for (auto& [key, axis] : xiScrollAxes) {
+            if (deviceId < 0 || key.first == deviceId) axis.hasLast = false;
+        }
+    }
+    void handleXiMotion(const XIDeviceEvent& de) {
+        if (sheet || !running) return;
+        if (xiScrollAxes.empty()) refreshXiScrollAxes(XIAllDevices);
+        double dxSteps = 0.0, dySteps = 0.0;
+        bool sawScroll = false;
+        bool fromTouchpad = false;
+        bool fractional = false;
+        int vpos = 0;
+        const int maskBits = de.valuators.mask_len * 8;
+        for (int v = 0; v < maskBits; ++v) {
+            if (!XIMaskIsSet(de.valuators.mask, v)) continue;
+            const double val = de.valuators.values[vpos++];
+            auto itSrc = xiScrollAxes.find({de.sourceid, v});
+            auto itDev = xiScrollAxes.find({de.deviceid, v});
+            auto it = (itSrc != xiScrollAxes.end()) ? itSrc : itDev;
+            if (it == xiScrollAxes.end()) continue;
+            // Keep slave & master baselines synchronized so device handoff never jumps.
+            if (itSrc != xiScrollAxes.end() && itDev != xiScrollAxes.end() && itSrc != itDev) {
+                itDev->second.lastValue = val;
+                itDev->second.hasLast = true;
+            }
+            auto& axis = it->second;
+            if (!axis.hasLast) {
+                axis.lastValue = val;
+                axis.hasLast = true;
+                continue;
+            }
+            const double delta = val - axis.lastValue;
+            axis.lastValue = val;
+            if (std::abs(delta) < 1e-6 || std::abs(delta) > 500.0 * std::abs(axis.increment)) continue;
+            const double steps = delta / axis.increment;
+            if (std::abs(steps - std::round(steps)) > 1e-3) fractional = true;
+            if (axis.isTouchpad) fromTouchpad = true;
+            if (axis.scrollType == XIScrollTypeHorizontal) dxSteps += -steps;
+            else if (axis.scrollType == XIScrollTypeVertical) dySteps += -steps;
+            sawScroll = true;
+        }
+        if (!sawScroll || (std::abs(dxSteps) < 1e-4 && std::abs(dySteps) < 1e-4)) return;
+        lastXiScrollXTime = de.time;
+        const int cx = int(std::lround(de.event_x)) - padL;
+        const int cy = int(std::lround(de.event_y)) - padT;
+        const int mods = de.mods.effective;
+        emitScrollSteps(cx, cy, float(dxSteps), float(dySteps), fromTouchpad, fractional,
+                        (mods & ControlMask) != 0, (mods & ShiftMask) != 0, (mods & Mod1Mask) != 0,
+                        de.time);
+    }
+#endif
     std::chrono::steady_clock::time_point lastFrame = std::chrono::steady_clock::now();
     AppMenuBarView menuBarView;
     uint64_t menuBarRevision = 0;
@@ -295,9 +517,20 @@ struct LinuxWindow {
         float startAlpha = 1.0f;
         float targetAlpha = 1.0f;
     } alphaAnim;
+    bool composited = false;
     bool fullscreen = false;
+    bool maximized = false;
+    int padL = 0, padR = 0, padT = 0, padB = 0;
+    int winRootX = 0, winRootY = 0;
+    int dispW = 0, dispH = 0;
+    LinuxDesktopWallpaper* wallpaper = nullptr;
+    uint64_t wallpaperRev = 0;
+    bool forceFramePresent = true;
     Atom aNetWmState = None;
     Atom aNetWmStateFullscreen = None;
+    Atom aNetWmStateMaxHorz = None;
+    Atom aNetWmStateMaxVert = None;
+    Atom aGtkFrameExtents = None;
     Atom aXdndAware = None, aXdndEnter = None, aXdndPosition = None, aXdndStatus = None;
     Atom aXdndLeave = None, aXdndDrop = None, aXdndFinished = None, aXdndSelection = None;
     Atom aXdndActionCopy = None, aUriList = None, aUtf8String = None, aXdndProp = None;
@@ -308,11 +541,107 @@ struct LinuxWindow {
     bool xdndPendingDrop = false;
     DragData xdndData;
 
+    bool wantsShadowPadding() const {
+        return composited && app.windowConfig().hasShadow && !fullscreen && !maximized;
+    }
+
+    void computeShadowPadding(int& l, int& r, int& t, int& b) const {
+        if (wantsShadowPadding()) {
+            l = (int)std::lround(48.0f * scale);
+            r = (int)std::lround(48.0f * scale);
+            t = (int)std::lround(36.0f * scale);
+            b = (int)std::lround(60.0f * scale);
+        } else {
+            l = r = t = b = 0;
+        }
+    }
+
+    void refreshRootPosition() {
+        if (!dpy || !win) return;
+        int rx = 0, ry = 0;
+        Window child = 0;
+        if (XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child)) {
+            winRootX = rx;
+            winRootY = ry;
+        }
+        dispW = DisplayWidth(dpy, screen);
+        dispH = DisplayHeight(dpy, screen);
+    }
+
+    void syncDesktopBackdropRect() {
+        if (!renderer || dispW <= 0 || dispH <= 0) return;
+        const float cx = float(winRootX + padL);
+        const float cy = float(winRootY + padT);
+        renderer->setDesktopBackdropRect({cx / float(dispW), cy / float(dispH),
+                                          float(winW) / float(dispW), float(winH) / float(dispH)});
+    }
+
+    void syncVisualAndBackdrop() {
+        if (!renderer) return;
+        MetalRenderer::WindowFrameVisual vis{};
+        vis.padLeftPx = padL;
+        vis.padRightPx = padR;
+        vis.padTopPx = padT;
+        vis.padBottomPx = padB;
+        vis.cornerRadiusPt = (fullscreen || maximized) ? 0.0f : app.windowConfig().cornerRadius;
+        vis.hasShadow = wantsShadowPadding();
+        vis.windowActive = focused;
+        vis.darkMode = (drawList.backdrop.darkMode != 0u);
+        renderer->setWindowFrameVisual(vis);
+
+        if (wallpaper && wallpaperRev != wallpaper->revision()) {
+            wallpaperRev = wallpaper->revision();
+            const int dw = dispW > 0 ? dispW : DisplayWidth(dpy, screen);
+            const int dh = dispH > 0 ? dispH : DisplayHeight(dpy, screen);
+            Vec4 uvRect{
+                dw > 0 ? float(winRootX + padL) / float(dw) : 0.0f,
+                dh > 0 ? float(winRootY + padT) / float(dh) : 0.0f,
+                dw > 0 ? float(winW) / float(dw) : 1.0f,
+                dh > 0 ? float(winH) / float(dh) : 1.0f
+            };
+            renderer->setDesktopBackdrop(wallpaper->image(), uvRect);
+        } else {
+            syncDesktopBackdropRect();
+        }
+    }
+
     void updateWindowCorners() {
+        if (!dpy || !win) return;
+        if (aGtkFrameExtents != None) {
+            unsigned long extents[4] = {
+                static_cast<unsigned long>(padL),
+                static_cast<unsigned long>(padR),
+                static_cast<unsigned long>(padT),
+                static_cast<unsigned long>(padB)
+            };
+            XChangeProperty(dpy, win, aGtkFrameExtents, XA_CARDINAL, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(extents), 4);
+        }
 #ifdef LG_USE_XSHAPE
         int eventBase = 0, errorBase = 0;
         if (!XShapeQueryExtension(dpy, &eventBase, &errorBase)) return;
-        const int radius = fullscreen ? 0 : std::clamp(
+        if (composited) {
+            // Smooth antialiased rounded corners and drop shadows are rendered in ARGB32 by the GPU.
+            XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, None, ShapeSet);
+            if (padL > 0 || padR > 0 || padT > 0 || padB > 0) {
+                const int grip = app.windowConfig().resizable ? std::max(6, (int)std::lround(7.0f * scale)) : 0;
+                const int totalW = winW + padL + padR;
+                const int totalH = winH + padT + padB;
+                const int ix0 = std::max(0, padL - grip);
+                const int iy0 = std::max(0, padT - grip);
+                const int ix1 = std::min(totalW, padL + winW + grip);
+                const int iy1 = std::min(totalH, padT + winH + grip);
+                XRectangle r{short(ix0), short(iy0),
+                             static_cast<unsigned short>(std::max(1, ix1 - ix0)),
+                             static_cast<unsigned short>(std::max(1, iy1 - iy0))};
+                XShapeCombineRectangles(dpy, win, ShapeInput, 0, 0, &r, 1, ShapeSet, YXBanded);
+            } else {
+                XShapeCombineMask(dpy, win, ShapeInput, 0, 0, None, ShapeSet);
+            }
+            return;
+        }
+        XShapeCombineMask(dpy, win, ShapeInput, 0, 0, None, ShapeSet);
+        const int radius = (fullscreen || maximized) ? 0 : std::clamp(
             int(std::lround(app.windowConfig().cornerRadius * scale)), 0, std::min(winW, winH) / 2);
         if (radius == 0) {
             XShapeCombineMask(dpy, win, ShapeBounding, 0, 0, None, ShapeSet);
@@ -335,6 +664,35 @@ struct LinuxWindow {
 #endif
     }
 
+    void refreshShadowPaddingForState() {
+        int nl = 0, nr = 0, nt = 0, nb = 0;
+        computeShadowPadding(nl, nr, nt, nb);
+        if (nl == padL && nr == padR && nt == padT && nb == padB) {
+            updateWindowCorners();
+            return;
+        }
+        padL = nl; padR = nr; padT = nt; padB = nb;
+        XWindowAttributes attr{};
+        if (XGetWindowAttributes(dpy, win, &attr) && attr.width > 0 && attr.height > 0) {
+            int newW = std::max(2, attr.width - padL - padR);
+            int newH = std::max(2, attr.height - padT - padB);
+            if (newW != winW || newH != winH) {
+                winW = newW;
+                winH = newH;
+                app.setViewport((float)winW / scale, (float)winH / scale);
+                if (renderer) renderer->resize(winW, winH, scale);
+            }
+        }
+        const auto& wc = app.windowConfig();
+        applySizeHints(wc.resizable ? (int)std::round(wc.minWidth * scale) : winW,
+                       wc.resizable ? (int)std::round(wc.minHeight * scale) : winH,
+                       winW, winH);
+        updateWindowCorners();
+        refreshRootPosition();
+        syncDesktopBackdropRect();
+        forceFramePresent = true;
+    }
+
     bool setWindowFullscreen(bool enable) {
         if (!running || !dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return false;
         XEvent ev{};
@@ -351,31 +709,38 @@ struct LinuxWindow {
         XFlush(dpy);
         if (fullscreen != enable) {
             fullscreen = enable;
-            updateWindowCorners();
+            refreshShadowPaddingForState();
             detail::WindowAccess::updateFullscreen(app, fullscreen);
         }
         return true;
     }
 
-    void syncFullscreenFromProperty() {
-        if (!dpy || !win || aNetWmState == None || aNetWmStateFullscreen == None) return;
+    void syncWindowStateFromProperty() {
+        if (!dpy || !win || aNetWmState == None) return;
         Atom actualType = None;
         int actualFormat = 0;
         unsigned long nitems = 0, bytesAfter = 0;
         unsigned char* prop = nullptr;
         bool isFs = false;
+        bool maxH = false, maxV = false;
         if (XGetWindowProperty(dpy, win, aNetWmState, 0, 1024, False, XA_ATOM,
                                &actualType, &actualFormat, &nitems, &bytesAfter, &prop) == Success && prop) {
             auto* atoms = reinterpret_cast<Atom*>(prop);
             for (unsigned long i = 0; i < nitems; ++i) {
-                if (atoms[i] == aNetWmStateFullscreen) { isFs = true; break; }
+                if (atoms[i] == aNetWmStateFullscreen) isFs = true;
+                if (atoms[i] == aNetWmStateMaxHorz) maxH = true;
+                if (atoms[i] == aNetWmStateMaxVert) maxV = true;
             }
             XFree(prop);
         }
-        if (fullscreen != isFs) {
+        const bool isMax = maxH && maxV;
+        const bool fsChanged = (fullscreen != isFs);
+        const bool maxChanged = (maximized != isMax);
+        if (fsChanged || maxChanged) {
             fullscreen = isFs;
-            updateWindowCorners();
-            detail::WindowAccess::updateFullscreen(app, fullscreen);
+            maximized = isMax;
+            refreshShadowPaddingForState();
+            if (fsChanged) detail::WindowAccess::updateFullscreen(app, fullscreen);
         }
     }
 
@@ -475,11 +840,8 @@ struct LinuxWindow {
 
     float computePopupRoom() const {
         if (!dpy || !win || scale <= 0.0f) return 0.0f;
-        int rx = 0, ry = 0;
-        Window child = 0;
-        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
-        int dispW = DisplayWidth(dpy, screen);
-        return std::max(0.0f, float(dispW - (rx + winW)) / scale);
+        const int dw = dispW > 0 ? dispW : DisplayWidth(dpy, screen);
+        return std::max(0.0f, float(dw - (winRootX + padL + winW)) / scale);
     }
 
     void destroyPopupWindow() {
@@ -496,27 +858,26 @@ struct LinuxWindow {
         popupIgnoresMouse = false;
     }
 
-    void syncPopupAfterRender() {
+    bool syncPopupAfterRender(bool forceRender = false) {
         const Rect b = popupList.popupFrame;
         const bool ownerActive = running && (focused || trackedButton != 0);
         if (b.w <= 0.0f || b.h <= 0.0f || !ownerActive || !fbc_ || !renderer || !glCtx) {
             if (popupWin && popupMapped) {
                 XUnmapWindow(dpy, popupWin);
                 popupMapped = false;
+                if (renderer) renderer->invalidatePopupFrame();
                 XFlush(dpy);
             }
-            return;
+            return false;
         }
-        int rx = 0, ry = 0;
-        Window child = 0;
-        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
-        int sx = rx + (int)std::round(b.x * scale);
-        int sy = ry + (int)std::round(b.y * scale);
-        int pw = std::max(2, (int)std::round(b.w * scale));
-        int ph = std::max(2, (int)std::round(b.h * scale));
+        const int sx = winRootX + padL + (int)std::round(b.x * scale);
+        const int sy = winRootY + padT + (int)std::round(b.y * scale);
+        const int pw = std::max(2, (int)std::round(b.w * scale));
+        const int ph = std::max(2, (int)std::round(b.h * scale));
+        bool newlyCreatedOrMoved = false;
         if (!popupWin) {
             XVisualInfo* vi = glXGetVisualFromFBConfig(dpy, fbc_);
-            if (!vi) return;
+            if (!vi) return false;
             XSetWindowAttributes swa{};
             swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
             swa.border_pixel = 0;
@@ -530,7 +891,7 @@ struct LinuxWindow {
                                      &swa);
             XFree(vi);
             popupColormap = swa.colormap;
-            if (!popupWin) return;
+            if (!popupWin) return false;
             if (XWMHints* hints = XAllocWMHints()) {
                 hints->flags = InputHint;
                 hints->input = False;
@@ -546,6 +907,12 @@ struct LinuxWindow {
             popupIgnoresMouse = popupList.popupIgnoresMouse;
             setX11PopupPointerTransparent(dpy, popupWin, popupIgnoresMouse);
             popupX = sx; popupY = sy; popupW = pw; popupH = ph;
+            newlyCreatedOrMoved = true;
+            if (glXMakeCurrent(dpy, popupWin, glCtx)) {
+                // Disable per-popup vsync so dual-window swaps never halve refresh rate.
+                setGlxSwapInterval(dpy, popupWin, 0);
+                glXMakeCurrent(dpy, win, glCtx);
+            }
         } else {
             if (popupIgnoresMouse != popupList.popupIgnoresMouse) {
                 popupIgnoresMouse = popupList.popupIgnoresMouse;
@@ -554,19 +921,28 @@ struct LinuxWindow {
             if (sx != popupX || sy != popupY || pw != popupW || ph != popupH) {
                 XMoveResizeWindow(dpy, popupWin, sx, sy, (unsigned int)pw, (unsigned int)ph);
                 popupX = sx; popupY = sy; popupW = pw; popupH = ph;
+                newlyCreatedOrMoved = true;
             }
         }
         if (!popupMapped) {
             XMapRaised(dpy, popupWin);
             popupMapped = true;
-        } else {
-            XRaiseWindow(dpy, popupWin);
+            newlyCreatedOrMoved = true;
         }
+        if (newlyCreatedOrMoved || forceRender) {
+            renderer->invalidatePopupFrame();
+        } else if (renderer->canReusePopupFrame(popupList)) {
+            return false;
+        }
+        bool presented = false;
         if (glXMakeCurrent(dpy, popupWin, glCtx)) {
-            renderer->renderPopup((void*)1, popupList);
-            glXSwapBuffers(dpy, popupWin);
+            if (renderer->renderPopupIfChanged((void*)1, popupList)) {
+                glXSwapBuffers(dpy, popupWin);
+                presented = true;
+            }
             glXMakeCurrent(dpy, win, glCtx);
         }
+        return presented;
     }
 
     void handlePopupEvent(XEvent& ev) {
@@ -575,7 +951,7 @@ struct LinuxWindow {
         Window child = 0;
         auto toOwner = [&](int px, int py) -> Vec2 {
             XTranslateCoordinates(dpy, popupWin, win, px, py, &ox, &oy, &child);
-            return {float(ox) / scale, float(oy) / scale};
+            return {float(ox - padL) / scale, float(oy - padT) / scale};
         };
         auto fillMods = [](InputEvent& ie, unsigned int st) {
             ie.shift = (st & ShiftMask) != 0;
@@ -626,16 +1002,18 @@ struct LinuxWindow {
     void applySizeHints(int minW, int minH, int maxW, int maxH) {
         if (XSizeHints* sh = XAllocSizeHints()) {
             const auto& wc = app.windowConfig();
+            const int extraW = padL + padR;
+            const int extraH = padT + padB;
             if (wc.resizable) {
                 sh->flags = PMinSize;
-                sh->min_width  = std::min(minW, (int)std::round(wc.minWidth * scale));
-                sh->min_height = std::min(minH, (int)std::round(wc.minHeight * scale));
+                sh->min_width  = std::min(minW, (int)std::round(wc.minWidth * scale)) + extraW;
+                sh->min_height = std::min(minH, (int)std::round(wc.minHeight * scale)) + extraH;
             } else {
                 sh->flags = PMinSize | PMaxSize;
-                sh->min_width  = std::max(1, minW);
-                sh->min_height = std::max(1, minH);
-                sh->max_width  = std::max(sh->min_width, maxW);
-                sh->max_height = std::max(sh->min_height, maxH);
+                sh->min_width  = std::max(1, minW) + extraW;
+                sh->min_height = std::max(1, minH) + extraH;
+                sh->max_width  = std::max(sh->min_width, maxW + extraW);
+                sh->max_height = std::max(sh->min_height, maxH + extraH);
             }
             XSetWMNormalHints(dpy, win, sh);
             XFree(sh);
@@ -678,16 +1056,20 @@ struct LinuxWindow {
         w = std::max(1, w);
         h = std::max(1, h);
         applySizeHints(hintMinW, hintMinH, hintMaxW, hintMaxH);
+        const unsigned int xW = static_cast<unsigned int>(w + padL + padR);
+        const unsigned int xH = static_cast<unsigned int>(h + padT + padB);
         if (preserveTopEdge) {
-            XResizeWindow(dpy, win, (unsigned int)w, (unsigned int)h);
+            XResizeWindow(dpy, win, xW, xH);
         } else {
-            int newY = anchorBottomY - h;
-            XMoveResizeWindow(dpy, win, anchorX, newY, (unsigned int)w, (unsigned int)h);
+            int newY = anchorBottomY - h - padT;
+            XMoveResizeWindow(dpy, win, anchorX - padL, newY, xW, xH);
         }
         winW = w;
         winH = h;
+        updateWindowCorners();
         app.setViewport((float)winW / scale, (float)winH / scale);
         if (renderer) renderer->resize(winW, winH, scale);
+        syncDesktopBackdropRect();
         XFlush(dpy);
         return true;
     }
@@ -700,14 +1082,13 @@ struct LinuxWindow {
             resizeAnim.active = false;
             return true;
         }
-        int rx = 0, ry = 0;
-        Window child = 0;
-        XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rx, &ry, &child);
-        int bottomY = ry + winH;
+        refreshRootPosition();
+        int contentX = winRootX + padL;
+        int bottomY = winRootY + padT + winH;
         bool shouldAnimate = options.animated && !app.prefersReducedMotion();
         if (!shouldAnimate) {
             resizeAnim.active = false;
-            return applyGeometryNow(targetW, targetH, options.preserveTopEdge, rx, bottomY,
+            return applyGeometryNow(targetW, targetH, options.preserveTopEdge, contentX, bottomY,
                                     targetW, targetH, targetW, targetH);
         }
         resizeAnim.active = true;
@@ -718,7 +1099,7 @@ struct LinuxWindow {
         resizeAnim.targetW = (float)targetW;
         resizeAnim.targetH = (float)targetH;
         resizeAnim.preserveTopEdge = options.preserveTopEdge;
-        resizeAnim.anchorX = rx;
+        resizeAnim.anchorX = contentX;
         resizeAnim.anchorBottomY = bottomY;
         return true;
     }
@@ -747,7 +1128,8 @@ struct LinuxWindow {
     }
 
     LinuxWindow(Display* display, PlatformApp& target, std::shared_ptr<PlatformApp> child, Window parent)
-        : dpy(display), screen(DefaultScreen(display)), owner(parent), retained(std::move(child)), app(target) {}
+        : dpy(display), screen(DefaultScreen(display)), owner(parent), retained(std::move(child)), app(target),
+          scale(detectLinuxScale(display)) {}
 
 #ifdef XI_GesturePinchBegin
     double pinchScale = 1;
@@ -766,8 +1148,8 @@ struct LinuxWindow {
             e.contactCount = g.detail;
             e.contactSource = GestureContactSource::GestureParticipants;
         }
-        e.x = g.event_x/scale;
-        e.y = g.event_y/scale;
+        e.x = float(g.event_x - padL) / scale;
+        e.y = float(g.event_y - padT) / scale;
         e.dx = g.delta_x/scale;
         e.dy = g.delta_y/scale;
         if constexpr (pinch) {
@@ -786,8 +1168,15 @@ struct LinuxWindow {
         if (!vi) return false;
 
         const auto& wc = app.windowConfig();
+        dispW = DisplayWidth(dpy, vi->screen);
+        dispH = DisplayHeight(dpy, vi->screen);
+        composited = (vi->depth == 32) && isScreenComposited(dpy, vi->screen);
+        computeShadowPadding(padL, padR, padT, padB);
+
         winW = (int)std::round(wc.defaultWidth * scale);
         winH = (int)std::round(wc.defaultHeight * scale);
+        if (dispW > 0 && winW > dispW) winW = dispW;
+        if (dispH > 0 && winH > dispH) winH = dispH;
 
         XSetWindowAttributes swa{};
         swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
@@ -803,8 +1192,6 @@ struct LinuxWindow {
             int rx = 0, ry = 0, wx = 0, wy = 0;
             unsigned int mask = 0;
             if (XQueryPointer(dpy, RootWindow(dpy, vi->screen), &rr, &rc, &rx, &ry, &wx, &wy, &mask)) {
-                int dispW = DisplayWidth(dpy, vi->screen);
-                int dispH = DisplayHeight(dpy, vi->screen);
                 int pad = (int)std::round(12.0f * scale);
                 int barOff = (int)std::round(26.0f * scale);
                 int maxX = std::max(pad, dispW - pad - winW);
@@ -813,30 +1200,23 @@ struct LinuxWindow {
                 posY = std::clamp(ry - barOff, pad, maxY);
             }
         }
-        win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), posX, posY, (unsigned int)winW, (unsigned int)winH,
-                                   0, vi->depth, InputOutput, vi->visual,
-                                   CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
+        const unsigned int xWinW = static_cast<unsigned int>(winW + padL + padR);
+        const unsigned int xWinH = static_cast<unsigned int>(winH + padT + padB);
+        win = XCreateWindow(dpy, RootWindow(dpy, vi->screen), posX - padL, posY - padT, xWinW, xWinH,
+                            0, vi->depth, InputOutput, vi->visual,
+                            CWColormap | CWBorderPixel | CWBackPixel | CWEventMask, &swa);
         XFree(vi);
         colormap = swa.colormap;
         XStoreName(dpy, win, wc.title.c_str());
         setBorderlessHints(dpy, win);
-        updateWindowCorners();
-        if (XSizeHints* sh = XAllocSizeHints()) {
-            sh->flags = PMinSize | (wc.resizable ? 0 : PMaxSize);
-            sh->min_width  = wc.resizable ? (int)std::round(wc.minWidth * scale) : winW;
-            sh->min_height = wc.resizable ? (int)std::round(wc.minHeight * scale) : winH;
-            if (!wc.resizable) {
-                sh->max_width  = winW;
-                sh->max_height = winH;
-            }
-            XSetWMNormalHints(dpy, win, sh);
-            XFree(sh);
-        }
 
         aDel = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
         XSetWMProtocols(dpy, win, &aDel, 1);
         aNetWmState = XInternAtom(dpy, "_NET_WM_STATE", False);
         aNetWmStateFullscreen = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+        aNetWmStateMaxHorz = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+        aNetWmStateMaxVert = XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+        aGtkFrameExtents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
         aXdndAware = XInternAtom(dpy, "XdndAware", False);
         aXdndEnter = XInternAtom(dpy, "XdndEnter", False);
         aXdndPosition = XInternAtom(dpy, "XdndPosition", False);
@@ -853,6 +1233,11 @@ struct LinuxWindow {
         XChangeProperty(dpy, win, aXdndAware, XA_ATOM, 32, PropModeReplace,
                         reinterpret_cast<unsigned char*>(&xdndVersion), 1);
 
+        updateWindowCorners();
+        applySizeHints(wc.resizable ? (int)std::round(wc.minWidth * scale) : winW,
+                       wc.resizable ? (int)std::round(wc.minHeight * scale) : winH,
+                       winW, winH);
+
         if (owner) {
             XSetTransientForHint(dpy,win,owner);
             Atom state = XInternAtom(dpy,"_NET_WM_STATE",False);
@@ -864,9 +1249,14 @@ struct LinuxWindow {
         if (!glCtx) return false;
         XMapWindow(dpy,win);
         if (!glXMakeCurrent(dpy,win,glCtx)) return false;
+        setGlxSwapInterval(dpy, win, 1);
         renderer = std::make_unique<MetalRenderer>();
         if (!renderer->init((void*)1,scale)) return false;
         renderer->resize(winW,winH,scale);
+        winRootX = posX - padL;
+        winRootY = posY - padT;
+        refreshRootPosition();
+        syncDesktopBackdropRect();
         iBeam = XCreateFontCursor(dpy,XC_xterm);
         return true;
     }
@@ -912,15 +1302,21 @@ struct LinuxWindow {
     }
 
     void handle(XEvent& ev) {
-        if (ev.type == Expose || ev.type == MapNotify || ev.type == ConfigureNotify)
+        if (ev.type == Expose || ev.type == MapNotify || ev.type == ConfigureNotify) {
             needsRepaint = true;
+            if (ev.type == Expose || ev.type == MapNotify) forceFramePresent = true;
+            if (ev.type == MapNotify) {
+                refreshRootPosition();
+                syncDesktopBackdropRect();
+            }
+        }
         const auto& wc = app.windowConfig();
         if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == aDel) {
             if (!sheet) running = false;
             return;
         }
         if (ev.type == PropertyNotify && ev.xproperty.atom == aNetWmState) {
-            syncFullscreenFromProperty();
+            syncWindowStateFromProperty();
             return;
         }
         if (ev.type == ClientMessage && ev.xclient.message_type == aXdndEnter) {
@@ -960,6 +1356,8 @@ struct LinuxWindow {
             int rootY = static_cast<int>(ev.xclient.data.l[2] & 0xFFFF);
             Window child = 0;
             XTranslateCoordinates(dpy, RootWindow(dpy, screen), win, rootX, rootY, &xdndX, &xdndY, &child);
+            xdndX -= padL;
+            xdndY -= padT;
             DragEvent de{};
             de.x = (float)xdndX / scale;
             de.y = (float)xdndY / scale;
@@ -1035,21 +1433,28 @@ struct LinuxWindow {
             return;
         }
         if (ev.type == ConfigureNotify) {
-            if (ev.xconfigure.width != winW || ev.xconfigure.height != winH) {
-                winW = std::max(2, ev.xconfigure.width);
-                winH = std::max(2, ev.xconfigure.height);
+            refreshRootPosition();
+            const int newW = std::max(2, ev.xconfigure.width - padL - padR);
+            const int newH = std::max(2, ev.xconfigure.height - padT - padB);
+            if (newW != winW || newH != winH) {
+                winW = newW;
+                winH = newH;
                 app.setViewport((float)winW / scale, (float)winH / scale);
                 renderer->resize(winW, winH, scale);
                 updateWindowCorners();
             }
+            syncDesktopBackdropRect();
         } else if (ev.type == FocusIn || ev.type == FocusOut) {
             if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
                 ev.xfocus.detail == NotifyInferior) return;
             bool gained = ev.type == FocusIn;
             if (gained != focused) {
                 focused = gained;
+                needsRepaint = true;
                 if (!focused) {
                     altDownSolo = false;
+                    stopMomentum();
+                    finishWheelGesture(ScrollPhase::Cancelled);
                     menuBarView.input(InputEvent::signal(InputEvent::FocusLost), renderer.get());
                     cancelCapture();
                 }
@@ -1064,14 +1469,14 @@ struct LinuxWindow {
         } else if (ev.type == LeaveNotify && ev.xcrossing.mode == NotifyNormal) {
             InputEvent ie{};
             ie.type = InputEvent::PointerLeave;
-            ie.x = (float)ev.xcrossing.x / scale;
-            ie.y = (float)ev.xcrossing.y / scale;
+            ie.x = float(ev.xcrossing.x - padL) / scale;
+            ie.y = float(ev.xcrossing.y - padT) / scale;
             app.onInput(ie);
         } else if (ev.type == MotionNotify) {
             InputEvent ie{};
             ie.type = InputEvent::MouseMove;
-            ie.x = (float)ev.xmotion.x / scale;
-            ie.y = (float)ev.xmotion.y / scale;
+            ie.x = float(ev.xmotion.x - padL) / scale;
+            ie.y = float(ev.xmotion.y - padT) / scale;
             ie.shift = (ev.xmotion.state & ShiftMask) != 0;
             ie.ctrl  = (ev.xmotion.state & ControlMask) != 0;
             ie.alt   = (ev.xmotion.state & Mod1Mask) != 0;
@@ -1080,8 +1485,13 @@ struct LinuxWindow {
             if (menuBarView.input(ie, renderer.get())) return;
             app.onInput(ie);
         } else if (ev.type == ButtonPress) {
+            const int cx = ev.xbutton.x - padL;
+            const int cy = ev.xbutton.y - padT;
             // Some window managers forward a click before FocusIn. Keep
             // tab presses and context menus behind the same focus check.
+            if (ev.xbutton.button >= Button1 && ev.xbutton.button <= Button3) {
+                stopMomentum();
+            }
             if (!focused && ev.xbutton.button >= Button1 && ev.xbutton.button <= Button3) {
                 XWindowAttributes attrs{};
                 if (!XGetWindowAttributes(dpy, win, &attrs) || attrs.map_state != IsViewable) return;
@@ -1092,25 +1502,28 @@ struct LinuxWindow {
                 XGetInputFocus(dpy, &target, &revert);
                 if (target != win) return;
                 focused = true;
+                needsRepaint = true;
                 app.onInput(InputEvent::signal(InputEvent::FocusGained));
             }
             if (ev.xbutton.button >= Button4 && ev.xbutton.button <= 7) {
-                InputEvent ie{};
-                ie.type = InputEvent::Scroll;
-                ie.x = (float)ev.xbutton.x / scale;
-                ie.y = (float)ev.xbutton.y / scale;
-                ie.ctrl = (ev.xbutton.state & ControlMask) != 0;
-                ie.shift = (ev.xbutton.state & ShiftMask) != 0;
-                ie.alt = (ev.xbutton.state & Mod1Mask) != 0;
-                if (ev.xbutton.button >= 6) ie.dx = ev.xbutton.button == 6 ? 42.f : -42.f;
-                else ie.dy = ev.xbutton.button == Button4 ? 42.f : -42.f;
-                app.onInput(ie);
+                // Skip X11 wheel emulation when XI2 scroll valuators already delivered this event.
+                if (lastXiScrollXTime != 0 && (ev.xbutton.time - lastXiScrollXTime) <= 150) {
+                    return;
+                }
+                float dxSteps = 0.0f, dySteps = 0.0f;
+                if (ev.xbutton.button >= 6) dxSteps = ev.xbutton.button == 6 ? 1.0f : -1.0f;
+                else dySteps = ev.xbutton.button == Button4 ? 1.0f : -1.0f;
+                emitScrollSteps(cx, cy, dxSteps, dySteps, false, false,
+                                (ev.xbutton.state & ControlMask) != 0,
+                                (ev.xbutton.state & ShiftMask) != 0,
+                                (ev.xbutton.state & Mod1Mask) != 0,
+                                ev.xbutton.time);
             } else if (ev.xbutton.button == Button3 && trackedButton == 0) {
                 trackedButton = Button3;
                 InputEvent ie{};
                 ie.type = InputEvent::ContextMenu;
-                ie.x = (float)ev.xbutton.x / scale;
-                ie.y = (float)ev.xbutton.y / scale;
+                ie.x = float(cx) / scale;
+                ie.y = float(cy) / scale;
                 ie.shift = (ev.xbutton.state & ShiftMask) != 0;
                 ie.ctrl  = (ev.xbutton.state & ControlMask) != 0;
                 ie.alt   = (ev.xbutton.state & Mod1Mask) != 0;
@@ -1119,16 +1532,16 @@ struct LinuxWindow {
             } else if (ev.xbutton.button == Button2 && trackedButton == 0) {
                 trackedButton = Button2;
                 InputEvent ie = InputEvent::signal(InputEvent::MiddleMouseDown);
-                ie.x = (float)ev.xbutton.x / scale;
-                ie.y = (float)ev.xbutton.y / scale;
+                ie.x = float(cx) / scale;
+                ie.y = float(cy) / scale;
                 app.onInput(ie);
             } else if (ev.xbutton.button == Button1 && trackedButton == 0) {
-                float lx = (float)ev.xbutton.x / scale;
-                float ly = (float)ev.xbutton.y / scale;
+                float lx = float(cx) / scale;
+                float ly = float(cy) / scale;
                 int bw = std::max(5, (int)std::round(6.0f * scale));
-                bool L = ev.xbutton.x < bw, R = ev.xbutton.x >= winW - bw;
-                bool T = ev.xbutton.y < bw, B = ev.xbutton.y >= winH - bw;
-                if (wc.resizable && (L || R || T || B)) {
+                bool L = cx < bw, R = cx >= winW - bw;
+                bool T = cy < bw, B = cy >= winH - bw;
+                if (wc.resizable && !fullscreen && !maximized && (L || R || T || B)) {
                     int dir = 8;
                     if (T && L) dir = 0; else if (T && R) dir = 2;
                     else if (B && R) dir = 4; else if (B && L) dir = 6;
@@ -1137,19 +1550,20 @@ struct LinuxWindow {
                     sendNetWmMoveResize(dpy, win, ev.xbutton.x_root, ev.xbutton.y_root, dir);
                     return;
                 }
+                if (cx < 0 || cy < 0 || cx >= winW || cy >= winH) return;
                 if (wc.movableByTitlebar && app.isEmptyTitlebar(lx, ly)) {
                     sendNetWmMoveResize(dpy, win, ev.xbutton.x_root, ev.xbutton.y_root, 8);
                     return;
                 }
                 if (ev.xbutton.time - lastClickTime <= 400 &&
-                    std::abs(ev.xbutton.x - lastClickX) <= 6 && std::abs(ev.xbutton.y - lastClickY) <= 6) {
+                    std::abs(cx - lastClickX) <= 6 && std::abs(cy - lastClickY) <= 6) {
                     clickCount = std::min(3, clickCount + 1);
                 } else {
                     clickCount = 1;
                 }
                 lastClickTime = ev.xbutton.time;
-                lastClickX = ev.xbutton.x;
-                lastClickY = ev.xbutton.y;
+                lastClickX = cx;
+                lastClickY = cy;
 
                 InputEvent ie{};
                 trackedButton = Button1;
@@ -1172,8 +1586,8 @@ struct LinuxWindow {
             trackedButton = 0;
             InputEvent ie{};
             ie.type = ev.xbutton.button == Button2 ? InputEvent::MiddleMouseUp : InputEvent::MouseUp;
-            ie.x = (float)ev.xbutton.x / scale;
-            ie.y = (float)ev.xbutton.y / scale;
+            ie.x = float(ev.xbutton.x - padL) / scale;
+            ie.y = float(ev.xbutton.y - padT) / scale;
             app.onInput(ie);
         } else if (ev.type == KeyRelease) {
             KeySym ks = XkbKeycodeToKeysym(dpy, (::KeyCode)ev.xkey.keycode, 0, 0);
@@ -1186,6 +1600,7 @@ struct LinuxWindow {
                 }
             }
         } else if (ev.type == KeyPress) {
+            stopMomentum();
             char buf[32]{};
             KeySym ks = NoSymbol;
             int len = XLookupString(&ev.xkey, buf, sizeof(buf) - 1, &ks, nullptr);
@@ -1219,21 +1634,188 @@ struct LinuxWindow {
             }
         }
     }
-    void draw() {
+    struct DrawResult {
+        bool mainPresented = false;
+        bool popupPresented = false;
+    };
+
+    void ensureCurrent() {
+        if (glXGetCurrentDrawable() != win || glXGetCurrentContext() != glCtx) {
+            glXMakeCurrent(dpy, win, glCtx);
+        }
+    }
+
+    static constexpr unsigned long wheelIdleMilliseconds(InputEvent::Type type, bool isTouchpad) {
+        if (type != InputEvent::Scroll) return 160;
+        return isTouchpad ? 96 : 64;
+    }
+
+    void stopMomentum() {
+        if (!momentumActive) return;
+        momentumActive = false;
+        wheelVelX = wheelVelY = 0.0f;
+        auto end = lastWheelEvent;
+        end.phase = ScrollPhase::MomentumEnded;
+        end.dx = end.dy = end.magnification = 0.0f;
+        needsRepaint = true;
+        app.onInput(end);
+    }
+
+    void stepMomentum(float dt) {
+        if (!momentumActive) return;
+        const float clampedDt = std::clamp(dt, 1.0f / 240.0f, 1.0f / 20.0f);
+        constexpr float kDecayRate = 4.2f;
+        const float decay = std::exp(-kDecayRate * clampedDt);
+        const float scaleStep = (1.0f - decay) / kDecayRate;
+        const float dx = wheelVelX * scaleStep;
+        const float dy = wheelVelY * scaleStep;
+        wheelVelX *= decay;
+        wheelVelY *= decay;
+        if (std::hypot(wheelVelX, wheelVelY) < 12.0f) {
+            stopMomentum();
+            return;
+        }
+        auto ev = lastWheelEvent;
+        ev.phase = ScrollPhase::MomentumChanged;
+        ev.dx = dx;
+        ev.dy = dy;
+        needsRepaint = true;
+        app.onInput(ev);
+    }
+
+    void emitScrollSteps(int cx, int cy, float dxSteps, float dySteps,
+                         bool fromTouchpad, bool fractional,
+                         bool ctrl, bool shift, bool alt, unsigned long msgTime) {
+        const auto now = std::chrono::steady_clock::now();
+        if (momentumActive) stopMomentum();
+        const unsigned long gap = lastWheelXTime ? (msgTime - lastWheelXTime) : ~0UL;
+        if (wheelGesture && gap >= wheelIdleMilliseconds(lastWheelEvent.type, wheelTouchpad)) {
+            finishWheelGesture(ScrollPhase::Ended, false);
+        }
+        const bool continuing = wheelGesture;
+        const bool rapidStream = gap < 45;
+        lastWheelXTime = msgTime;
+
+        const bool isTouchpad = fromTouchpad || (continuing && wheelTouchpad);
+        InputEvent ie{};
+        ie.type = InputEvent::Scroll;
+        ie.x = float(cx) / scale;
+        ie.y = float(cy) / scale;
+        ie.ctrl = ctrl;
+        ie.shift = shift;
+        ie.alt = alt;
+        // Classify touchpads, fractional valuators, rapid continuous streams, and Ctrl+wheel zoom
+        // as precise; keep isolated notched mouse wheel detents discrete.
+        ie.precise = isTouchpad || fractional || continuing || rapidStream || (ctrl && std::abs(dySteps) > 1e-4f);
+        constexpr float kScrollStepPt = 40.0f;
+        ie.dx = ie.precise ? dxSteps * kScrollStepPt : dxSteps;
+        ie.dy = ie.precise ? dySteps * kScrollStepPt : dySteps;
+        if (ie.precise && ctrl && std::abs(dySteps) > 1e-4f) {
+            ie.type = InputEvent::Magnify;
+            ie.magnification = dySteps * 0.10f;
+            ie.dx = ie.dy = 0.0f;
+        }
+        needsRepaint = true;
+        if (!ie.precise) {
+            finishWheelGesture(ScrollPhase::Ended, false);
+            app.onInput(ie);
+            return;
+        }
+        // Physical touchpads on Linux (libinput/XWayland) only emit XI2 scroll motion while
+        // fingers are in contact and emit kinetic momentum separately via Momentum* phases.
+        // Non-touchpad continuous wheel streams (e.g. free-spinning mouse wheels) use inferredWheelPhase.
+        ie.inferredWheelPhase = (ie.type == InputEvent::Scroll && !isTouchpad);
+        if (wheelGesture && lastWheelEvent.type != ie.type) {
+            finishWheelGesture(ScrollPhase::Ended, false);
+        }
+        if (!wheelGesture) {
+            auto begin = ie;
+            begin.phase = ScrollPhase::Began;
+            begin.dx = begin.dy = begin.magnification = 0.0f;
+            wheelGesture = true;
+            wheelTouchpad = isTouchpad;
+            wheelVelX = wheelVelY = 0.0f;
+            wheelEventCount = 0;
+            lastScrollSteady = now;
+            app.onInput(begin);
+        } else if (ie.type == InputEvent::Scroll) {
+            wheelTouchpad = wheelTouchpad || fromTouchpad;
+            const float dtSec = std::chrono::duration<float>(now - lastScrollSteady).count();
+            if (dtSec > 0.0015f && dtSec < 0.10f) {
+                const float clamped = std::max(dtSec, 1.0f / 240.0f);
+                const float instVx = std::clamp(ie.dx / clamped, -4800.0f, 4800.0f);
+                const float instVy = std::clamp(ie.dy / clamped, -4800.0f, 4800.0f);
+                if (wheelEventCount <= 1) {
+                    wheelVelX = instVx;
+                    wheelVelY = instVy;
+                } else {
+                    wheelVelX = wheelVelX * 0.45f + instVx * 0.55f;
+                    wheelVelY = wheelVelY * 0.45f + instVy * 0.55f;
+                }
+            } else if (dtSec >= 0.10f) {
+                wheelVelX = wheelVelY = 0.0f;
+            }
+            lastScrollSteady = now;
+        }
+        ++wheelEventCount;
+        ie.phase = ScrollPhase::Changed;
+        lastWheelEvent = ie;
+        wheelDeadline = now + std::chrono::milliseconds(wheelIdleMilliseconds(ie.type, wheelTouchpad));
+        app.onInput(ie);
+    }
+
+    void finishWheelGesture(ScrollPhase phase = ScrollPhase::Ended, bool allowMomentum = true) {
+        if (!wheelGesture) return;
+        const bool wasTouchpad = wheelTouchpad;
+        wheelGesture = false;
+        wheelTouchpad = false;
+        const float speed = std::hypot(wheelVelX, wheelVelY);
+        auto end = lastWheelEvent;
+        end.phase = phase;
+        end.dx = end.dy = end.magnification = 0.0f;
+        needsRepaint = true;
+        app.onInput(end);
+        if (allowMomentum && wasTouchpad && phase == ScrollPhase::Ended &&
+            lastWheelEvent.type == InputEvent::Scroll && !lastWheelEvent.ctrl &&
+            wheelEventCount >= 3 && speed >= 200.0f) {
+            momentumActive = true;
+            auto mb = lastWheelEvent;
+            mb.phase = ScrollPhase::MomentumBegan;
+            mb.dx = mb.dy = mb.magnification = 0.0f;
+            needsRepaint = true;
+            app.onInput(mb);
+        } else {
+            wheelVelX = wheelVelY = 0.0f;
+        }
+        wheelEventCount = 0;
+    }
+
+    DrawResult draw() {
         detail::WindowAccess::FrameScope frameScope(&app);
-        glXMakeCurrent(dpy,win,glCtx);
+        ensureCurrent();
         auto now = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(now - lastFrame).count();
         lastFrame = now;
+        if (wheelGesture && now >= wheelDeadline) {
+            finishWheelGesture();
+        }
+        if (momentumActive) {
+            stepMomentum(dt);
+        }
         stepResizeAnimation(now);
         stepAlphaAnimation(now);
         syncMenuBar();
         menuBarView.tick(dt, app.prefersReducedMotion());
         detail::WindowAccess::updateApplicationMenuBarInset(app, menuBarView.visibleHeight());
-        if (!needsRepaint && !popupMapped && !menuBarView.hasMenus() &&
-            app.frameDelay() != 0 && !renderer->hasPendingCapture()) return;
+        const bool wallpaperDirty = wallpaper && (wallpaperRev != wallpaper->revision());
+        if (!needsRepaint && !forceFramePresent && !wallpaperDirty && !popupMapped &&
+            !menuBarView.hasMenus() && app.frameDelay() != 0 &&
+            renderer->canReuseFrame() && !renderer->hasPendingCapture()) {
+            return {};
+        }
         needsRepaint = false;
         app.tick(dt);
+        if (!running) return {};
         popupList.clear();
         drawList.popupTarget = &popupList;
         drawList.popupRoom = computePopupRoom();
@@ -1251,9 +1833,18 @@ struct LinuxWindow {
             if (textCursor) XDefineCursor(dpy,win,iBeam);
             else XUndefineCursor(dpy,win);
         }
-        renderer->render(drawList);
-        glXSwapBuffers(dpy, win);
-        syncPopupAfterRender();
+        syncVisualAndBackdrop();
+        if (forceFramePresent) {
+            forceFramePresent = false;
+            renderer->invalidateFrame();
+        }
+        DrawResult res{};
+        res.mainPresented = renderer->renderIfChanged(drawList);
+        if (res.mainPresented) {
+            glXSwapBuffers(dpy, win);
+        }
+        res.popupPresented = syncPopupAfterRender(false);
+        return res;
     }
     FrameSubmissionResult drawImmediate(FrameSubmissionOptions options, FrameSubmissionCompletion completion) {
         if (!running || !dpy || !win || !renderer || !glCtx) {
@@ -1305,6 +1896,7 @@ struct LinuxWindow {
             if (textCursor) XDefineCursor(dpy,win,iBeam);
             else XUndefineCursor(dpy,win);
         }
+        syncVisualAndBackdrop();
         bool rendered = renderer->renderImmediate(drawList, false, {});
         if (!rendered) {
             FrameSubmissionResult res{hidden ? FrameSubmissionStatus::WindowHidden : FrameSubmissionStatus::Failed,
@@ -1314,7 +1906,7 @@ struct LinuxWindow {
             return res;
         }
         glXSwapBuffers(dpy, win);
-        syncPopupAfterRender();
+        syncPopupAfterRender(true);
         if (options.waitForCompletion) {
             glFinish();
             XSync(dpy, False);
@@ -1578,10 +2170,11 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         }
     }
     XFree(fbcs);
-#ifdef XI_GesturePinchBegin
+#ifdef LG_USE_XINPUT2
     int xi = 0, baseEvent = 0, baseError = 0, major = 2, minor = 4;
-    bool gestures = XQueryExtension(dpy,"XInputExtension",&xi,&baseEvent,&baseError) &&
-                    XIQueryVersion(dpy,&major,&minor) == Success && (major>2 || (major==2 && minor>=4));
+    bool hasXi2 = XQueryExtension(dpy,"XInputExtension",&xi,&baseEvent,&baseError) &&
+                  XIQueryVersion(dpy,&major,&minor) == Success && (major>2 || (major==2 && minor>=2));
+    bool gestures = hasXi2 && (major>2 || (major==2 && minor>=4));
 #endif
     auto& cs = clipState();
     cs.dpy = dpy;
@@ -1592,6 +2185,10 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     cs.aProp      = XInternAtom(dpy, "LG_CLIP_DATA", False);
 
     LinuxDesktopSettings desktop;
+    LinuxDesktopWallpaper desktopWallpaper;
+    const int displayHz = detectDisplayRefreshHz(dpy, screen);
+    const auto framePeriod = std::chrono::nanoseconds(1'000'000'000LL / std::max(30, displayHz));
+    const int x11Fd = ConnectionNumber(dpy);
     std::map<Window,std::shared_ptr<PortalFileDialog>> dialogs;
     std::map<Window,std::shared_ptr<LinuxDeviceAuthRequest>> authRequests;
     std::map<Window,std::shared_ptr<LinuxPasswordVerifyRequest>> passwordRequests;
@@ -1602,6 +2199,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         auto previous = glXGetCurrentContext();
         auto drawable = glXGetCurrentDrawable();
         auto window = std::make_unique<LinuxWindow>(dpy,target,std::move(child),owner);
+        window->wallpaper = &desktopWallpaper;
         if (!window->init(fbc)) {
             window.reset();
             glXMakeCurrent(dpy,drawable,previous);
@@ -1613,13 +2211,27 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             w->globalMenu = std::make_unique<LinuxGlobalMenuExporter>(desktop.bus, dpy, w->win);
             w->syncMenuBar();
         }
+#ifdef LG_USE_XINPUT2
+        if (hasXi2) {
 #ifdef XI_GesturePinchBegin
-        if (gestures) {
-            unsigned char mask[XIMaskLen(XI_GestureSwipeEnd)]{};
-            for (int i : {XI_GestureSwipeBegin,XI_GestureSwipeUpdate,XI_GestureSwipeEnd,
-                          XI_GesturePinchBegin,XI_GesturePinchUpdate,XI_GesturePinchEnd}) XISetMask(mask,i);
+            constexpr int kMaxXiEvent = XI_GestureSwipeEnd;
+#else
+            constexpr int kMaxXiEvent = XI_Motion;
+#endif
+            unsigned char mask[XIMaskLen(kMaxXiEvent)]{};
+            XISetMask(mask, XI_Motion);
+            XISetMask(mask, XI_DeviceChanged);
+            XISetMask(mask, XI_Enter);
+            XISetMask(mask, XI_Leave);
+#ifdef XI_GesturePinchBegin
+            if (gestures) {
+                for (int i : {XI_GestureSwipeBegin,XI_GestureSwipeUpdate,XI_GestureSwipeEnd,
+                              XI_GesturePinchBegin,XI_GesturePinchUpdate,XI_GesturePinchEnd}) XISetMask(mask,i);
+            }
+#endif
             XIEventMask events{XIAllMasterDevices,int(sizeof mask),mask};
             XISelectEvents(dpy,w->win,&events,1);
+            w->refreshXiScrollAxes(XIAllDevices);
         }
 #endif
         windows.emplace(w->win,std::move(window));
@@ -1731,23 +2343,44 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
     float bgInterval = appHost.lifecycle.backgroundTickIntervalSeconds;
     if (!std::isfinite(bgInterval) || bgInterval < 0.01f) bgInterval = 0.01f;
     while (!appHost.quitRequested && (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
+        const auto loopStart = std::chrono::steady_clock::now();
         while (g_main_context_pending(nullptr)) g_main_context_iteration(nullptr,FALSE);
         auto preferences = desktop.preferences();
         while (XPending(dpy) > 0) {
             XEvent ev;
             XNextEvent(dpy,&ev);
-#ifdef XI_GesturePinchBegin
-            if (gestures && ev.type == GenericEvent && ev.xcookie.extension == xi &&
+#ifdef LG_USE_XINPUT2
+            if (hasXi2 && ev.type == GenericEvent && ev.xcookie.extension == xi &&
                 XGetEventData(dpy,&ev.xcookie)) {
-                auto dispatch = [&](const auto* gesture) {
-                    auto it = windows.find(gesture->event);
-                    if (it != windows.end()) it->second->gesture(*gesture);
-                };
                 int type = ev.xcookie.evtype;
-                if (type >= XI_GesturePinchBegin && type <= XI_GesturePinchEnd)
-                    dispatch(static_cast<XIGesturePinchEvent*>(ev.xcookie.data));
-                if (type >= XI_GestureSwipeBegin && type <= XI_GestureSwipeEnd)
-                    dispatch(static_cast<XIGestureSwipeEvent*>(ev.xcookie.data));
+                if (type == XI_Motion) {
+                    const auto* de = static_cast<XIDeviceEvent*>(ev.xcookie.data);
+                    auto it = windows.find(de->event);
+                    if (it != windows.end() && it->second->running) it->second->handleXiMotion(*de);
+                } else if (type == XI_DeviceChanged) {
+                    const auto* dce = static_cast<XIDeviceChangedEvent*>(ev.xcookie.data);
+                    for (auto& [wid, wp] : windows) {
+                        if (wp && wp->running) wp->refreshXiScrollAxes(dce->deviceid);
+                    }
+                } else if (type == XI_Enter || type == XI_Leave) {
+                    const auto* ee = static_cast<XIEnterEvent*>(ev.xcookie.data);
+                    auto it = windows.find(ee->event);
+                    if (it != windows.end() && it->second->running) {
+                        it->second->resetXiScrollBaselines(ee->sourceid);
+                        it->second->resetXiScrollBaselines(ee->deviceid);
+                    }
+                }
+#ifdef XI_GesturePinchBegin
+                else if (gestures && type >= XI_GesturePinchBegin && type <= XI_GesturePinchEnd) {
+                    const auto* g = static_cast<XIGesturePinchEvent*>(ev.xcookie.data);
+                    auto it = windows.find(g->event);
+                    if (it != windows.end()) it->second->gesture(*g);
+                } else if (gestures && type >= XI_GestureSwipeBegin && type <= XI_GestureSwipeEnd) {
+                    const auto* g = static_cast<XIGestureSwipeEvent*>(ev.xcookie.data);
+                    auto it = windows.find(g->event);
+                    if (it != windows.end()) it->second->gesture(*g);
+                }
+#endif
                 XFreeEventData(dpy,&ev.xcookie);
                 continue;
             }
@@ -1773,23 +2406,33 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 XSendEvent(dpy, sev.requestor, False, 0, reinterpret_cast<XEvent*>(&sev));
             } else if (auto it = windows.find(ev.xany.window); it != windows.end() && it->second->running) {
                 auto& w = *it->second;
-                glXMakeCurrent(dpy,w.win,w.glCtx);
+                w.ensureCurrent();
                 w.handle(ev);
             } else {
                 for (auto& [wid, wp] : windows) {
                     if (wp && wp->running && wp->popupWin && wp->popupWin == ev.xany.window) {
-                        glXMakeCurrent(dpy, wp->win, wp->glCtx);
+                        wp->ensureCurrent();
                         wp->handlePopupEvent(ev);
                         break;
                     }
                 }
             }
         }
+        bool anyMainPresented = false;
+        bool anyPopupPresented = false;
+        bool anyScrollActive = false;
         for (auto it = windows.begin(); it != windows.end();) {
             auto& w = *it->second;
             if (w.running) {
                 detail::WindowAccess::updatePreferences(w.app,preferences);
-                if (w.running) { w.draw(); ++it; continue; }
+                if (w.running) {
+                    auto dr = w.draw();
+                    anyMainPresented |= dr.mainPresented;
+                    anyPopupPresented |= dr.popupPresented;
+                    anyScrollActive |= (w.wheelGesture || w.momentumActive);
+                    ++it;
+                    continue;
+                }
             }
             if (w.sheet && windows.count(w.sheet)) windows.at(w.sheet)->running = false;
             if (w.owner && windows.count(w.owner)) {
@@ -1812,7 +2455,27 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
                 cb(dtBg);
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(windows.empty() ? 16 : 4));
+        // Smart event-driven pacing: never sleep when a vsync'd main window already paced the frame;
+        // when only an un-vsync'd popup animated, pace smoothly to display refresh while waking
+        // instantaneously on X11 input/gestures; when idle, sleep up to 8ms (or 16ms if no windows).
+        if (!anyMainPresented && XPending(dpy) == 0 && !g_main_context_pending(nullptr)) {
+            std::chrono::nanoseconds waitNs(0);
+            if (anyPopupPresented || anyScrollActive) {
+                const auto elapsed = std::chrono::steady_clock::now() - loopStart;
+                if (elapsed < framePeriod) waitNs = framePeriod - elapsed;
+            } else {
+                waitNs = std::chrono::milliseconds(windows.empty() ? 16 : 8);
+            }
+            if (waitNs > std::chrono::microseconds(250)) {
+                struct pollfd pfd{};
+                pfd.fd = x11Fd;
+                pfd.events = POLLIN;
+                struct timespec ts{};
+                ts.tv_sec = static_cast<time_t>(waitNs.count() / 1'000'000'000LL);
+                ts.tv_nsec = static_cast<long>(waitNs.count() % 1'000'000'000LL);
+                ppoll(&pfd, 1, &ts, nullptr);
+            }
+        }
     }
     if (!appHost.terminated) {
         appHost.terminated = true;

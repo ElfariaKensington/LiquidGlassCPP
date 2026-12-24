@@ -22,6 +22,11 @@ in vec2 vTexUV;
 in vec2 vPtUV;
 out vec4 fragColor;
 
+uniform sampler2D desktopBlurTex;
+uniform vec4 uDesktopRect; // screen-normalized [x0, y0, w, h] of window content
+uniform vec4 uDesktopCrop; // wallpaper cover-fit [cx0, cy0, cw, ch]
+uniform int  uHasDesktop;
+
 layout(std140) uniform BackdropUniforms {
     float viewportW;
     float viewportH;
@@ -33,11 +38,44 @@ layout(std140) uniform BackdropUniforms {
     float pad0;
 } u;
 
+vec3 sampleDesktopSoft(vec2 uv) {
+    vec2 d1 = vec2(0.035, 0.035);
+    vec2 d2 = vec2(0.075, 0.075);
+    vec3 c = texture(desktopBlurTex, clamp(uv, vec2(0.005), vec2(0.995))).rgb * 0.20;
+    c += (texture(desktopBlurTex, clamp(uv + vec2( d1.x, 0.0), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2(-d1.x, 0.0), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2(0.0,  d1.y), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2(0.0, -d1.y), vec2(0.005), vec2(0.995))).rgb) * 0.11;
+    c += (texture(desktopBlurTex, clamp(uv + vec2( d2.x,  d2.y), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2(-d2.x,  d2.y), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2( d2.x, -d2.y), vec2(0.005), vec2(0.995))).rgb
+        + texture(desktopBlurTex, clamp(uv + vec2(-d2.x, -d2.y), vec2(0.005), vec2(0.995))).rgb) * 0.09;
+    return c;
+}
+
 void main() {
     vec2 pt = vPtUV * vec2(u.viewportW, u.viewportH);
     bool dark = (u.darkMode != 0u);
 
     if (u.style == 4u) {
+        if (uHasDesktop != 0) {
+            vec2 screenUV = uDesktopRect.xy + vPtUV * uDesktopRect.zw;
+            vec2 imgUV = uDesktopCrop.xy + screenUV * uDesktopCrop.zw;
+            vec3 wp = sampleDesktopSoft(imgUV);
+            float luma = dot(wp, vec3(0.2126, 0.7152, 0.0722));
+            vec3 soft = clamp(mix(vec3(luma), wp, 0.62), 0.0, 1.0);
+            vec3 frosted;
+            if (dark) {
+                frosted = mix(soft * 0.42, vec3(0.118, 0.120, 0.128), 0.86);
+            } else {
+                // Neutral macOS UnderWindowBackground / Mica frost: ~85% clean light frost (#E7E7EB)
+                // with a subtle ~15% desaturated ambient desktop tint (no loud color cast).
+                vec3 lifted = mix(soft, vec3(0.92), 0.30);
+                frosted = mix(lifted, vec3(0.906, 0.908, 0.914), 0.85);
+            }
+            fragColor = vec4(clamp(frosted, 0.0, 1.0), 1.0);
+            return;
+        }
         vec3 blurFallback = dark ? vec3(0.110, 0.110, 0.118) : vec3(0.875, 0.875, 0.882);
         fragColor = vec4(blurFallback, 1.0);
         return;
@@ -647,7 +685,7 @@ void main() {
     float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     vec2 dispUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
 
-    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
+    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
     // With zero dispersion the three color channels have identical UVs.
@@ -662,7 +700,7 @@ void main() {
     vec3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
+        float bleedBlur = (cmd.blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
         outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (14.0 / viewport), bleedBlur);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
@@ -1080,4 +1118,104 @@ void main() {
         rgb = mix(rgb,vec3(tone,tone,tone),abs(imageViewport.w));
     }
     fragColor = vec4(rgb,color.a * imageTint.a * coverage);
+}
+
+
+// === SHADER: window_present_frag ===
+#version 330 core
+in vec2 vTexUV;
+in vec2 vPtUV;
+out vec4 fragColor;
+
+uniform sampler2D srcTex;
+
+layout(std140) uniform WindowPresentUniforms {
+    float winW;
+    float winH;
+    float contentX;
+    float contentY;
+    float contentW;
+    float contentH;
+    float cornerRadius;
+    float hasShadow;
+    float windowActive;
+    float darkMode;
+    float pad0;
+    float pad1;
+} wp;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    float rc = clamp(r, 0.0, min(b.x, b.y));
+    vec2 q = abs(p) - (b - vec2(rc));
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rc;
+}
+
+float erfcApprox(float x) {
+    // 0.5 * erfc(x / sqrt(2)) using accurate tanh approximation for Gaussian CDF
+    float z = clamp(x, -6.0, 6.0);
+    return 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
+}
+
+void main() {
+    vec2 pt = vPtUV * vec2(wp.winW, wp.winH);
+    vec2 halfExt = vec2(wp.contentW * 0.5, wp.contentH * 0.5);
+    vec2 center = vec2(wp.contentX + halfExt.x, wp.contentY + halfExt.y);
+    float r = wp.cornerRadius;
+
+    float d = sdRoundBox(pt - center, halfExt, r);
+    float aa = clamp(0.5 * fwidth(pt.x), 0.25, 0.55);
+
+    // Shadow outside the rounded window silhouette (matches macOS NSWindow / Win32 window shadow)
+    float shadowA = 0.0;
+    if (wp.hasShadow > 0.5 && d > -aa) {
+        bool isActive = wp.windowActive > 0.5;
+        bool isDark = wp.darkMode > 0.5;
+        float dCast = sdRoundBox(pt - center - vec2(0.0, isActive ? 11.0 : 8.0), halfExt, r);
+        float dContact = sdRoundBox(pt - center - vec2(0.0, 2.0), halfExt, r);
+        float castSigma = isActive ? 17.0 : 13.0;
+        float castFalloff = erfcApprox(dCast / castSigma);
+        float contactFalloff = erfcApprox(dContact / 2.5);
+        float castStrength = isActive ? (isDark ? 0.44 : 0.32) : (isDark ? 0.24 : 0.16);
+        float contactStrength = isActive ? (isDark ? 0.22 : 0.13) : (isDark ? 0.10 : 0.06);
+        // Keep the top edge light, matching overhead macOS window lighting, and smoothly
+        // taper to exact 0 before the outer X11 window border so no box edge can ever show.
+        float topAtten = smoothstep(-34.0, 12.0, pt.y - wp.contentY);
+        float borderDist = min(min(pt.x, wp.winW - pt.x), min(pt.y, wp.winH - pt.y));
+        float edgeFade = smoothstep(0.0, 5.0, borderDist);
+        shadowA = clamp((castStrength * castFalloff * mix(0.45, 1.0, topAtten)
+                       + contactStrength * contactFalloff) * edgeFade, 0.0, 0.68);
+    }
+
+    if (d > aa + 0.8) {
+        if (shadowA < 0.002) {
+            fragColor = vec4(0.0);
+            return;
+        }
+        // Premultiplied black drop shadow for X11/XWayland ARGB32 compositor
+        fragColor = vec4(0.0, 0.0, 0.0, shadowA);
+        return;
+    }
+
+    vec2 contentUV = vec2(
+        clamp((pt.x - wp.contentX) / max(wp.contentW, 1.0), 0.0, 1.0),
+        1.0 - clamp((pt.y - wp.contentY) / max(wp.contentH, 1.0), 0.0, 1.0)
+    );
+    vec3 srcRGB = clamp(texture(srcTex, contentUV).rgb, 0.0, 1.0);
+
+    // Subtle crisp macOS-style window perimeter hairline
+    if (wp.hasShadow > 0.5) {
+        bool dark = wp.darkMode > 0.5;
+        if (dark) {
+            float innerRim = smoothstep(-1.1, -0.35, d) * (1.0 - smoothstep(-0.35, 0.25, d));
+            srcRGB = mix(srcRGB, vec3(1.0), innerRim * (wp.windowActive > 0.5 ? 0.16 : 0.10));
+        } else {
+            float outerLine = smoothstep(-0.2, 0.2, d) * (1.0 - smoothstep(0.2, 0.75, d));
+            shadowA = clamp(shadowA + outerLine * (wp.windowActive > 0.5 ? 0.13 : 0.09), 0.0, 1.0);
+        }
+    }
+
+    float mask = smoothstep(aa, -aa, d);
+    float outA = mask + shadowA * (1.0 - mask);
+    vec3 outPremul = min(srcRGB * mask, vec3(outA));
+    fragColor = vec4(outPremul, outA);
 }
