@@ -129,8 +129,11 @@ struct OverlayPass {
     std::span<const ImageCall> images;
     size_t rectOffset = 0;
     GlassSlice slice{};
-    // GPU menuSurface 2 is reserved for a single rectangular popover.
-    bool usesPopoverBlur() const { return glass.size() == 1 && glass.front().menuSurface == 2u; }
+    bool usesPopoverBlur() const {
+        if (glass.size() == 1 && glass.front().menuSurface == 2u) return true;
+        return defaultMaterialStyle() == MaterialStyle::Vibrant &&
+            std::any_of(glass.begin(), glass.end(), [](const GlassCmdGPU& g) { return g.menuSurface != 0u; });
+    }
 };
 
 template<class Split>
@@ -154,7 +157,7 @@ std::vector<OverlayPass> overlayPasses(const DrawList& list, Split split) {
         if (layers.empty()) passes.emplace_back();
         size_t first = group.glass.empty() ? 0 : size_t(group.glass.data() - list.glassOverlay.data());
         for (auto& layer : layers) {
-            // Only a standalone, arrowless popover gets the tighter blur.
+            // Mark an isolated rectangular panel separately from menus and beaked popovers.
             const bool panel = group.priority == static_cast<uint8_t>(DrawList::OverlayLayer::Popover) &&
                                layer.size() == 1 && layer.front().menuSurface && layer.front().shapeCount == 1;
             if (panel) layer.front().menuSurface = 2u;

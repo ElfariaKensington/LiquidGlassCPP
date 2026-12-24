@@ -1,5 +1,6 @@
 #pragma once
 #include "math_types.hpp"
+#include "appearance.hpp"
 
 namespace lg {
 
@@ -34,7 +35,8 @@ struct GlassOpticalParams {
     Vec4  tintColor;          // Optional vibrant tintColor
 };
 
-inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, Vec4 tint = {0, 0, 0, 0}) {
+inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, Vec4 tint = {0, 0, 0, 0},
+                                          MaterialStyle style = defaultMaterialStyle()) {
     GlassOpticalParams p{};
     p.tintColor = tint;
     switch (variant) {
@@ -81,12 +83,31 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             break;
 
         case GlassVariant::Tinted:
-            p = makeGlassParams(GlassVariant::Regular, darkMode, tint);
+            p = makeGlassParams(GlassVariant::Regular, darkMode, tint, style);
             p.blurMix = 0.92f;
             if (p.tintColor.w < 0.01f) p.tintColor = Vec4::hex(darkMode ? 0x0A99FF : 0x0088FF, 0.80f);
             break;
 
         case GlassVariant::Menu:
+            if (style == MaterialStyle::Vibrant) {
+                p.refractionAmount   = 24.0f;
+                p.refractionHeight   = 11.5f;
+                p.blurMix            = 0.97f;
+                p.saturation         = darkMode ? 1.50f : 1.54f;
+                p.faceWhite          = darkMode ? 0.80f : 1.00f;
+                p.faceBlack          = darkMode ? 0.06f : 0.18f;
+                p.maxLuma            = darkMode ? 0.46f : 1.00f;
+                p.rimHighlightAmount = darkMode ? 0.50f : 0.70f;
+                p.rimSpreadRad       = 2.0943951f;
+                p.bleedAmount        = darkMode ? 0.30f : 0.26f;
+                p.dispersion         = 0.0f;
+                p.shadowOffsetY      = 8.0f;
+                p.shadowBlur         = 24.0f;
+                p.shadowAlpha        = darkMode ? 0.30f : 0.11f;
+                p.fillColor          = darkMode ? Vec4::rgba(0.13f, 0.14f, 0.17f, 0.18f)
+                                                : Vec4::rgba(1.00f, 1.00f, 1.00f, 0.20f);
+                break;
+            }
             // Calibrated 1:1 to macOS 27 Liquid Glass Menus:
             // Deep frosted blur, bright airy light-mode luminance floor, restrained saturation, delicate specular rim.
             p.refractionAmount   = 22.0f;

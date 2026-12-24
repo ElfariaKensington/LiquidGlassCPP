@@ -408,14 +408,11 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
     self.app->onInput(ie);
     return YES;
 }
-static void stripNonChordKeyEquivalents(NSMenu* menu);
 
 - (BOOL)performKeyEquivalent:(NSEvent*)ev {
     if (ev.type == NSEventTypeKeyDown) {
-        if (NSApp.mainMenu) stripNonChordKeyEquivalents(NSApp.mainMenu);
         const bool hasCmd = (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
-        const bool isCtrlTab = !hasCmd && ((ev.modifierFlags & NSEventModifierFlagControl) != 0) && ev.keyCode == 48;
-        if (!hasCmd && !isCtrlTab) return NO;
+        if (!hasCmd && !(ev.modifierFlags & NSEventModifierFlagControl)) return NO;
         if (NSApp.mainMenu && NSApp.mainMenu.numberOfItems > 0 &&
             [NSApp.mainMenu performKeyEquivalent:ev]) {
             return YES;
@@ -580,7 +577,7 @@ static NSDragOperation toNSDragOperation(uint32_t mask) {
     return op;
 }
 
-static lg::DragData extractMacDragData(NSPasteboard* pb) {
+static lg::DragData extractMacDragData(NSPasteboard* pb, const std::string& extraScheme) {
     lg::DragData data;
     if (!pb) return data;
     @autoreleasepool {
@@ -629,7 +626,8 @@ static lg::DragData extractMacDragData(NSPasteboard* pb) {
                 NSURL* parsed = trimmed.length > 0 ? [NSURL URLWithString:trimmed] : nil;
                 NSString* scheme = parsed.scheme.lowercaseString;
                 if (scheme && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
-                               [scheme isEqualToString:@"file"] || [scheme isEqualToString:@"safarium"])) {
+                               [scheme isEqualToString:@"file"] ||
+                               (!extraScheme.empty() && [scheme isEqualToString:[NSString stringWithUTF8String:extraScheme.c_str()]]))) {
                     if (parsed.absoluteString.UTF8String) {
                         data.url = parsed.absoluteString.UTF8String;
                         data.isLink = true;
@@ -657,7 +655,7 @@ static std::string materializeDroppedImageFile(NSPasteboard* pb) {
             }
         }
         if (!png.length) return {};
-        NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"safarium-drops"];
+        NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"liquidglass-drops"];
         [[NSFileManager defaultManager] createDirectoryAtPath:dir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -686,7 +684,7 @@ static std::string materializeDroppedImageFile(NSPasteboard* pb) {
 - (const lg::DragData&)dragDataForInfo:(id<NSDraggingInfo>)sender {
     NSInteger seq = sender.draggingSequenceNumber;
     if (_cachedDragSequence != seq) {
-        _cachedDragData = extractMacDragData(sender.draggingPasteboard);
+        _cachedDragData = extractMacDragData(sender.draggingPasteboard, self.app->windowConfig().macOSDropURLScheme);
         _cachedDragSequence = seq;
     }
     return _cachedDragData;
@@ -1086,6 +1084,10 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
     bool hasCustomMods = false;
     if (!item.shortcut.key.empty()) {
         keyEq = nsStringUtf8(item.shortcut.key);
+        if (item.shortcut.shift && keyEq.length == 1) {
+            unichar kc = [keyEq characterAtIndex:0];
+            if (kc >= 'a' && kc <= 'z') keyEq = [keyEq uppercaseString];
+        }
         hasCustomMods = true;
         if (item.shortcut.explicitModifiers) {
             if (item.shortcut.cmd || item.shortcut.primary) modMask |= NSEventModifierFlagCommand;
@@ -1162,32 +1164,7 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
     return nsItem;
 }
 
-static void stripNonChordKeyEquivalents(NSMenu* menu) {
-    if (!menu) return;
-    const SEL zoomFillSel = NSSelectorFromString(@"_zoomFill:");
-    const SEL zoomCenterSel = NSSelectorFromString(@"_zoomCenter:");
-    for (NSMenuItem* item in menu.itemArray) {
-        if (item.keyEquivalent.length > 0) {
-            const NSEventModifierFlags mask = item.keyEquivalentModifierMask;
-            const NSEventModifierFlags chordMods = mask & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
-            const bool usesFnWithoutCmd = ((mask & NSEventModifierFlagFunction) != 0) &&
-                                          ((mask & NSEventModifierFlagCommand) == 0);
-            const bool isAppKitTilingZoom = (item.action == zoomFillSel || item.action == zoomCenterSel);
-            if (!chordMods || usesFnWithoutCmd || isAppKitTilingZoom) {
-                unichar ch = [item.keyEquivalent characterAtIndex:0];
-                const bool isFunctionKey = (ch >= NSF1FunctionKey && ch <= NSF35FunctionKey);
-                if (!isFunctionKey || isAppKitTilingZoom) {
-                    item.keyEquivalent = @"";
-                    item.keyEquivalentModifierMask = 0;
-                }
-            }
-        }
-        if (item.submenu) stripNonChordKeyEquivalents(item.submenu);
-    }
-}
-
 - (void)validateItemsInMenu:(NSMenu*)menu {
-    stripNonChordKeyEquivalents(menu);
     for (NSMenuItem* nsItem in menu.itemArray) {
         if (nsItem.isSeparatorItem) continue;
         LGMenuItemBox* box = [nsItem.representedObject isKindOfClass:[LGMenuItemBox class]]
@@ -1288,25 +1265,10 @@ static void wakeAllMacHostDisplays();
         if (top.role == lg::MenuBarRole::WindowsMenu) windowsMenu = sub;
         if (top.role == lg::MenuBarRole::HelpMenu) helpMenu = sub;
     }
-    [[NSUserDefaults standardUserDefaults] registerDefaults:@{
-        @"NSFullScreenMenuItemEverywhere": @NO,
-        @"NSDisabledDictationMenuItem": @YES,
-        @"NSDisabledCharacterPaletteMenuItem": @YES,
-    }];
     NSApplication* app = [NSApplication sharedApplication];
     app.mainMenu = mainMenu;
     if (windowsMenu) app.windowsMenu = windowsMenu;
     if (helpMenu) app.helpMenu = helpMenu;
-    stripNonChordKeyEquivalents(mainMenu);
-    static dispatch_once_t keyWinStripOnce;
-    dispatch_once(&keyWinStripOnce, ^{
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidBecomeKeyNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification*) {
-            if (NSApp.mainMenu) stripNonChordKeyEquivalents(NSApp.mainMenu);
-        }];
-    });
 }
 
 - (void)clearMenuBar {

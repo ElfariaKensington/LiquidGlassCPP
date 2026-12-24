@@ -11,9 +11,6 @@
 #include <GL/glx.h>
 
 #include <ft2build.h>
-#ifdef LG_EMBED_SAFARIUM_FONTS
-#include "safarium_ui_fonts.hpp"
-#endif
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
 
@@ -173,7 +170,6 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
     return map;
 }
 
-#ifndef LG_EMBED_SAFARIUM_FONTS
 std::string findFontPath(int fcWeight) {
     FcPattern* pat = FcPatternCreate();
     FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
@@ -193,7 +189,6 @@ std::string findFontPath(int fcWeight) {
     FcPatternDestroy(pat);
     return path;
 }
-#endif
 
 std::vector<uint32_t> decodeUTF8(const std::string& s) {
     std::vector<uint32_t> cps;
@@ -921,24 +916,23 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     if (FT_Init_FreeType(&impl_->ftLib) == 0) {
-#ifdef LG_EMBED_SAFARIUM_FONTS
-        using namespace embedded_font;
-        const std::span<const unsigned char> fonts[] = {
-            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
-        };
-        for (int i = 0; i < 5; ++i) {
-            auto* face = i < 4 ? &impl_->ftFaces[i] : &impl_->symbolFace;
-            if (FT_New_Memory_Face(impl_->ftLib, fonts[i].data(), FT_Long(fonts[i].size()), 0, face) != 0)
+        if (const auto* fonts = embeddedFonts()) {
+            for (size_t i = 0; i < fonts->weights.size(); ++i) {
+                auto data = fonts->weights[i];
+                if (FT_New_Memory_Face(impl_->ftLib, data.data(), FT_Long(data.size()), 0, &impl_->ftFaces[i]) != 0)
+                    return false;
+            }
+            auto symbols = fonts->symbols;
+            if (FT_New_Memory_Face(impl_->ftLib, symbols.data(), FT_Long(symbols.size()), 0, &impl_->symbolFace) != 0)
                 return false;
+        } else {
+            FcInit();
+            const int weights[4] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_DEMIBOLD, FC_WEIGHT_BOLD};
+            for (int i = 0; i < 4; ++i) {
+                std::string fp = findFontPath(weights[i]);
+                if (!fp.empty()) FT_New_Face(impl_->ftLib, fp.c_str(), 0, &impl_->ftFaces[i]);
+            }
         }
-#else
-        FcInit();
-        const int weights[4] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_DEMIBOLD, FC_WEIGHT_BOLD};
-        for (int i = 0; i < 4; ++i) {
-            std::string fp = findFontPath(weights[i]);
-            if (!fp.empty()) FT_New_Face(impl_->ftLib, fp.c_str(), 0, &impl_->ftFaces[i]);
-        }
-#endif
     }
 
     return true;

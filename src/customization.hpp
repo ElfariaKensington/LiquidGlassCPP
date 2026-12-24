@@ -386,6 +386,7 @@ struct WindowConfig {
     bool openAtCursor = false; // Place new window titlebar at cursor (clamped to screen) instead of centering.
     bool macOSNativeWindowButtons = false; // AppKit owns the titlebar buttons and window management menu.
     bool showsApplicationMenuBar = true;
+    std::string macOSDropURLScheme; // Optional lowercase scheme for plain-text URL drops.
 };
 
 struct SearchBarConfig {

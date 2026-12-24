@@ -103,8 +103,11 @@ fragment float4 popup_source_frag(FullscreenOut in [[stage_in]],
                                   constant float4& crop [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float4 front = popup.read(uint2(in.pos.xy));
-    float3 back = parent.sample(s, crop.xy + in.uv * crop.zw).rgb;
-    return float4(front.rgb + (1.0 - front.a) * back, 1.0);
+    float4 back = parent.sample(s, crop.xy + in.uv * crop.zw);
+    // Detached popups render above sharp main-window and desktop content; flatten
+    // translucent source pixels to the matching light vibrancy tone at alpha=1.
+    float3 backFlat = back.rgb + (1.0 - clamp(back.a, 0.0, 1.0)) * float3(0.86, 0.86, 0.88);
+    return float4(front.rgb + (1.0 - front.a) * backFlat, 1.0);
 }
 
 // ============================================================================
@@ -199,12 +202,11 @@ static inline float2 evalGlassNormal(float2 pt, constant GlassCmdGPU& cmd) {
 // ============================================================================
 fragment float4 backdrop_frag(FullscreenOut in [[stage_in]],
                               constant BackdropUniforms& u [[buffer(0)]]) {
-    float2 pt = in.uv * float2(u.viewportW, u.viewportH);
-    bool dark = (u.darkMode != 0u);
-
     if (u.style == 4u) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
+    float2 pt = in.uv * float2(u.viewportW, u.viewportH);
+    bool dark = (u.darkMode != 0u);
 
     if (u.style == 0u) {
         // Authentic macOS 27 Window Content Background (#FFFFFF Light / #1E1E1E Dark)
@@ -309,11 +311,19 @@ static inline float3 adjustSaturation(float3 c, float sat) {
     return mix(float3(l), c, sat);
 }
 
-static inline float4 sampleDualBlurRGBA(texture2d<float> sharpTex,
-                                        texture2d<float> blurMedTex,
-                                        texture2d<float> blurHeavyTex,
-                                        float2 uv,
-                                        float blurMix) {
+static inline float3 virtualBackdropRgb(bool dark) {
+    return dark ? float3(0.16, 0.16, 0.18) : float3(0.86, 0.86, 0.88);
+}
+
+static inline float3 flattenPremul(float4 c, float3 vbg) {
+    return c.rgb + (1.0 - clamp(c.a, 0.0, 1.0)) * vbg;
+}
+
+static inline float4 sampleDualBlur4(texture2d<float> sharpTex,
+                                     texture2d<float> blurMedTex,
+                                     texture2d<float> blurHeavyTex,
+                                     float2 uv,
+                                     float blurMix) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 cuv = clamp(uv, float2(0.001), float2(0.999));
     if (blurMix <= 0.001) return sharpTex.sample(s, cuv);
@@ -331,44 +341,58 @@ static inline float3 sampleDualBlur(texture2d<float> sharpTex,
                                     texture2d<float> blurHeavyTex,
                                     float2 uv,
                                     float blurMix) {
-    return sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, uv, blurMix).rgb;
+    return sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, blurMix).rgb;
 }
 
-static inline float4 gaussianFrostRGBA(texture2d<float> tex, float2 uv, float2 axis, float2 viewport, float radiusPt) {
-    constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float2 sizePx = float2(tex.get_width(), tex.get_height());
-    float radius = 3.0 * radiusPt * dot(axis, sizePx / viewport);
-    float4 s0 = tex.sample(s, uv, level(0));
-    float4 sum = float4(clamp(s0.rgb, 0.0, 1.0), clamp(s0.a, 0.0, 1.0));
-    if (radius < 0.5) return sum;
-    float exponent = -4.5 / (radius * radius);
-    float total = 1.0;
-    float2 strideUV = axis / sizePx;
-    int last = int(ceil(radius));
-    for (int i = 1; i <= last; i += 2) {
-        float a = float(i);
-        float b = a + 1.0;
-        float wa = exp(exponent * a * a);
-        float wb = i < last ? exp(exponent * b * b) : 0.0;
-        float weight = wa + wb;
-        float2 delta = strideUV * (a + wb / weight);
-        float4 lo4 = tex.sample(s, uv - delta, level(0));
-        float4 hi4 = tex.sample(s, uv + delta, level(0));
-        float4 lo = float4(clamp(lo4.rgb, 0.0, 1.0), clamp(lo4.a, 0.0, 1.0));
-        float4 hi = float4(clamp(hi4.rgb, 0.0, 1.0), clamp(hi4.a, 0.0, 1.0));
-        sum += (lo + hi) * weight;
-        total += 2.0 * weight;
-    }
-    return sum / total;
+struct GlassFragOut {
+    float4 color [[color(0), index(0)]];
+    float4 erase [[color(0), index(1)]];
+};
+
+static inline GlassFragOut glassStraightOut(float4 straight) {
+    GlassFragOut o;
+    float a = clamp(straight.a, 0.0, 1.0);
+    o.color = float4(straight.rgb * a, a);
+    o.erase = float4(0.0, 0.0, 0.0, a);
+    return o;
+}
+
+// Exact linear-transmission dual-source output for in-window glass over NSVisualEffectView:
+// Since glassCol = K * (S_rgb + (1 - S_a) * vbg) + B, setting transmit = K * (1 - S_a)
+// cancels vbg identically (wantPremul = K * S_rgb + B, wantA = 1 - transmit), so WindowServer
+// computes wantPremul + transmit * D = K * (S_rgb + (1 - S_a) * D) + B for ANY live desktop D.
+static inline GlassFragOut composeExactTranslucentGlass(float3 glassCol,
+                                                        float bgA,
+                                                        float transmitK,
+                                                        float3 vbg,
+                                                        float insideMask,
+                                                        float4 outsideCol,
+                                                        float transparency) {
+    float transmit = clamp(transmitK * (1.0 - clamp(bgA, 0.0, 1.0)), 0.0, 1.0);
+    float wantA = 1.0 - transmit;
+    // If dark hairlines/troughs pull glassCol below transmit * vbg, increase wantA just enough to avoid clipping.
+    float minRatio = min(glassCol.r / max(vbg.r, 0.05),
+                         min(glassCol.g / max(vbg.g, 0.05), glassCol.b / max(vbg.b, 0.05)));
+    float minAForDark = clamp(1.0 - minRatio, 0.0, 1.0);
+    wantA = clamp(max(wantA, minAForDark), 0.0, 1.0);
+    float3 wantPremul = max(float3(0.0), glassCol - (1.0 - wantA) * vbg);
+
+    float keep = 1.0 - clamp(transparency, 0.0, 1.0);
+    float4 outPremul = float4(outsideCol.rgb * outsideCol.a, outsideCol.a);
+    float4 inPremul  = float4(wantPremul, wantA);
+    GlassFragOut o;
+    o.color = mix(outPremul, inPremul, insideMask) * keep;
+    o.erase = float4(0.0, 0.0, 0.0, mix(outsideCol.a, 1.0, insideMask) * keep);
+    return o;
 }
 
 // Separable Gaussian, truncated at three sigma. Pair adjacent taps using
 // bilinear filtering. The Default toolbar radius is in points.
-static inline float3 gaussianFrost(texture2d<float> tex, float2 uv, float2 axis, float2 viewport, float radiusPt) {
+static inline float4 gaussianFrostRGBA(texture2d<float> tex, float2 uv, float2 axis, float2 viewport, float radiusPt) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 sizePx = float2(tex.get_width(), tex.get_height());
     float radius = 3.0 * radiusPt * dot(axis, sizePx / viewport);
-    float3 sum = clamp(tex.sample(s, uv, level(0)).rgb, 0.0, 1.0);
+    float4 sum = clamp(tex.sample(s, uv, level(0)), 0.0, 1.0);
     if (radius < 0.5) return sum;
     float exponent = -4.5 / (radius * radius);
     float total = 1.0;
@@ -381,25 +405,26 @@ static inline float3 gaussianFrost(texture2d<float> tex, float2 uv, float2 axis,
         float wb = i < last ? exp(exponent * b * b) : 0.0;
         float weight = wa + wb;
         float2 delta = strideUV * (a + wb / weight);
-        float3 lo = clamp(tex.sample(s, uv - delta, level(0)).rgb, 0.0, 1.0);
-        float3 hi = clamp(tex.sample(s, uv + delta, level(0)).rgb, 0.0, 1.0);
+        float4 lo = clamp(tex.sample(s, uv - delta, level(0)), 0.0, 1.0);
+        float4 hi = clamp(tex.sample(s, uv + delta, level(0)), 0.0, 1.0);
         sum += (lo + hi) * weight;
         total += 2.0 * weight;
     }
     return sum / total;
 }
 
-fragment float4 glass_frag(FullscreenOut in [[stage_in]],
-                           texture2d<float> sharpTex     [[texture(0)]],
-                           texture2d<float> blurMedTex   [[texture(1)]],
-                           texture2d<float> blurHeavyTex [[texture(2)]],
-                           constant GlassCmdGPU& cmd     [[buffer(0)]],
-                           constant float4& sourceRect  [[buffer(1)]]) {
+fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
+                                 texture2d<float> sharpTex     [[texture(0)]],
+                                 texture2d<float> blurMedTex   [[texture(1)]],
+                                 texture2d<float> blurHeavyTex [[texture(2)]],
+                                 constant GlassCmdGPU& cmd     [[buffer(0)]],
+                                 constant float4& sourceRect   [[buffer(1)]]) {
     float2 viewport = float2(cmd.viewportW, cmd.viewportH);
     float2 pt = in.uv * viewport;
 
     float2 sourceUV = in.uv;
-    if (sourceRect.z > 0.0 && sourceRect.w > 0.0) {
+    bool isDetachedPopup = (sourceRect.z > 0.0 && sourceRect.w > 0.0);
+    if (isDetachedPopup) {
         viewport = sourceRect.zw;
         sourceUV = (pt + sourceRect.xy) / viewport;
     }
@@ -414,20 +439,24 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     // Default toolbar only. Apply its tint once, after both SDR passes.
     if (cmd.refractionHeight < -2.5) {
         float4 frost4 = gaussianFrostRGBA(blurMedTex, sourceUV, float2(0.0, 1.0), viewport, 18.0 * cmd.blurMix);
-        if (frost4.a >= 0.999) {
-            float3 frost = mix(frost4.rgb, cmd.fillColor.rgb, cmd.fillColor.a);
-            return float4(clamp(frost, 0.0, 1.0), 1.0 - cmd.transparency);
+        if (frost4.a >= 0.995 || isDetachedPopup) {
+            float3 vbg = virtualBackdropRgb(cmd.darkMode != 0u);
+            float3 src = (frost4.a >= 0.995) ? frost4.rgb : flattenPremul(frost4, vbg);
+            float3 frost = mix(src, cmd.fillColor.rgb, cmd.fillColor.a);
+            return glassStraightOut(float4(clamp(frost, 0.0, 1.0), 1.0 - cmd.transparency));
         }
-        float outA = clamp(frost4.a * (1.0 - cmd.fillColor.a) + cmd.fillColor.a, 0.0, 1.0);
-        if (outA < 1e-4) return float4(0.0);
-        float3 premult = clamp(frost4.rgb * (1.0 - cmd.fillColor.a) + cmd.fillColor.rgb * cmd.fillColor.a, 0.0, 1.0);
-        return float4(premult / outA, outA * (1.0 - cmd.transparency));
+        bool darkMode = (cmd.darkMode != 0u);
+        float3 vbg = virtualBackdropRgb(darkMode);
+        float3 eff = flattenPremul(frost4, vbg);
+        float3 glassCol = clamp(mix(eff, cmd.fillColor.rgb, cmd.fillColor.a), 0.0, 1.0);
+        return composeExactTranslucentGlass(glassCol, frost4.a, 1.0 - cmd.fillColor.a, vbg, 1.0, float4(0.0), cmd.transparency);
     }
     if (cmd.refractionHeight < -1.5) {
         float4 horizontal = gaussianFrostRGBA(sharpTex, sourceUV, float2(1.0, 0.0), viewport, 18.0 * cmd.blurMix);
-        if (horizontal.a >= 0.999) return float4(horizontal.rgb, 1.0);
-        if (horizontal.a < 1e-4) return float4(0.0);
-        return float4(horizontal.rgb / horizontal.a, horizontal.a);
+        GlassFragOut o;
+        o.color = horizontal;
+        o.erase = float4(0.0, 0.0, 0.0, 1.0);
+        return o;
     }
 
     // The recessed track samples the composed toolbar underneath it.
@@ -439,21 +468,23 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float2 normal = evalGlassNormal(pt, cmd);
             float rim = 1.0 - smoothstep(0.0, 12.0, -d);
             float2 offset = normal * (rim * cmd.refractionAmount) / viewport;
-            float4 through4 = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV - offset, cmd.blurMix);
+            float4 through4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV - offset, cmd.blurMix);
+            bool darkMode = (cmd.darkMode != 0u);
+            float3 vbg = virtualBackdropRgb(darkMode);
+            float3 through = (through4.a >= 0.995) ? through4.rgb : flattenPremul(through4, vbg);
+            float fillA = track.a;
+            track.rgb = mix(through, track.rgb, fillA);
+            track.rgb += normal.y * rim * 0.012;
+            // Keep the brighter specular line on the lip, away from the labels.
             float lip = 1.0 - smoothstep(0.0, 1.25, -d);
-            float specLift = normal.y * rim * 0.012 + (cmd.hdrMaxHeadroom - 1.0) * lip * 0.67 * (1.0 - normal.y);
-            if (through4.a >= 0.999) {
-                track.rgb = mix(through4.rgb, track.rgb, track.a) + specLift;
-                track.rgb = clamp(track.rgb, 0.0, cmd.hdrMaxHeadroom);
-                track.a = 1.0;
-            } else {
-                float outA = clamp(through4.a * (1.0 - track.a) + track.a + max(0.0, specLift), 0.0, 1.0);
-                float3 premult = through4.rgb * (1.0 - track.a) + track.rgb * track.a + float3(max(0.0, specLift));
-                track.rgb = outA > 1e-4 ? clamp(premult / outA, 0.0, cmd.hdrMaxHeadroom) : track.rgb;
-                track.a = outA;
+            track.rgb += (cmd.hdrMaxHeadroom - 1.0) * lip * 0.67 * (1.0 - normal.y);
+            track.rgb = clamp(track.rgb, 0.0, cmd.hdrMaxHeadroom);
+            if (through4.a < 0.995 && !isDetachedPopup) {
+                return composeExactTranslucentGlass(track.rgb, through4.a, 1.0 - fillA, vbg, coverage, float4(0.0), cmd.transparency);
             }
+            track.a = 1.0;
         }
-        return float4(track.rgb, track.a * coverage * (1.0 - cmd.transparency));
+        return glassStraightOut(float4(track.rgb, track.a * coverage * (1.0 - cmd.transparency)));
     }
 
     if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
@@ -480,7 +511,9 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float lower = 1.0 - smoothstep(0.0, 13.0, abs(pt.y - seam));
             uv.y += 0.65 * lower * cmd.refractionAmount / viewport.y;
         }
-        float4 bCol4 = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, uv, effBlur);
+        float4 bCol4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, effBlur);
+        // The curved upper lip reflects the content behind the tab track.
+        // Its source runs from 41pt back to 18pt over the first 8pt.
         float lipY = pt.y - yTop;
         if (lens && lipY < 9.0) {
             float t = clamp(1.0 - lipY / 8.0, 0.0, 1.0);
@@ -488,31 +521,27 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float2 reflectionUV = sourceUV;
             reflectionUV.y += (reflectedY - lipY) / viewport.y;
             float reflection = 1.0 - smoothstep(7.5, 9.0, lipY);
+            // Preserve the narrow reflection at low frost and diffuse it fully at maximum.
             float lipBlur = effBlur * mix(0.65, 1.0, smoothstep(0.5, 1.0, effBlur));
-            bCol4 = mix(bCol4, sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, reflectionUV, lipBlur), reflection);
+            bCol4 = mix(bCol4, sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, reflectionUV, lipBlur), reflection);
         }
-        float bA = clamp(bCol4.a, 0.0, 1.0);
-        float3 bCol = bA >= 0.999 ? bCol4.rgb : (bCol4.rgb / max(bA, 1e-4));
+        bool darkMode = (cmd.darkMode != 0u);
+        float3 vbg = virtualBackdropRgb(darkMode);
+        float3 bCol = (bCol4.a >= 0.995) ? bCol4.rgb : flattenPremul(bCol4, vbg);
         bCol = adjustSaturation(bCol, mix(1.0, cmd.saturation, topFade));
         if (lens) bCol = max(bCol, 0.0);
         bCol = mix(bCol, bCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack, topFade);
         float veil = lens ? 0.12 * frostFade * smoothstep(0.0, 0.06, cmd.fillColor.a) : 0.0;
         bCol = mix(bCol, cmd.fillColor.rgb, cmd.fillColor.a * topFade);
-        float3 veilTarget = cmd.darkMode != 0u ? float3(0.10) : float3(1.0);
-        bCol = mix(bCol, veilTarget, veil);
+        bCol = mix(bCol, darkMode ? float3(0.10) : float3(1.0), veil);
         float white = lens ? mix(1.0, cmd.hdrMaxHeadroom, topFade) : 1.0;
-        float3 litScene = clamp(bCol * white, 0.0, white);
-        if (bA >= 0.999) {
-            return float4(litScene, (lens ? 1.0 : topFade) * (1.0 - cmd.transparency));
+        bCol = clamp(bCol, 0.0, white);
+        if (bCol4.a < 0.995 && !isDetachedPopup) {
+            float kFace = mix(1.0, max(0.0, cmd.faceWhite - cmd.faceBlack), topFade);
+            float kTot = kFace * (1.0 - cmd.fillColor.a * topFade) * (1.0 - veil);
+            return composeExactTranslucentGlass(bCol, bCol4.a, kTot, vbg, (lens ? 1.0 : topFade), float4(0.0), cmd.transparency);
         }
-        float fillA = cmd.fillColor.a * topFade;
-        float coatA = clamp(fillA + (1.0 - fillA) * veil, 0.0, 1.0);
-        float3 coatPremult = cmd.fillColor.rgb * fillA * (1.0 - veil) + veilTarget * veil;
-        float baseCov = lens ? 1.0 : topFade;
-        float outA = clamp((bA + (1.0 - bA) * coatA) * baseCov, 0.0, 1.0);
-        if (outA < 1e-4) discard_fragment();
-        float3 premult = (litScene * bA + coatPremult * (1.0 - bA)) * baseCov;
-        return float4(premult / outA, outA * (1.0 - cmd.transparency));
+        return glassStraightOut(float4(bCol, (lens ? 1.0 : topFade) * (1.0 - cmd.transparency)));
     }
 
     float d = evalGlassGroupSDF(pt, cmd);
@@ -549,7 +578,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     if ((toolbarButton || pressedControl) && !dark) {
         constexpr sampler bgSampler(filter::linear, address::clamp_to_edge);
         float4 bg4 = blurMedTex.sample(bgSampler, sourceUV);
-        float3 bg = bg4.a >= 0.999 ? bg4.rgb : mix(float3(0.92), bg4.rgb / max(bg4.a, 1e-4), clamp(bg4.a, 0.0, 1.0));
+        float3 bg = (bg4.a >= 0.995) ? bg4.rgb : flattenPremul(bg4, virtualBackdropRgb(false));
         backdropLuma = dot(bg, float3(0.2126, 0.7152, 0.0722));
         brightButton = smoothstep(0.78, 0.96, backdropLuma);
     }
@@ -638,7 +667,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
 
     if (d > aa) {
         if (outsideCol.a < 0.002) discard_fragment();
-        outsideCol.a *= 1.0 - cmd.transparency; return outsideCol;
+        outsideCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outsideCol);
     }
 
     // 2. Inside Liquid Glass Body
@@ -683,19 +712,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
         float ds = 1.0 - dispBandU;
         float dispScale = cmd.dispersion * (bevelSlope * 0.85 + ds * ds * 0.38);
+        float3 vbg = virtualBackdropRgb(dark);
+        float4 c0Raw = sharpTex.sample(lensSamp, clamp(baseUV, float2(0.0005), float2(0.9995)));
+        float lensBgA = clamp(c0Raw.a, 0.0, 1.0);
         float3 glassCol;
         if (dispScale > 0.02) {
             float2 dUV = (-n * dispScale) / viewport;
-            float3 cM2 = sharpTex.sample(lensSamp, clamp(baseUV - dUV,        float2(0.0005), float2(0.9995))).rgb;
-            float3 cM1 = sharpTex.sample(lensSamp, clamp(baseUV - dUV * 0.50, float2(0.0005), float2(0.9995))).rgb;
-            float3 c0  = sharpTex.sample(lensSamp, clamp(baseUV,              float2(0.0005), float2(0.9995))).rgb;
-            float3 cP1 = sharpTex.sample(lensSamp, clamp(baseUV + dUV * 0.50, float2(0.0005), float2(0.9995))).rgb;
-            float3 cP2 = sharpTex.sample(lensSamp, clamp(baseUV + dUV,        float2(0.0005), float2(0.9995))).rgb;
+            float3 cM2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV - dUV,        float2(0.0005), float2(0.9995))), vbg);
+            float3 cM1 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV - dUV * 0.50, float2(0.0005), float2(0.9995))), vbg);
+            float3 c0  = flattenPremul(c0Raw, vbg);
+            float3 cP1 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV + dUV * 0.50, float2(0.0005), float2(0.9995))), vbg);
+            float3 cP2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV + dUV,        float2(0.0005), float2(0.9995))), vbg);
             glassCol.r = cM2.r * 0.04 + c0.r * 0.14 + cP1.r * 0.38 + cP2.r * 0.44;
             glassCol.g = cM2.g * 0.06 + cM1.g * 0.24 + c0.g * 0.40 + cP1.g * 0.24 + cP2.g * 0.06;
             glassCol.b = cM2.b * 0.42 + cM1.b * 0.38 + c0.b * 0.16 + cP1.b * 0.04;
         } else {
-            glassCol = sharpTex.sample(lensSamp, clamp(baseUV, float2(0.0005), float2(0.9995))).rgb;
+            glassCol = flattenPremul(c0Raw, vbg);
         }
 
         // Pass B (Apple @1 displacementMap secondary curved-cap meniscus echo):
@@ -706,9 +738,9 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             float2 echoUV = clamp(sourceUV - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
             float2 eDisp = (-n * 0.42 * cmd.dispersion) / viewport;
             float3 echoCol = float3(
-                sharpTex.sample(lensSamp, clamp(echoUV + eDisp, float2(0.0005), float2(0.9995))).r,
-                sharpTex.sample(lensSamp, echoUV).g,
-                sharpTex.sample(lensSamp, clamp(echoUV - eDisp, float2(0.0005), float2(0.9995))).b
+                flattenPremul(sharpTex.sample(lensSamp, clamp(echoUV + eDisp, float2(0.0005), float2(0.9995))), vbg).r,
+                flattenPremul(sharpTex.sample(lensSamp, echoUV), vbg).g,
+                flattenPremul(sharpTex.sample(lensSamp, clamp(echoUV - eDisp, float2(0.0005), float2(0.9995))), vbg).b
             );
             float baseL = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
             float echoL = dot(echoCol,  float3(0.2126, 0.7152, 0.0722));
@@ -814,15 +846,19 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0);
-        float4 outCol;
         float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
+        if (lensBgA < 0.995 && !isDetachedPopup) {
+            float lensTransmitK = 1.0 - clamp(cmd.fillColor.a * lensFade, 0.0, 1.0);
+            return composeExactTranslucentGlass(glassCol, lensBgA, lensTransmitK, vbg, effInside, outsideCol, cmd.transparency);
+        }
+        float4 outCol;
         outCol.a = effInside + outsideCol.a * (1.0 - effInside);
         if (outCol.a > 1e-4) {
             outCol.rgb = (glassCol * effInside + outsideCol.rgb * outsideCol.a * (1.0 - effInside)) / outCol.a;
         } else {
             outCol = float4(0.0);
         }
-        outCol.a *= 1.0 - cmd.transparency; return outCol;
+        outCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outCol);
     }
 
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(1.0 - u, 2.35) : pow(1.0 - u, 1.80);
@@ -836,34 +872,44 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     float dispScale = cmd.dispersion * bevelSlope * (1.0 + localPress * pressGate * 0.35);
     float2 dispUV = (-n * dispScale) / viewport;
 
-    // Heavy frosted glass (Regular/Menu/Popover) stays 100% creamy blur with zero sharp ghosting;
-    // lighter pills/dock stay crisper at the rim so lensing is legible
-    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
+    // Heavy frosted glass (blurMix > 0.99) stays 100% deep blur everywhere;
+    // glassy menus/popovers (blurMix ~ 0.97) stay creamy inside with subtle refractive rim lensing.
+    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
     // With zero dispersion the three color channels have identical UVs.
-    float4 refracted4 = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV, localBlur);
-    float sceneAlpha = clamp(refracted4.a, 0.0, 1.0);
-    float3 refracted = sceneAlpha >= 0.999 ? refracted4.rgb : (refracted4.rgb / max(sceneAlpha, 1e-4));
+    float3 vbg = virtualBackdropRgb(dark);
+    float4 refracted4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV, localBlur);
+    float glassBgA = clamp(refracted4.a, 0.0, 1.0);
+    float3 refracted = (glassBgA >= 0.995) ? refracted4.rgb : flattenPremul(refracted4, vbg);
     if (cmd.dispersion != 0.0) {
-        float4 colR = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
-        float4 colB = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
-        refracted.r = colR.a >= 0.999 ? colR.r : (colR.r / max(colR.a, 1e-4));
-        refracted.b = colB.a >= 0.999 ? colB.b : (colB.b / max(colB.a, 1e-4));
+        float4 colR4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
+        float4 colB4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
+        float3 colR = (colR4.a >= 0.995) ? colR4.rgb : flattenPremul(colR4, vbg);
+        float3 colB = (colB4.a >= 0.995) ? colB4.rgb : flattenPremul(colB4, vbg);
+        refracted.r = colR.r;
+        refracted.b = colB.b;
     }
 
     // True outward optical rim bleed (matches CCD5257C bottom: soft colorful bevel glow blooming 4-6pt inward!)
     float3 outwardCol = refracted;
     if (cmd.bleedAmount > 0.001) {
         float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
-        float4 out4 = sampleDualBlurRGBA(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), bleedBlur);
-        outwardCol = out4.a >= 0.999 ? out4.rgb : mix(dark ? float3(0.14) : float3(0.92), out4.rgb / max(out4.a, 1e-4), clamp(out4.a, 0.0, 1.0));
+        float bleedBlur = (cmd.blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
+        float4 out4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), bleedBlur);
+        outwardCol = (out4.a >= 0.995) ? out4.rgb : flattenPremul(out4, vbg);
         outwardCol = adjustSaturation(outwardCol, 1.50);
         refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
     }
 
-    // Apple Face Color Matrix
+#if LG_VIBRANT_MATERIAL
+    // Lift the blurred backdrop without increasing opacity.
+    if (menu && !dark && cmd.blurMix < 0.995) {
+        refracted = clamp(pow(max(refracted, float3(0.0)), float3(0.68)) * 1.14 + 0.05, 0.0, 1.0);
+    }
+
+#endif
+    // Face color matrix
     float3 glassCol = adjustSaturation(refracted, cmd.saturation);
     glassCol = glassCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
 
@@ -873,8 +919,10 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         glassCol *= mix(1.0, cmd.maxLuma / max(1e-4, luma), 0.75);
     }
 
-    // Face fill tint (macOS 27 Light Menus lift underlying dark media via luminosity blend
-    // so light context menus stay bright and crisp without muddying colors or blowing out bright pages)
+    // Standard panels lift luminance while vibrant panels preserve transmission.
+#if LG_VIBRANT_MATERIAL
+    glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a);
+#else
     if ((menu || popover) && !dark && cmd.fillColor.a > 0.001) {
         float fillLuma = dot(cmd.fillColor.rgb, float3(0.2126, 0.7152, 0.0722));
         float curLuma  = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
@@ -884,6 +932,7 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
     } else {
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a);
     }
+#endif
 
     // Vibrant tintColor (rich vibrant fill preserving specular rim!)
     if (cmd.tintColor.a > 0.001) {
@@ -951,28 +1000,23 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             spec *= mix(0.89, 0.32 * (1.0 - lower), localPress);
         }
     }
-    float3 rimEmission = lipWeight * rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
-    glassCol += rimEmission;
-    float troughShade = 0.0;
+    glassCol += lipWeight * rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
 
     // Subtle vertical glass trough for frosted pills / cards (isLens returned early above)
     if (selectedTab) {
         // Preserve the translucent face and lift only the two horizontal lips.
-        float tabLip = (dark ? 0.004 : 0.006) * abs(n.y) * exp(-distIn / 5.0);
-        glassCol += tabLip;
-        rimEmission += float3(tabLip);
+        glassCol += (dark ? 0.004 : 0.006) * abs(n.y) * exp(-distIn / 5.0);
     } else if (menu && !dark) {
         // Keep the center neutral, with a shallow trough just inside the rim.
         float shoulder = (distIn - 9.0) / 9.0;
-        troughShade = 0.020 * exp(-shoulder * shoulder) * (0.8 + 0.2 * max(0.0, -n.y));
-        glassCol -= troughShade;
+        glassCol -= 0.020 * exp(-shoulder * shoulder) * (0.8 + 0.2 * max(0.0, -n.y));
     } else if (popover && !dark) {
         float depth = distIn / max(1.0, H);
         float upper = max(0.0, -n.y);
         float shoulder = (depth - 0.92) / 0.76;
-        troughShade = 0.017 * upper * exp(-shoulder * shoulder)
+        float shade = 0.017 * upper * exp(-shoulder * shoulder)
                     + 0.014 * n.x * n.x * exp(-depth * 1.4);
-        glassCol -= float3(troughShade);
+        glassCol -= float3(shade);
     } else if (cmd.shapeCount == 1u && !dark) {
         float h = max(1.0, cmd.shapes[0].hy * 2.0);
         float yNorm = clamp((pt.y - (cmd.shapes[0].cy - cmd.shapes[0].hy)) / h, 0.0, 1.0);
@@ -986,16 +1030,14 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
             lipMask += (1.0 - lipMask) * side * 0.68;
             trough += wall * 0.035 + 0.005 * smoothstep(0.36, 0.75, yNorm);
         }
-        troughShade = trough * lipMask;
-        glassCol -= float3(troughShade);
+        glassCol -= float3(trough * lipMask);
     } else {
-        troughShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
-        glassCol -= float3(troughShade);
+        float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
+        glassCol -= float3(botShade);
     }
 
     // 4. Interactive Pointer-Following HDR/EDR Shining (independently controllable for hover & mouse-down touch)
     glassCol = clamp(glassCol, 0.0, 1.0);
-    float3 preShineCol = glassCol;
     float effHoverAmt = cmd.hoverAmount * (cmd.hdrHoverShine > 0.0005 ? 1.0 : 0.0);
     float effPressAmt = localPress * (cmd.hdrPressShine > 0.0005 ? 1.0 : 0.0);
     if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
@@ -1107,73 +1149,22 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
     }
 
-    float4 insideCol = float4(glassCol, 1.0);
-    if (sceneAlpha < 0.999) {
-        float k = 1.0;
-        float3 coatPremult = float3(0.0);
-        if (menu || popover) {
-            float veilA = dark ? 0.68 : 0.58;
-            float3 veilRGB = dark ? float3(0.14, 0.145, 0.165) : float3(0.985, 0.985, 0.995);
-            coatPremult = veilRGB * veilA;
-            k = 1.0 - veilA;
-        } else if (!dark && cmd.faceBlack > 0.001) {
-            float lift = clamp(cmd.faceBlack * 0.55, 0.0, 0.12);
-            coatPremult = float3(lift);
-            k = 1.0 - lift;
-        }
-        if (cmd.fillColor.a > 0.001) {
-            coatPremult = coatPremult * (1.0 - cmd.fillColor.a) + cmd.fillColor.rgb * cmd.fillColor.a;
-            k *= (1.0 - cmd.fillColor.a);
-        }
-        if (cmd.tintColor.a > 0.001) {
-            float ta = cmd.tintColor.a * 0.88;
-            coatPremult = coatPremult * (1.0 - ta) + cmd.tintColor.rgb * ta;
-            k *= (1.0 - ta);
-        }
-        float coatA = clamp(1.0 - k, 0.0, 1.0);
-        if (troughShade > 0.0005) {
-            float tr = clamp(troughShade, 0.0, 0.25);
-            if (!dark) {
-                // Modulate coat Premult & Alpha together so straight color remains pure white (never dark gray).
-                float atten = 1.0 - tr * 0.35;
-                coatPremult *= atten;
-                coatA *= atten;
-            } else {
-                float darkShade = tr * 0.45;
-                coatPremult *= (1.0 - darkShade);
-                coatA = clamp(coatA + darkShade * (1.0 - coatA), 0.0, 1.0);
-            }
-        }
-        float3 addLight = max(float3(0.0), rimEmission + (glassCol - preShineCol));
-        float3 addSDR = clamp(addLight, 0.0, 1.0);
-        float3 addHDR = max(float3(0.0), addLight - float3(1.0));
-        float addA = max(addSDR.r, max(addSDR.g, addSDR.b));
-        coatPremult += addSDR * (1.0 - coatA) + addHDR;
-        coatA = clamp(coatA + addA * (1.0 - coatA), 0.0, 1.0);
-        if (menu || popover) {
-            float combA = sceneAlpha + (1.0 - sceneAlpha) * coatA;
-            float3 combPremult = glassCol * sceneAlpha + coatPremult * (1.0 - sceneAlpha);
-            insideCol = combA > 1e-4 ? float4(combPremult / combA, combA) : float4(0.0);
-        } else {
-            // Controls sit over an already-composited translucent destination (e.g. Start Page frost);
-            // blend only the glass coat once via hardware Porter-Duff so translucent frost is never double-counted,
-            // smoothly cross-fading to full refracted glassCol only as sceneAlpha approaches 1.0.
-            float opaqueMix = smoothstep(0.72, 0.999, sceneAlpha);
-            float combA = mix(coatA, 1.0, opaqueMix);
-            float3 combPremult = mix(coatPremult, glassCol, opaqueMix);
-            insideCol = combA > 1e-4 ? float4(combPremult / combA, combA) : float4(0.0);
-        }
+    if (glassBgA < 0.995 && !isDetachedPopup) {
+        float transmitK = clamp(max(0.0, cmd.faceWhite - cmd.faceBlack)
+                                * (1.0 - clamp(cmd.fillColor.a, 0.0, 1.0))
+                                * (1.0 - clamp(cmd.tintColor.a * 0.88, 0.0, 1.0)), 0.0, 1.0);
+        return composeExactTranslucentGlass(glassCol, glassBgA, transmitK, vbg, insideMask, outsideCol, cmd.transparency);
     }
+
+    float4 insideCol = float4(glassCol, 1.0);
     float4 outCol;
-    float inA = insideCol.a * insideMask;
-    float outRingA = outsideCol.a * (1.0 - insideMask);
-    outCol.a = inA + outRingA;
+    outCol.a = insideMask + outsideCol.a * (1.0 - insideMask);
     if (outCol.a > 1e-4) {
-        outCol.rgb = (insideCol.rgb * inA + outsideCol.rgb * outRingA) / outCol.a;
+        outCol.rgb = (insideCol.rgb * insideMask + outsideCol.rgb * outsideCol.a * (1.0 - insideMask)) / outCol.a;
     } else {
         outCol = float4(0.0);
     }
-    outCol.a *= 1.0 - cmd.transparency; return outCol;
+    outCol.a *= 1.0 - cmd.transparency; return glassStraightOut(outCol);
 }
 
 // ============================================================================
@@ -1197,7 +1188,7 @@ fragment float4 ui_rect_frag(FullscreenOut in [[stage_in]],
         return float4(u.fillColor.rgb, pow(1.0 - t, 1.8) * u.fillColor.a);
     }
 
-    // Address focus expands from the outside of the capsule.
+    // Focus expands from the outside of the capsule.
     if (u.mode > 10.5) {
         float2 q = abs(pt - float2(u.x + u.w * 0.5, u.y + u.h * 0.5));
         float radius = u.h * 0.5;
@@ -1383,8 +1374,10 @@ fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixel
     float2 sizePt = u.imageFrame.zw;
     float coverage = 1.0;
     if (u.imageViewport.z > 0.0) {
-        float dist = sdSquircleBox(pos - sizePt * 0.5, sizePt * 0.5, u.imageViewport.z);
-        coverage = clamp(0.5 - dist / max(fwidth(dist), 0.0001), 0.0, 1.0);
+        float radius = u.imageViewport.z;
+        float2 q = abs(pos - sizePt*0.5) - sizePt*0.5 + radius;
+        float dist = length(max(q, float2(0.0,0.0))) + min(max(q.x,q.y),0.0) - radius;
+        coverage = clamp(0.5 - dist / max(fwidth(dist),0.0001),0.0,1.0);
     }
     if (pos.x < 0.0 || pos.y < 0.0 || pos.x >= sizePt.x || pos.y >= sizePt.y) discard_fragment();
     if (u.imageClip.z > 0.0 && u.imageClip.w > 0.0 &&
@@ -1401,4 +1394,297 @@ fragment float4 image_frag(FullscreenOut in [[stage_in]], texture2d<float> pixel
         rgb = mix(rgb,float3(tone,tone,tone),abs(u.imageViewport.w));
     }
     return float4(rgb,color.a * u.imageTint.a * coverage);
+}
+
+// Toolbar reflection and progressive scroll-edge blur.
+struct ToolbarReflVertOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+struct ToolbarReflectionCmd {
+    float x, y, w, h;
+    float fadeBottom;
+    float lipHeight;
+    float frost;
+    float opacity;
+
+    float refractionDepth;
+    float dispersion;
+    float cornerRadius;
+    float saturation;
+
+    float4 tintColor;
+    float4 clipRect;
+
+    float viewportW;
+    float viewportH;
+    uint darkMode;
+    uint mode; // 0 = horizontal top toolbar glass, 1 = vertical rail glass
+
+    float hdrHeadroom;
+    float pad0, pad1, pad2;
+};
+
+vertex ToolbarReflVertOut toolbar_refl_vert(uint vid [[vertex_id]]) {
+    float2 p[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    ToolbarReflVertOut out;
+    out.pos = float4(p[vid], 0.0, 1.0);
+    out.uv = float2(p[vid].x * 0.5 + 0.5, 0.5 - p[vid].y * 0.5);
+    return out;
+}
+
+static inline float4 sampleGaussian9(
+    texture2d<float> tex,
+    sampler linSamp,
+    float2 uv,
+    float2 uvMin,
+    float2 uvMax,
+    float2 invVp,
+    float radiusPt)
+{
+    float2 dx = float2(radiusPt, 0.0) * invVp;
+    float2 dy = float2(0.0, radiusPt) * invVp;
+    return tex.sample(linSamp, uv) * 0.25
+         + (tex.sample(linSamp, clamp(uv + dx, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv - dx, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv + dy, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv - dy, uvMin, uvMax))) * 0.125
+         + (tex.sample(linSamp, clamp(uv + dx + dy, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv - dx + dy, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv + dx - dy, uvMin, uvMax))
+          + tex.sample(linSamp, clamp(uv - dx - dy, uvMin, uvMax))) * 0.0625;
+}
+
+static inline float4 sampleProgressiveBlur(
+    texture2d<float> sharpTex,
+    texture2d<float> medTex,
+    texture2d<float> heavyTex,
+    sampler linSamp,
+    float2 pt,
+    float2 invVp,
+    float2 clampMinPt,
+    float2 clampMaxPt,
+    float blurPt)
+{
+    float2 cPt = clamp(pt, clampMinPt, clampMaxPt);
+    float2 uv = cPt * invVp;
+
+    if (blurPt <= 0.08) {
+        return sharpTex.sample(linSamp, uv);
+    }
+
+    float2 uvMin = clampMinPt * invVp;
+    float2 uvMax = clampMaxPt * invVp;
+
+    if (blurPt <= 3.6) {
+        float4 g9 = sampleGaussian9(sharpTex, linSamp, uv, uvMin, uvMax, invVp, min(blurPt * 0.55, 1.25));
+        if (blurPt <= 0.9) {
+            float4 s0 = sharpTex.sample(linSamp, uv);
+            return mix(s0, g9, smoothstep(0.08, 0.90, blurPt));
+        }
+        float4 med = medTex.sample(linSamp, uv);
+        return mix(g9, med, smoothstep(0.90, 3.60, blurPt));
+    }
+
+    float4 med = medTex.sample(linSamp, uv);
+    if (blurPt <= 5.0) return med;
+
+    float4 hvy = heavyTex.sample(linSamp, uv);
+    if (blurPt <= 11.5) {
+        return mix(med, hvy, smoothstep(5.0, 11.5, blurPt));
+    }
+
+    // Wide frost (12..24pt): smooth 9-tap spread over QuarterB so heavy frost softens continuously.
+    float extraR = clamp((blurPt - 11.5) * 0.85, 0.0, 9.5);
+    float4 ultra = sampleGaussian9(heavyTex, linSamp, uv, uvMin, uvMax, invVp, extraR);
+    return mix(hvy, ultra, smoothstep(11.5, 20.0, blurPt));
+}
+
+fragment float4 toolbar_refl_frag(
+    ToolbarReflVertOut in [[stage_in]],
+    constant ToolbarReflectionCmd& cmd [[buffer(0)]],
+    texture2d<float> sharpTex [[texture(0)]],
+    texture2d<float> medTex [[texture(1)]],
+    texture2d<float> heavyTex [[texture(2)]])
+{
+    constexpr sampler linSamp(filter::linear, address::clamp_to_edge);
+
+    float2 vp = float2(max(cmd.viewportW, 1.0), max(cmd.viewportH, 1.0));
+    float2 invVp = 1.0 / vp;
+    float2 P = in.uv * vp;
+
+    if (cmd.clipRect.z > 0.0 && cmd.clipRect.w > 0.0) {
+        if (P.x < cmd.clipRect.x || P.y < cmd.clipRect.y ||
+            P.x > cmd.clipRect.x + cmd.clipRect.z || P.y > cmd.clipRect.y + cmd.clipRect.w) {
+            discard_fragment();
+        }
+    }
+
+    float lx = P.x - cmd.x;
+    float rx = (cmd.x + cmd.w) - P.x;
+    float ly = P.y - cmd.y;
+    float totalH = cmd.h + max(cmd.fadeBottom, 0.0);
+
+    if (lx < 0.0 || rx < 0.0 || ly < 0.0 || ly > totalH || cmd.opacity <= 0.001) {
+        discard_fragment();
+    }
+
+    float2 clampMinPt = float2(cmd.x + 0.5, 0.5);
+    float2 clampMaxPt = float2(cmd.x + cmd.w - 0.5, vp.y - 0.5);
+
+    // Broadband optical crown-glass spectral weights (exact sum = (1, 1, 1) -> zero neutral tint)
+    const float lambdas[5] = { -1.0, -0.5, 0.0, 0.5, 1.0 };
+    const float3 weights[5] = {
+        float3(0.36, 0.10, 0.00),
+        float3(0.32, 0.28, 0.04),
+        float3(0.20, 0.36, 0.20),
+        float3(0.10, 0.20, 0.36),
+        float3(0.02, 0.06, 0.40)
+    };
+
+    // Mode 1: Vertical glass rail
+    if (cmd.mode == 1u) {
+        float edgeR = clamp(cmd.cornerRadius, 8.0, min(cmd.w * 0.45, 24.0));
+        float uL = clamp(1.0 - lx / edgeR, 0.0, 1.0);
+        float uR = clamp(1.0 - rx / edgeR, 0.0, 1.0);
+        float dx = (pow(uL, 2.0) - pow(uR, 2.0)) * 9.0;
+        float blurPt = cmd.frost * 0.85;
+
+        float3 accumRgb = float3(0.0);
+        float accumA = 0.0;
+        float2 D = float2(dx, 0.0);
+        float dispMag = abs(dx);
+        float2 dispVec = (dispMag > 0.001) ? float2((dx / dispMag) * min(dispMag * 0.095, 2.0), 0.0) : float2(0.0);
+        for (int i = 0; i < 5; ++i) {
+            float2 sp = P + D + dispVec * lambdas[i];
+            float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, sp, invVp, clampMinPt, clampMaxPt, blurPt);
+            accumRgb += s4.rgb * weights[i];
+            accumA += s4.a * 0.20;
+        }
+        float4 orig4 = sharpTex.sample(linSamp, in.uv);
+        if (accumA >= 0.995 && orig4.a >= 0.995) {
+            float luma = dot(accumRgb, float3(0.2126, 0.7152, 0.0722));
+            accumRgb = max(float3(0.0), mix(float3(luma), accumRgb, cmd.saturation));
+            accumRgb = mix(accumRgb, cmd.tintColor.rgb, clamp(cmd.tintColor.a, 0.0, 1.0));
+            return float4(mix(orig4.rgb, accumRgb, clamp(cmd.opacity, 0.0, 1.0)), 1.0);
+        }
+        float a = clamp(accumA, 0.0, 1.0);
+        float3 rgb = (a > 1e-4) ? (accumRgb / a) : float3(0.0);
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = max(float3(0.0), mix(float3(luma), rgb, cmd.saturation));
+        float tintA = clamp(cmd.tintColor.a, 0.0, 1.0);
+        float3 premul = cmd.tintColor.rgb * tintA + (rgb * a) * (1.0 - tintA);
+        float outA = tintA + a * (1.0 - tintA);
+        return mix(orig4, float4(premul, outA), clamp(cmd.opacity, 0.0, 1.0));
+    }
+
+    // Mode 0: Horizontal Top Toolbar Liquid Glass Reflection
+    float lipH = max(cmd.lipHeight, 1.0);
+    float fadeB = max(cmd.fadeBottom, 1.0);
+
+    // Smooth bottom scroll-edge fade envelope: 1.0 across toolbar, fading monotonically to 0 at h + fadeBottom
+    float edgeMask = 1.0 - smoothstep(cmd.h - 8.0, cmd.h + fadeB, ly);
+    if (edgeMask <= 0.001) {
+        discard_fragment();
+    }
+
+    // 1. Curved top refractive meniscus lip (ly in [0, lipH]):
+    // Smooth C1 turnaround at ly = lipH; bends rays downward from y_src = lipH..lipH+refractionDepth
+    // producing a vertical reflection with convex compression.
+    float dFold = ly - lipH;
+    float uTop = clamp(-dFold / lipH, 0.0, 1.0);
+    float lipPull = cmd.refractionDepth * (0.95 * uTop + 0.05 * uTop * uTop);
+    float yFolded = (dFold < 0.0)
+        ? (lipH + lipPull)
+        : (lipH + sqrt(dFold * dFold + 2.25) - 1.5);
+    float foldBlend = 1.0 - smoothstep(lipH + 4.0, lipH + 24.0, ly);
+    float ySrc = ly + (yFolded - ly) * foldBlend;
+    float dy = ySrc - ly;
+
+    // 2. Curved left/right window-corner horizontal refraction
+    float cornerR = max(cmd.cornerRadius, 1.0);
+    float uLeft = clamp(1.0 - lx / cornerR, 0.0, 1.0);
+    float uRight = clamp(1.0 - rx / cornerR, 0.0, 1.0);
+    float dx = (pow(uLeft, 2.15) - pow(uRight, 2.15)) * 10.5 * edgeMask * (0.45 + 0.55 * uTop);
+
+    float2 D = float2(dx, dy);
+
+    // 3. Progressive glass blur profile:
+    //  - Crystal-clear liquid glass at frost = 0
+    //  - Smoothly softens both the reflected lip and toolbar body as user frost rises (0..24pt)
+    //  - Always tapers cleanly to 0pt sharp content by h + fadeBottom
+    float blurPt = cmd.frost * 0.88 * edgeMask;
+
+    // 4. 5-band optical crown-glass chromatic dispersion
+    float dispScale = clamp(cmd.dispersion, 0.0, 0.35) / 0.145;
+    float dispMag = length(D);
+    // Longitudinal dispersion along the refraction vector (gently capped for organic glass fringes)
+    float2 dispLongBase = (dispMag > 0.001)
+        ? (D / dispMag) * min(dispMag * 0.080 * dispScale, 1.95 * dispScale)
+        : float2(0.0);
+
+    // Lateral prism dispersion across the steep curved top meniscus (cyan left / warm red right)
+    float lipSlope = pow(uTop, 1.35);
+    float dispLatBase = -1.35 * lipSlope * dispScale;
+
+    float3 accum = float3(0.0);
+    float accumA = 0.0;
+    bool needsDispersion = (dispScale > 0.001) && (dispMag > 0.6 || lipSlope > 0.01);
+    if (needsDispersion) {
+        for (int i = 0; i < 5; ++i) {
+            float lam = lambdas[i];
+            float2 dispOffset = dispLongBase * lam + float2(dispLatBase * lam, 0.0);
+            float2 sp = P + D + dispOffset;
+            float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, sp, invVp, clampMinPt, clampMaxPt, blurPt);
+            accum += s4.rgb * weights[i];
+            accumA += s4.a * 0.20;
+        }
+    } else {
+        float4 s4 = sampleProgressiveBlur(sharpTex, medTex, heavyTex, linSamp, P + D, invVp, clampMinPt, clampMaxPt, blurPt);
+        accum = s4.rgb;
+        accumA = s4.a;
+    }
+
+    float4 sharpOrig4 = sharpTex.sample(linSamp, in.uv);
+    float bodySat = mix(cmd.saturation, 1.12, lipSlope);
+    float vibScale = mix(1.0, bodySat, edgeMask);
+    float topGlint = pow(1.0 - clamp(ly / 2.4, 0.0, 1.0), 2.0);
+    float tintStrength = clamp(cmd.tintColor.a, 0.0, 1.0);
+    float tintAlpha = tintStrength * edgeMask;
+    float finalMix = clamp(cmd.opacity * edgeMask, 0.0, 1.0);
+    float ceiling = max(cmd.hdrHeadroom, 1.0);
+
+    if (accumA < 0.995 || sharpOrig4.a < 0.995) {
+        float a = clamp(accumA, 0.0, 1.0);
+        float3 rgb = (a > 1e-4) ? (accum / a) : float3(0.0);
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = max(float3(0.0), mix(float3(luma), rgb, vibScale));
+        float3 premul = rgb * a;
+        premul = cmd.tintColor.rgb * tintAlpha + premul * (1.0 - tintAlpha);
+        float outA = tintAlpha + a * (1.0 - tintAlpha);
+        float4 res = mix(sharpOrig4, float4(premul, outA), finalMix);
+        return float4(min(res.rgb, float3(ceiling)), clamp(res.a, 0.0, 1.0));
+    }
+
+    // 5. Vibrancy preservation: rich body glow, restrained optical crown-glass dispersion in the curved lip
+    float luma = dot(accum, float3(0.2126, 0.7152, 0.0722));
+    accum = max(float3(0.0), mix(float3(luma), accum, vibScale));
+
+    // 6. Subtle top-edge luminous bevel glint & adaptive light/dark tint
+    if (cmd.darkMode == 0u) {
+        float lightLift = (0.018 * (1.0 - smoothstep(0.0, cmd.h, ly)) * step(0.001, tintStrength)
+                         + 0.030 * topGlint) * edgeMask;
+        accum = mix(accum, float3(1.0), clamp(lightLift, 0.0, 0.10));
+    } else {
+        accum += float3(0.045 * topGlint * edgeMask);
+    }
+
+    accum = mix(accum, cmd.tintColor.rgb, tintAlpha);
+
+    float3 result = mix(sharpOrig4.rgb, accum, finalMix);
+    if (cmd.darkMode == 0u && ceiling > 1.001) {
+        result *= mix(1.0, ceiling, finalMix);
+    }
+    return float4(min(result, float3(ceiling)), 1.0);
 }

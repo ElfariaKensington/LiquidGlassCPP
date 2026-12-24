@@ -323,3 +323,37 @@ enable protection with `enableSecureEntry()` before receiving sensitive
 text. `AlertPrompt::secure` enables the same behavior in an alert prompt.
 The application remains responsible for its credential store; discarding the
 field value does not guarantee memory zeroization.
+
+## Application appearance
+
+The default material and system fonts work without startup configuration. To select
+more translucent menus, popovers and capsule controls, call
+`lg::setDefaultMaterialStyle(lg::MaterialStyle::Vibrant)` before creating the first
+window or renderer. New element contexts inherit that style. The standard style
+keeps the existing menu blur behavior.
+
+For embedded fonts, include `appearance.hpp` and call `lg::setEmbeddedFonts` once
+during startup. The host owns the bytes. Keep them alive for the entire process.
+Pass four font byte spans in regular, medium, semibold and bold order, a symbol
+font span and both family names. These names must match the font metadata for
+DirectWrite. An incomplete or duplicate registration returns false.
+
+```cpp
+lg::EmbeddedFonts fonts{{regular, medium, semibold, bold}, symbols,
+                        L"Example Sans", L"Example Symbols"};
+if (!lg::setEmbeddedFonts(fonts)) return 1;
+```
+
+Use `lg::ToolbarReflection::Top` for a horizontal scroll edge or
+`lg::ToolbarReflection::Side` for a side rail. The optional final argument
+selects a Metal reflection pass. The other backends keep the standard
+refractive backdrop. Frost ranges from 0 to 24 points.
+
+```cpp
+lg::drawToolbarBackdrop(ctx, list, bounds, true, 8.f, tint, 1.f,
+                        lg::ToolbarReflection::Top);
+```
+
+On macOS, set `WindowConfig::macOSDropURLScheme` to a lowercase scheme without
+a colon to recognize additional plain-text URL drops. The empty default leaves
+custom schemes as plain text.

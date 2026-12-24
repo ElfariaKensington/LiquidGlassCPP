@@ -1253,7 +1253,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // stable instead of changing its phase classification per message.
             ie.precise = touchpad || continuing || rapidStream || delta % WHEEL_DELTA != 0 || (ie.ctrl && msg == WM_MOUSEWHEEL);
             // InputEvent uses logical pixels for precise scrolling and wheel
-            // steps for discrete scrolling. The browser scales steps itself.
+            // steps for discrete scrolling. The host scales steps itself.
             const float steps = float(delta) / WHEEL_DELTA;
             const float distance = ie.precise ? steps * 40.0f : steps;
             if (msg == WM_MOUSEHWHEEL) ie.dx = -distance;
@@ -2643,7 +2643,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             }
             app.tick(dt);
             if (!host.hwnd) continue;
-            // Keep timers, CEF, and background services alive without building
+            // Keep timers and background services alive without building
             // a full glass scene for a minimized or hidden window.
             if ((IsIconic(hwnd) || !IsWindowVisible(hwnd)) && !renderer.hasPendingCapture()) {
                 renderer.invalidateFrame();
@@ -2694,7 +2694,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
         }
         if (!presented && running && !appHost.quitRequested &&
             (!windows.empty() || appHost.lifecycle.keepAliveWithoutWindows)) {
-            // Wake on input, an available back buffer, or the next CEF tick.
+            // Wake on input, an available back buffer, or the next host deadline.
             const DWORD waitMs = visible ? (scrolling ? 8 : 16) : DWORD(std::clamp(bgInterval * 1000.0f, 10.0f, 50.0f));
             const DWORD ready = MsgWaitForMultipleObjectsEx(busyCount, frameEvents, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (ready < WAIT_OBJECT_0 + busyCount)

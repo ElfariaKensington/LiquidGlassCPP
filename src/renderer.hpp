@@ -97,6 +97,32 @@ struct alignas(16) GlassCmdGPU {
     float hdrRestingSheenOpacity = 0.0f; // Optional low-opacity panel-wide exposure lift
 };
 
+struct alignas(16) ToolbarReflectionCmdGPU {
+    float x, y, w, h;           // Toolbar glass region in logical pt
+    float fadeBottom;           // Scroll-edge progressive blur tail below y + h
+    float lipHeight;            // Curved top refractive reflection lip height in pt
+    float frost;                // User frost amount in pt (0..24)
+    float opacity;              // Master fade (0..1)
+
+    float refractionDepth;      // Max downward meniscus reflection reach at top edge in pt
+    float dispersion;           // 5-band spectral chromatic aberration strength
+    float cornerRadius;         // Window top-corner horizontal bevel radius in pt
+    float saturation;           // Vibrancy multiplier inside glass
+
+    Vec4 tintColor;             // Adaptive glass tint (light/dark)
+    Vec4 clipRect;              // Optional clip rect in logical pt (z <= 0 = unclipped)
+
+    float viewportW;
+    float viewportH;
+    uint32_t darkMode;
+    uint32_t mode;              // 0 = horizontal top toolbar glass, 1 = vertical rail glass
+
+    float hdrHeadroom;          // Extended-sRGB ceiling (1.0 = pure SDR, ~1.083 on XDR)
+    float pad0, pad1, pad2;
+};
+
+static_assert(sizeof(ToolbarReflectionCmdGPU) == 112, "Keep the Metal reflection uniforms in sync");
+
 struct alignas(16) UIRectCmdGPU {
     float x, y, w, h;
     float radius;
@@ -142,6 +168,8 @@ struct DrawList {
     BackdropUniforms backdrop{};
     // Tier 1: Base content & scrolled cards drawn onto the backdrop BEFORE glass
     std::vector<UIRectCmdGPU> backdropRects;
+    // Tier 1.5: Dedicated Liquid Glass toolbar reflection pass (samples Tier 1 before Tier 2 glass pills)
+    std::vector<ToolbarReflectionCmdGPU> toolbarReflections;
     // Tier 2: Main Liquid Glass surfaces (Sidebar, Cards, Toolbar, Buttons, Morphing Container, Dock)
     std::vector<GlassCmdGPU> glassMain;
     // Tier 3: Crisp UI elements & labels on top of main glass (also captured for chrome/overlay refraction!)
@@ -290,6 +318,7 @@ struct DrawList {
         popupIgnoresMouse = false;
         underlayPunchoutRect = {};
         backdropRects.clear();
+        toolbarReflections.clear();
         glassMain.clear();
         uiMainRects.clear();
         glassChrome.clear();

@@ -19,6 +19,7 @@ inline void appendCommands(DrawList& out, const DrawList& src) {
         if (!from.empty()) to.insert(to.end(), from.begin(), from.end());
     };
     append(out.backdropRects, src.backdropRects);
+    append(out.toolbarReflections, src.toolbarReflections);
     append(out.glassMain, src.glassMain);
     append(out.uiMainRects, src.uiMainRects);
     append(out.glassChrome, src.glassChrome);
@@ -433,7 +434,8 @@ public:
         if (!window.macOSNativeWindowButtons && c.visible)
             drawTrafficLights(ctx_, out, c.offsetX, c.offsetY, light_ >= 0, &c,
                               ctx_.windowActive, heldLight_ == light_ ? light_ : -1);
-        stats_.lastCommands = out.glassMain.size() + out.glassChrome.size() + out.glassOverlay.size() +
+        stats_.lastCommands = out.toolbarReflections.size() +
+            out.glassMain.size() + out.glassChrome.size() + out.glassOverlay.size() +
             out.glassTopLens.size() + out.backdropRects.size() + out.uiMainRects.size() +
             out.uiOverlayRects.size() + out.images.size() + out.texts.size();
         stats_.lastBuildMs = std::chrono::duration<double,std::milli>(Clock::now()-start).count();

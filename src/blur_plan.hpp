@@ -22,6 +22,7 @@ inline bool constantGlassInput(const DrawList& list, GlassInput input) {
         !(u.style == uint32_t(BackdropStyle::PureSurface) && u.sidebarWidth <= 0)) return false;
     const bool main = input == GlassInput::Main;
     if ((!main && input != GlassInput::Backdrop) || !list.backdropRects.empty() ||
+        !list.toolbarReflections.empty() ||
         (main && !list.uiMainRects.empty())) return false;
     for (const auto& text : list.texts) if (text.tier <= int(main)) return false;
     for (const auto& image : list.images)
