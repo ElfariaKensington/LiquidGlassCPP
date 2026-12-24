@@ -87,6 +87,37 @@ int main() {
     assert(out.texts[3].weight == FontWeight::Bold && out.texts[3].color.x == 1);
     assert(out.texts[3].clipRect.x > layout.rows[2].x + 20);
 
+    // A single moving mask spans adjacent labels even before the host commits selection.
+    {
+        SidebarConfig test;
+        test.selection.mode = SidebarSelectionConfig::Mode::LiquidGlassBubble;
+        test.selection.tintFollowsBubble = true;
+        std::vector<SidebarItem> rows(2);
+        for (auto& row : rows) {
+            row.label = "Row";
+            row.sfIcon = "sf:star";
+            row.style.labelColor = row.style.iconColor = Vec4::hex(0);
+            row.style.selectedLabelColor = row.style.selectedIconColor = Vec4::hex(0xff0000);
+        }
+        auto l = layoutSidebar({0,0,180,240}, rows, test, {.floating=true});
+        auto mark = l.rows[0];
+        mark.y = l.rows[0].center().y;
+        DrawList frame;
+        drawSidebarContent(ctx, frame, theme, l, rows, test, {.selected=0, .lift=1, .selectionFrame=mark});
+        assert(frame.texts.size() == 4 && frame.glassTopLens.size() == 1);
+        for (const auto& t : frame.texts) {
+#ifdef __APPLE__
+            const auto& shape = frame.glassTopLens[0].shapes[0];
+            assert(t.tint == 1 && frame.textTints.size() == 1);
+            const auto& tint = frame.textTints.front();
+            assert(tint.frame.center().y == shape.cy && tint.frame.h == 2 * shape.hy);
+            assert(tint.color.x == 1 && t.color.x == 0);
+#else
+            assert(t.color.x > 0 && t.color.x < 1);
+#endif
+        }
+    }
+
     calls.clear();
     out.clear();
     item.customBackground = record('B');

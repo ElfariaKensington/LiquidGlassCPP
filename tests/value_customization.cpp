@@ -69,6 +69,80 @@ void switchTest() {
     check(count == 3);
 }
 
+void switchTrackingTest() {
+    for (bool animated : {false, true}) {
+        Switch s;
+        s.frame = {0, 0, 46, 22};
+        s.config.knobWidth = 26;
+        s.animated = animated;
+        int changes = 0;
+        s.onChange = [&](bool v) { check(v); ++changes; };
+        float center = 0;
+        s.drawThumb = [&](auto&, auto&, Rect r, ControlState) { center = r.center().x; };
+        auto sample = [&](float x) {
+            check(s.input(mouse(E::MouseMove, x)));
+            s.tick(.016f, !animated);
+            DrawList out;
+            s.draw({}, out);
+            check(std::abs(center - x) < .01f && changes == 0);
+        };
+        check(s.input(mouse(E::MouseDown, 15)));
+        sample(20);
+        sample(26);
+        for (int i = 0; i < 360; ++i) s.tick(1.f / 120);
+        check(!s.needsAnimation() && !changes);
+        sample(21);
+        check(s.input(mouse(E::MouseUp, 21)) && !s.value() && !changes);
+        s.tick(1);
+        check(s.input(mouse(E::MouseDown, 15)));
+        sample(26);
+        check(s.input(mouse(E::MouseUp, 26)) && s.value() && changes == 1);
+        DrawList out;
+        s.draw({}, out);
+        check(std::abs(center - (animated ? 26 : 31)) < .01f);
+        s.tick(1);
+        s.draw({}, out);
+        check(std::abs(center - 31) < .01f);
+        check(s.input(mouse(E::MouseDown, 31)));
+        check(s.input(mouse(E::MouseMove, 18)));
+        check(s.input(E::signal(E::Cancel)) && s.value() && changes == 1);
+    }
+}
+
+void tabTrackingTest() {
+    SegmentedControl s;
+    s.frame = {0, 0, 300, 30};
+    s.labels = {"One", "Two", "Three"};
+    s.continuous = false;
+    int commits = 0;
+    s.onCommit = [&](int) { ++commits; };
+    auto outside = [](E::Type type, float x) {
+        auto e = mouse(type, x);
+        e.y = -20;
+        return e;
+    };
+    auto drag = [&] {
+        check(s.input(mouse(E::MouseDown, 50)));
+        check(s.input(outside(E::MouseMove, 250)) && !commits);
+    };
+    drag();
+    check(s.input(outside(E::MouseUp, 250)) && !commits && s.value() == 0);
+    s.tracksOutside = true;
+    drag();
+    check(s.value() == 2);
+    check(s.input(E::signal(E::FocusLost)) && !commits && s.value() == 0);
+    s.setSegmentEnabled(1, false);
+    drag();
+    check(s.input(outside(E::MouseUp, 150)) && !commits && s.value() == 0);
+    drag();
+    check(s.input(outside(E::MouseUp, 350)) && commits == 1 && s.value() == 2);
+    check(s.input(mouse(E::MouseDown, 250)));
+    check(s.input(outside(E::MouseUp, 250)) && commits == 1);
+    check(s.input(mouse(E::MouseDown, 250)));
+    check(s.input(outside(E::MouseMove, -50)) && s.value() == 0);
+    check(s.input(mouse(E::MouseUp, 50)) && commits == 2 && s.value() == 0);
+}
+
 void segmentedTest() {
     SegmentedControl s;
     s.frame = {0, 0, 300, 0};
@@ -182,6 +256,8 @@ void segmentModesTest() {
 int main() {
     sliderTest();
     switchTest();
+    switchTrackingTest();
+    tabTrackingTest();
     segmentedTest();
     verticalSliderTest();
     segmentModesTest();

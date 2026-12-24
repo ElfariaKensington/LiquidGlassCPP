@@ -169,7 +169,9 @@ Use `Transition::Identity` for immediate changes, `MatchedGeometry` for rectangl
 | Area | Entry points and limits |
 | --- | --- |
 | Buttons | `GlassButton::Behavior` supports momentary, toggle and radio interactions. Use `allowsMixedState`, alternate labels and icons, image positions, key equivalents and opt-in repeat. Radio group exclusivity belongs to the host. |
-| Sliders and switches | Set `continuous = false` to defer changes until commit. Sliders support vertical orientation, tick snapping, alternate increments and tick hit testing. |
+| Sidebar bubble | With `LiquidGlassBubble`, set `selection.tintFollowsBubble` and supply the moving `SidebarState::selectionFrame`. Metal colors the covered parts of glyphs and icons. Other renderers blend the label color by vertical overlap. |
+| Tab strips | Set `SegmentedControl::tracksOutside` for single-selection tabs. A horizontal drag stays attached to the row and clamps to the end segments. Use `onCommit` to switch pages on release. Escape and focus loss cancel the drag. |
+| Sliders and switches | Switches preview thumb travel continuously and send changes on release by default. Set `continuous = true` for live switch changes or `false` for release-only sliders. Sliders support vertical orientation, tick snapping, alternate increments and tick hit testing. |
 | Segments | Choose single, multiple or momentary tracking. Set widths, tags, alignment and distribution. Supply `measureSegment` for measured label widths. The fallback estimates width. |
 | Fields | Configure `editor.isEditable`, `isSelectable`, alignment, undo, `inputFilter` and `shouldChangeText`. Range APIs use UTF-8 byte offsets. `maximumCharacters` counts Unicode scalars. Use `shouldBeginEditing`, `shouldEndEditing`, `validateSubmit` and `onRequestCompletion` for host policy. |
 | Search | `SearchPolicy` controls immediate, deferred or submission-only delivery through `onSearch`. Deferred delivery requires ticks. `maximumRecents` defaults to zero. The optional history stays in memory. |
@@ -357,3 +359,9 @@ lg::drawToolbarBackdrop(ctx, list, bounds, true, 8.f, tint, 1.f,
 On macOS, set `WindowConfig::macOSDropURLScheme` to a lowercase scheme without
 a colon to recognize additional plain-text URL drops. The empty default leaves
 custom schemes as plain text.
+
+## Embedded Metal overlays
+
+The Swift Package Manager product `LiquidGlassMetal` provides the C++ headers, Metal renderer and matching shader bundle for macOS hosts with their own window and event loop. Include the generated resource bundle when packaging a command-line build inside an app.
+
+Call `resize` with pixel dimensions and scale, then `setPopupBackdrop(color, image, frame)` with a background color and optional image in point coordinates. Refresh the snapshot when the background changes or the layer resizes. Draw the transparent foreground with `renderPopup`. The backdrop is sampled without being presented. For inactive windows, `ElementContext::retainInactiveGlass` keeps the original glass material. Use `MetalRenderer::setDarkBevel(radius, strength, verticalGain)` to adjust dark appearance highlights.

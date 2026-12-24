@@ -16,6 +16,7 @@ template<class D, class T, class Config> class ValueControl {
   protected:
     enum class Edit { Assign, Key, Begin, Drag, End, Cancel };
     void settle(Edit, T, bool&, bool&) {}
+    float dragPosition(float target) const { return target; }
     bool acceptsAlt() const { return false; }
     float axis(const InputEvent& e) const { return e.x; }
     bool commits() const { return true; }
@@ -24,9 +25,11 @@ template<class D, class T, class Config> class ValueControl {
     void update(T next, Edit edit) {
         auto old = value();
         current_ = control().normalize(next);
-        auto target = float(current_);
+        float target = float(current_);
+        if (edit == Edit::Drag) target = control().dragPosition(target);
         bool animate = edit == Edit::Assign || edit == Edit::Key || edit == Edit::End;
-        if (animated && animate && current_ != old)
+        if (animated && animate && (current_ != old ||
+            (edit == Edit::End && position_.value() != target)))
             position_.animateTo(target, transition.value_or(Playback{
                 config.spring.response, Animation::spring(1, config.spring.damping)}));
         else if (!animate || !animated)
@@ -54,7 +57,7 @@ template<class D, class T, class Config> class ValueControl {
     ControlState state_;
     float pointerX_ = 0, downX_ = 0;
     float position() const {
-        return animated && position_.running() ? position_.value() : float(value());
+        return state_.pressed || (animated && position_.running()) ? position_.value() : float(value());
     }
     Rect scaled(Rect r) const {
         float scale = state_.pressed ? config.spring.pressScale : state_.hovered ? config.spring.hoverScale : 1;
@@ -111,7 +114,7 @@ template<class D, class T, class Config> class ValueControl {
     std::function<bool(Rect, Vec2)> hitTest;
     ControlPainter drawTrack, drawThumb, drawLabel;
     // With continuous off, value() previews the drag and onChange waits for release.
-    bool continuous = true;
+    bool continuous = !std::is_same_v<Config, SwitchConfig>;
     std::function<void(T)> onChange, onCommit;
     std::function<void(bool)> onEditingChanged;
 
@@ -135,7 +138,7 @@ template<class D, class T, class Config> class ValueControl {
         if (!animated) return false;
         // Once the lens has retracted its invisible gel need not keep
         // waking the window. The next gesture starts with a fresh tracker.
-        return position_.running() || lift_.moving() ||
+        return position_.running() || lift_.moving() || lift_.target != float(state_.pressed) ||
                (state_.pressed && (std::abs(gel_.dragVelX) > .01f || gel_.wobble.moving()));
     }
     void tick(float seconds, bool reducedMotion = false) {
@@ -150,7 +153,7 @@ template<class D, class T, class Config> class ValueControl {
             stepLensBubbleSpring(lift_, lifting, seconds);
             gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
         } else {
-            position_.snap(float(value()));
+            if (!state_.pressed) position_.snap(float(value()));
             lift_.snap(state_.pressed);
             gel_.reset();
         }
@@ -325,6 +328,13 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
     bool selected() const { return value(); }
     bool normalize(bool x) const { return x; }
     bool dragged_ = false;
+    float thumbPad(Rect r) const { return std::min(r.w / 2, config.knobWidth / 2 + 2); }
+    float dragPosition(float target) const {
+        if (!dragged_) return target;
+        const auto r = bounds();
+        const float pad = thumbPad(r), travel = r.w - 2 * pad;
+        return travel > 0 ? clampf((pointerX_ - r.x - pad) / travel, 0, 1) : target;
+    }
     bool pointer(const InputEvent& e, bool original) {
         if (e.type == InputEvent::MouseDown) dragged_ = false;
         if (std::abs(e.x - downX_) > 3) dragged_ = true;
@@ -371,7 +381,7 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
                                    (c.darkMode ? 0.42f : 0.28f) * (1.f - t)), 1.35f));
             }
         }
-        float pad = std::min(r.w / 2, config.knobWidth / 2 + 2);
+        float pad = thumbPad(r);
         knob(c, out, r, lerpf(r.x + pad, r.right() - pad, t), config.knobWidth, config.knobHeight,
              config.knobColor.value_or(Vec4::hex(0xffffff)), true);
         finish(c, out, r);
@@ -385,6 +395,8 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     enum class Distribution { FillEqually, Fit, Fill, FillProportionally };
     enum class Alignment { Leading, Center, Trailing };
     TrackingMode trackingMode = TrackingMode::SelectOne;
+    // Tab strips can keep a horizontal drag attached to the row beyond its bounds.
+    bool tracksOutside = false;
     Distribution distribution = Distribution::FillEqually;
     std::vector<std::string> labels;
     // Return the intrinsic width in points, including padding, for non-equal layouts.
@@ -455,10 +467,17 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     }
     int candidate_ = -1;
     bool navigating_ = false;
+    bool dragging_ = false;
     bool accepts(float x) const { return isSegmentEnabled(hit(layout(), x)); }
     bool commits() const { return candidate_ >= 0; }
     int pointer(const InputEvent& e, int original) {
-        candidate_ = state_.hovered ? hit(layout(), e.x) : -1;
+        if (e.type == InputEvent::MouseDown) dragging_ = false;
+        if (tracksOutside && trackingMode == TrackingMode::SelectOne && std::abs(e.x - downX_) > 3)
+            dragging_ = true;
+        auto slots = layout();
+        candidate_ = state_.hovered ? hit(slots, e.x) : -1;
+        if (dragging_ && !slots.empty())
+            candidate_ = hit(slots, clampf(e.x, slots.front().x, slots.back().right()));
         if (!isSegmentEnabled(candidate_)) candidate_ = -1;
         return candidate_ >= 0 ? candidate_ : original;
     }

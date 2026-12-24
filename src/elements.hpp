@@ -71,6 +71,7 @@ struct ElementContext {
     bool frostedToolbar = false; // The non-refractive Default toolbar only.
 
     MaterialStyle materialStyle = defaultMaterialStyle();
+    bool retainInactiveGlass = false;
 
     // Optional appearance selection for a host-supplied, opaque sRGB
     // background sample. The glass shader still samples the actual scene.
@@ -205,7 +206,7 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
                                 float sx = 1.0f, float sy = 1.0f) {
     // Glass panels and controls retain their material and elevation when a
     // window loses focus. Only interaction and HDR response become inactive.
-    const bool retainsMaterial = variant == GlassVariant::Regular ||
+    const bool retainsMaterial = ctx.retainInactiveGlass || variant == GlassVariant::Regular ||
                                  variant == GlassVariant::Menu ||
                                  variant == GlassVariant::ControlPill ||
                                  variant == GlassVariant::Tinted;

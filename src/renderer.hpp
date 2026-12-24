@@ -196,7 +196,27 @@ struct DrawList {
         float drawScale = 1.0f; // GPU quad scale during animations
         bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
         bool snapToPixels = true; // Disable for continuously translated scroll content.
+#ifdef __APPLE__
+        uint16_t tint = 0; // One-based index into the owning draw list.
+#endif
     };
+#ifdef __APPLE__
+    struct TextTint {
+        Rect frame;
+        Vec4 color;
+        float radius;
+        bool operator==(const TextTint&) const = default;
+    };
+    std::vector<TextTint> textTints;
+    void tintLastText(TextTint tint) {
+        if (texts.empty()) return;
+        if (textTints.empty() || textTints.back() != tint) {
+            if (textTints.size() == UINT16_MAX) return;
+            textTints.push_back(tint);
+        }
+        texts.back().tint = uint16_t(textTints.size());
+    }
+#endif
     std::vector<TextCall> texts;
     std::vector<ImageCall> images;
 
@@ -328,6 +348,9 @@ struct DrawList {
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();
+#ifdef __APPLE__
+        textTints.clear();
+#endif
         images.clear();
         textCursor = false;
         cursorShape = CursorShape::Arrow;
@@ -368,6 +391,11 @@ public:
     bool hasPendingCapture() const;
 #ifdef __APPLE__
     bool canPauseDisplayLink() const;
+    void setDarkBevel(float radius, float strength, float verticalGain);
+    // Supply the scene behind a transparent Metal overlay without presenting it.
+    // Refresh after resize or a background change, then call renderPopup.
+    bool setPopupBackdrop(Vec4 color, const Image& image = {}, Rect frame = {},
+                          ImageScale scale = ImageScale::Stretch);
     // Release temporary Metal targets while keeping the presented frame.
     void releaseTransientResources();
 #endif

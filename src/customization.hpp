@@ -144,6 +144,7 @@ struct SidebarSelectionConfig {
     std::optional<float> cornerRadius;
     bool animateSlide = true;
     bool enableDragGlide = true;
+    bool tintFollowsBubble = false;
     float liftExpandW = 10.0f;
     float liftExpandH = 8.0f;
     GlassStyleOverride bubbleGlass; // Full glass tint/refraction/blur/rim/dispersion/shadow for Glass bubble
