@@ -87,15 +87,15 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             break;
 
         case GlassVariant::Menu:
-            // Calibrated 1:1 to reference Liquid Glass menu (CD7B951B):
-            // Deep 32x Gaussian blur, rich background color transmission, airy translucent glass veil, delicate specular rim.
+            // Calibrated 1:1 to macOS 27 Liquid Glass Menus:
+            // Deep frosted blur, bright airy light-mode luminance floor, restrained saturation, delicate specular rim.
             p.refractionAmount   = 22.0f;
             p.refractionHeight   = 12.0f;
             p.blurMix            = 1.00f;
-            p.saturation         = darkMode ? 1.50f : 1.48f;
+            p.saturation         = darkMode ? 1.50f : 1.16f;
             p.faceWhite          = darkMode ? 0.96f : 1.00f;
-            p.faceBlack          = darkMode ? 0.08f : 0.16f;
-            p.maxLuma            = darkMode ? 0.56f : 0.99f;
+            p.faceBlack          = darkMode ? 0.08f : 0.32f;
+            p.maxLuma            = darkMode ? 0.56f : 1.00f;
             p.rimHighlightAmount = darkMode ? 0.52f : 0.72f;
             p.rimSpreadRad       = 2.0943951f;
             p.bleedAmount        = 0.18f;
@@ -104,7 +104,7 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.shadowBlur         = 26.0f;
             p.shadowAlpha        = darkMode ? 0.30f : 0.12f;
             p.fillColor          = darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
-                                            : Vec4::rgba(0.99f, 0.99f, 1.00f, 0.40f);
+                                            : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.56f);
             break;
 
         case GlassVariant::Dock:

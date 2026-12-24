@@ -522,7 +522,7 @@ class ContextMenu {
             auto &surface = out.glassOverlay.back();
             surface.menuSurface = 1;
             applyMenuShadow(ctx, surface);
-            if (!ctx.darkMode) surface.fillColor = Vec4::rgba(0.99f, 0.99f, 1.00f, panel.picker ? .44f : .40f);
+            if (!ctx.darkMode) surface.fillColor = Vec4::rgba(0.98f, 0.98f, 0.99f, panel.picker ? .58f : .56f);
             applyGlassOverride(out.glassOverlay.back(), glassStyle);
             float left = frame.x + active_.menuPaddingX;
             float right = frame.right() - active_.menuPaddingX;

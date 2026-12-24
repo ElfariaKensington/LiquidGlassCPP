@@ -686,6 +686,11 @@ class Checkbox {
 
     bool checked() const { return checked_; }
     float animationProgress() const { return anim_; }
+    bool isAnimating() const {
+        if (!config.animate) return false;
+        const float target = (checked_ || mixed) ? 1.f : 0.f;
+        return std::abs(anim_ - target) > 0.001f;
+    }
     void setChecked(bool v, bool snap = false) {
         checked_ = v;
         if (snap || !config.animate) anim_ = (checked_ || mixed) ? 1.f : 0.f;

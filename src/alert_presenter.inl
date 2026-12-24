@@ -71,6 +71,7 @@ class AlertPresenter {
     float scroll_ = 0, maxScroll_ = 0;
     bool closing_ = false;
     float openedAt_ = -1.f, closedAt_ = -1.f, closeStartP_ = 1.f, lastP_ = 0.f, lastTime_ = 0.f;
+    float suppressionAnim_ = 0.f, closingSuppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
     AlertOptions closingOptions_;
     bool closingSuppression_ = false;
 
@@ -144,6 +145,7 @@ class AlertPresenter {
             closingOptions_.accessory.draw = {};
             closingOptions_.accessory.input = {};
             closingSuppression_ = suppressionChecked_;
+            closingSuppressionAnim_ = suppressionAnim_;
         }
         session_.reset();
         field_.blur(); field_.setValue({});
@@ -225,6 +227,16 @@ public:
     AlertAppearance appearance;
     bool isOpen() const { return bool(completion_); }
     bool isRendered() const { return bool(completion_) || closing_; }
+    bool isAnimating() const {
+        if (closing_) return true;
+        if (!isOpen()) return false;
+        if (openedAt_ < 0.f || lastP_ < 0.999f) return true;
+        if (options_.suppression) {
+            const float target = suppressionChecked_ ? 1.f : 0.f;
+            if (std::abs(suppressionAnim_ - target) > 0.001f) return true;
+        }
+        return false;
+    }
     Rect frame() const { return frame_; }
     bool suppressionChecked() const { return suppressionChecked_; }
     std::string promptText() const { return options_.prompt ? field_.value() : std::string{}; }
@@ -244,9 +256,10 @@ public:
         };
         if (!validID(options.defaultActionID) || !validID(options.cancelActionID)) return false;
         options_ = std::move(options); completion_ = std::move(completion);
-        closing_ = false; openedAt_ = -1.f; closingOptions_ = {};
+        closing_ = false; openedAt_ = -1.f; prevDrawTime_ = -1.f; closingOptions_ = {};
         session_ = std::make_shared<char>();
         suppressionChecked_ = options_.suppression && options_.suppression->checked;
+        suppressionAnim_ = suppressionChecked_ ? 1.f : 0.f;
         field_.blur(); field_.editor = TextEditState{}; field_.frame = {};
         field_.overlay = true; field_.config.showClearButton = false;
         if (options_.prompt) {
@@ -340,6 +353,9 @@ public:
     }
 
     void draw(const ElementContext& ctx, DrawList& out, Renderer& renderer) {
+        const float dt = (prevDrawTime_ >= 0.f && ctx.time >= prevDrawTime_)
+            ? std::min(0.1f, ctx.time - prevDrawTime_) : 0.f;
+        prevDrawTime_ = ctx.time;
         lastTime_ = ctx.time;
         if (!isOpen() && !closing_) return;
         float p = 1.f;
@@ -445,7 +461,10 @@ public:
             if (live) suppressionRect_ = sr;
             ControlState state;
             state.focused=live && ctx.windowActive&&focused_==suppressionTarget;state.pressed=live && pressed_==suppressionTarget&&sr.contains(ctx.mouse);
-            drawCheckbox(ctx,out,theme,x,y+(messageLine-16)*.5f,suppChecked,suppression.empty()?std::string{}:suppression.front(),controlClip,nullptr,state,false,true);
+            const float checkProgress = live
+                ? stepCheckboxAnim(suppressionAnim_, suppChecked, dt, 0.14f, true)
+                : (closingSuppressionAnim_ * closingSuppressionAnim_ * (3.f - 2.f * closingSuppressionAnim_));
+            drawCheckbox(ctx,out,theme,x,y+(messageLine-16)*.5f,suppChecked,suppression.empty()?std::string{}:suppression.front(),controlClip,nullptr,state,false,true,checkProgress);
             for(size_t i=1;i<suppression.size();++i)putTextCmd(ctx,out,suppression[i],x+24,y+(float(i)+.5f)*messageLine,appearance.messageSize,FontWeight::Regular,theme.textPrimary,0,2,clip);
             y+=suppressionHeight;
         }
