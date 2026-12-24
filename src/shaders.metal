@@ -873,8 +873,17 @@ fragment float4 glass_frag(FullscreenOut in [[stage_in]],
         glassCol *= mix(1.0, cmd.maxLuma / max(1e-4, luma), 0.75);
     }
 
-    // Face fill tint
-    glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a);
+    // Face fill tint (macOS 27 Light Menus lift underlying dark media via luminosity blend
+    // so light context menus stay bright and crisp without muddying colors or blowing out bright pages)
+    if ((menu || popover) && !dark && cmd.fillColor.a > 0.001) {
+        float fillLuma = dot(cmd.fillColor.rgb, float3(0.2126, 0.7152, 0.0722));
+        float curLuma  = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
+        float targetLuma = mix(curLuma, fillLuma, cmd.fillColor.a);
+        float3 lifted = clamp(glassCol + (targetLuma - curLuma), 0.0, 1.0);
+        glassCol = mix(mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a), lifted, 0.50);
+    } else {
+        glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a);
+    }
 
     // Vibrant tintColor (rich vibrant fill preserving specular rim!)
     if (cmd.tintColor.a > 0.001) {

@@ -372,7 +372,8 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
     bool alt   = (mods & NSEventModifierFlagOption) != 0;
     bool ctrl  = (mods & NSEventModifierFlagControl) != 0;
     NSString* rawChars = ev.charactersIgnoringModifiers;
-    char ch = (rawChars.length > 0) ? (char)[rawChars characterAtIndex:0] : 0;
+    unichar u0 = (rawChars.length > 0) ? [rawChars characterAtIndex:0] : 0;
+    char ch = (u0 > 0 && u0 < 0x80) ? (char)u0 : 0;
     if (cmd && !shift && !alt && !ctrl) {
         if (ch == 'q' || ch == 'Q') {
             [NSApp terminate:nil];
@@ -407,16 +408,19 @@ static lg::ScrollPhase eventPhase(NSEvent* event) {
     self.app->onInput(ie);
     return YES;
 }
+static void stripNonChordKeyEquivalents(NSMenu* menu);
+
 - (BOOL)performKeyEquivalent:(NSEvent*)ev {
     if (ev.type == NSEventTypeKeyDown) {
-        const NSEventModifierFlags chordMods =
-            ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
-        if (!chordMods) return NO;
+        if (NSApp.mainMenu) stripNonChordKeyEquivalents(NSApp.mainMenu);
+        const bool hasCmd = (ev.modifierFlags & NSEventModifierFlagCommand) != 0;
+        const bool isCtrlTab = !hasCmd && ((ev.modifierFlags & NSEventModifierFlagControl) != 0) && ev.keyCode == 48;
+        if (!hasCmd && !isCtrlTab) return NO;
         if (NSApp.mainMenu && NSApp.mainMenu.numberOfItems > 0 &&
             [NSApp.mainMenu performKeyEquivalent:ev]) {
             return YES;
         }
-        if (ev.modifierFlags & NSEventModifierFlagCommand) {
+        if (hasCmd) {
             return [self dispatchKeyEvent:ev];
         }
     }
@@ -1160,14 +1164,19 @@ static void applyItemState(NSMenuItem* nsItem, const lg::AppMenuItemState& state
 
 static void stripNonChordKeyEquivalents(NSMenu* menu) {
     if (!menu) return;
+    const SEL zoomFillSel = NSSelectorFromString(@"_zoomFill:");
+    const SEL zoomCenterSel = NSSelectorFromString(@"_zoomCenter:");
     for (NSMenuItem* item in menu.itemArray) {
         if (item.keyEquivalent.length > 0) {
-            const NSEventModifierFlags chordMods =
-                item.keyEquivalentModifierMask & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
-            if (!chordMods) {
+            const NSEventModifierFlags mask = item.keyEquivalentModifierMask;
+            const NSEventModifierFlags chordMods = mask & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+            const bool usesFnWithoutCmd = ((mask & NSEventModifierFlagFunction) != 0) &&
+                                          ((mask & NSEventModifierFlagCommand) == 0);
+            const bool isAppKitTilingZoom = (item.action == zoomFillSel || item.action == zoomCenterSel);
+            if (!chordMods || usesFnWithoutCmd || isAppKitTilingZoom) {
                 unichar ch = [item.keyEquivalent characterAtIndex:0];
                 const bool isFunctionKey = (ch >= NSF1FunctionKey && ch <= NSF35FunctionKey);
-                if (!isFunctionKey) {
+                if (!isFunctionKey || isAppKitTilingZoom) {
                     item.keyEquivalent = @"";
                     item.keyEquivalentModifierMask = 0;
                 }
@@ -1289,6 +1298,15 @@ static void wakeAllMacHostDisplays();
     if (windowsMenu) app.windowsMenu = windowsMenu;
     if (helpMenu) app.helpMenu = helpMenu;
     stripNonChordKeyEquivalents(mainMenu);
+    static dispatch_once_t keyWinStripOnce;
+    dispatch_once(&keyWinStripOnce, ^{
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidBecomeKeyNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification*) {
+            if (NSApp.mainMenu) stripNonChordKeyEquivalents(NSApp.mainMenu);
+        }];
+    });
 }
 
 - (void)clearMenuBar {

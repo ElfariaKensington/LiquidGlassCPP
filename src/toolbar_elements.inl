@@ -180,9 +180,9 @@ inline Vec2 drawToolbarIcon(const ElementContext &c, DrawList &out, Rect r, cons
                             bool hovered = false, bool pressed = false, ToolbarTransform transform = {}) {
     const auto [surface, scale, interactive] = transform;
     Rect frame = surface.w > 0 ? surface : r;
-    float h = hovered && b.enabled ? 1.f : 0.f;
-    float p = pressed && b.enabled ? 1.f : 0.f;
-    float emphasis = interactive && b.enabled ? clampf(h + p, 0, 1) : 0;
+    float h = c.windowActive && hovered && b.enabled ? 1.f : 0.f;
+    float p = c.windowActive && pressed && b.enabled ? 1.f : 0.f;
+    float emphasis = c.windowActive && interactive && b.enabled ? clampf(h + p, 0, 1) : 0;
     float a = b.enabled ? 1.f : .32f;
     Vec2 pt = r.center() + b.opticalOffset;
     pt.x = frame.center().x + (pt.x - frame.center().x) * scale;
