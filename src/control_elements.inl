@@ -252,6 +252,16 @@ public:
     }
 };
 
+inline Vec4 capsuleFill(const ElementContext& ctx, bool enabled, bool pressed) {
+    if (ctx.materialStyle == MaterialStyle::Vibrant) {
+        return ctx.darkMode
+            ? Vec4::rgba(.24f, .24f, .28f, enabled ? (pressed ? .56f : .42f) : .22f)
+            : Vec4::rgba(1.f, 1.f, 1.f, enabled ? (pressed ? .36f : .62f) : .34f);
+    }
+    const float alpha = clampf((ctx.darkMode ? .045f : .15f) * ctx.optFillAlpha, 0.f, .95f);
+    return Vec4::hex(0xffffff, enabled ? (pressed ? clampf(alpha * 1.35f, 0.f, .95f) : alpha) : alpha * .65f);
+}
+
 class GlassButton {
     ControlState state_{};
     bool captured_ = false;
@@ -450,10 +460,7 @@ class GlassButton {
                         if (!effect.style.fillColor) effect.style.fillColor = accent;
                     } else {
                         if (!effect.style.fillColor) {
-                            const float baseAlpha = clampf((dark ? .045f : .15f) * ctx.optFillAlpha, 0.f, .95f);
-                            const float effAlpha = state.enabled ? (pressed ? clampf(baseAlpha * 1.35f, 0.f, .95f) : baseAlpha)
-                                                                 : baseAlpha * 0.65f;
-                            effect.style.fillColor = Vec4::hex(0xffffff, effAlpha);
+                            effect.style.fillColor = capsuleFill(ctx, state.enabled, pressed);
                         }
                         if (pressed) {
                             if (effect.style.tintColor && effect.style.tintColor->w > 0.001f) {
@@ -571,12 +578,19 @@ inline void drawNativeGlassCapsuleBezel(const ElementContext& ctx, DrawList& out
     effect.clip = clip;
     effect.radius = -1.0f;
     effect.style.variant = GlassVariant::ControlPill;
-    const float baseAlpha = clampf((dark ? .045f : .15f) * ctx.optFillAlpha, 0.f, .95f);
-    effect.style.fillColor = Vec4::hex(0xffffff, state.enabled ? (pressed ? clampf(baseAlpha * 1.35f, 0.f, .95f) : baseAlpha)
-                                                               : baseAlpha * 0.65f);
+    effect.style.fillColor = capsuleFill(ctx, state.enabled, pressed);
     if (pressed) {
         effect.style.tintColor = dark ? Vec4::rgba(1.0f, 1.0f, 1.0f, 0.11f)
                                       : Vec4::rgba(0.0f, 0.0f, 0.0f, 0.095f);
+    }
+    if (ctx.materialStyle == MaterialStyle::Vibrant) {
+        effect.style.rimHighlightAmount = state.enabled ? (dark ? 0.48f : 0.56f) : (dark ? 0.22f : 0.26f);
+        effect.style.bleedAmount = state.enabled ? (dark ? 0.42f : 0.16f) : (dark ? 0.20f : 0.09f);
+        effect.style.shadowOffsetY = dark ? 1.5f : 1.0f;
+        effect.style.shadowBlur = dark ? 5.0f : 4.0f;
+        effect.style.shadowAlpha = state.enabled
+            ? (pressed ? (dark ? 0.08f : 0.02f) : (dark ? 0.12f : 0.04f))
+            : (dark ? 0.04f : 0.015f);
     }
     auto& layer = overlay ? out.glassOverlay : out.glassMain;
     const size_t before = layer.size();

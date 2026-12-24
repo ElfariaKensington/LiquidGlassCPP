@@ -231,6 +231,7 @@ static void compose() {
     DrawList out, src;
     auto record = [&](DrawList& list) {
         list.backdropRects.push_back({});
+        list.toolbarReflections.push_back({.w=128.f, .h=48.f, .frost=6.f});
         list.uiMainRects.push_back({});
         list.uiOverlayRects.push_back({});
         for (auto layer : {ImageLayer::Main, ImageLayer::Backdrop, ImageLayer::Overlay})
@@ -249,9 +250,51 @@ static void compose() {
     detail::FrameHistory history;
     history.remember(reference);
     assert(history.matches(out));
+    assert(out.toolbarReflections.size() == 2);
+    out.toolbarReflections.front().frost += 1.f;
+    assert(!history.matches(out));
+    assert(!history.matchesInput(out, detail::GlassInput::Backdrop));
+    out.clear();
+    assert(out.toolbarReflections.empty());
+}
+
+static void appearance() {
+    assert(!embeddedFonts());
+    assert(!setEmbeddedFonts({}));
+    assert(!embeddedFonts());
+
+    ElementContext original;
+    setDefaultMaterialStyle(MaterialStyle::Vibrant);
+    ElementContext vibrant;
+    assert(original.materialStyle == MaterialStyle::Standard);
+    assert(vibrant.materialStyle == MaterialStyle::Vibrant);
+    const Rect rect{20, 20, 160, 80};
+    auto menu = makeGlassCmd(original, rect, 12, GlassVariant::Menu);
+    auto bright = makeGlassCmd(vibrant, rect, 12, GlassVariant::Menu);
+    assert(bright.fillColor.w < menu.fillColor.w && bright.blurMix < menu.blurMix);
+    setDefaultMaterialStyle(MaterialStyle::Standard);
+
+    DrawList out;
+    drawToolbarBackdrop(original, out, rect, true, 32.f, {}, 0.f, ToolbarReflection::Top);
+    assert(out.glassMain.empty() && out.toolbarReflections.empty());
+    drawToolbarBackdrop(original, out, rect, true, 32.f, {}, .5f, ToolbarReflection::Top);
+    drawToolbarBackdrop(original, out, {0,0,44,480}, true, 4.f, {}, 1.f, ToolbarReflection::Side);
+#ifdef __APPLE__
+    assert(out.toolbarReflections.size() == 2 && out.glassMain.empty());
+    const auto& top = out.toolbarReflections.front();
+    const auto& side = out.toolbarReflections.back();
+    assert(top.frost == 24.f && top.fadeBottom > 0 && top.opacity == .5f);
+    assert(side.mode == 1 && side.fadeBottom == 0 && side.frost == 4.f);
+    assert(!detail::constantGlassInput(out, detail::GlassInput::Backdrop));
+    drawTabTrack(original, out, rect);
+    assert(out.glassMain.size() == 1 && out.glassMain.front().refractionAmount > 0);
+#else
+    assert(out.toolbarReflections.empty() && out.glassMain.size() == 2);
+#endif
 }
 
 int main() {
+    appearance();
     interactions();
     surfacesAndValues();
     invalidation();

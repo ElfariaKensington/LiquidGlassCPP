@@ -2,15 +2,51 @@
 #pragma once
 namespace lg {
 // The page begins at the lower edge of the floating controls. Keep the
-// same origin for drawing, hit testing and browser viewport sizing.
+// same origin for drawing, hit testing and viewport sizing.
 inline constexpr float toolbarGlassUnderlap = 8.f;
 
+
+// Metal supports an extra reflection pass. Other renderers use the regular scroll edge.
+enum class ToolbarReflection { Disabled, Top, Side };
 
 // Pass the actual chrome bounds. Only the refractive material extends into
 // the page. Frost controls the blur independently of the optical footprint.
 inline void drawToolbarBackdrop(const ElementContext& ctx, DrawList& out, Rect chrome,
-                                bool refractive, float frost, Vec4 tint, float opacity = 1.f) {
+                                bool refractive, float frost, Vec4 tint, float opacity = 1.f,
+                                ToolbarReflection reflection = ToolbarReflection::Disabled) {
     if (chrome.w <= 0.f || chrome.h <= 0.f || opacity <= .002f) return;
+#ifdef __APPLE__
+    if (refractive && reflection != ToolbarReflection::Disabled) {
+        const bool isVerticalRail = reflection == ToolbarReflection::Side;
+        ToolbarReflectionCmdGPU cmd{};
+        cmd.x = chrome.x;
+        cmd.y = chrome.y;
+        cmd.w = chrome.w;
+        cmd.h = chrome.h;
+        cmd.fadeBottom = isVerticalRail ? 0.f : 12.f;
+        cmd.lipHeight = isVerticalRail ? 0.f : std::min(9.5f, chrome.h * 0.22f);
+        cmd.frost = clampf(frost, 0.f, 24.f);
+        cmd.opacity = clampf(opacity, 0.f, 1.f);
+        cmd.refractionDepth = isVerticalRail ? 0.f : std::min(28.5f, chrome.h * 0.56f);
+        cmd.dispersion = 0.145f;
+        cmd.cornerRadius = 26.f;
+        cmd.saturation = ctx.darkMode ? 1.38f : 1.82f;
+        cmd.tintColor = tint;
+        cmd.clipRect = Vec4{0.f, 0.f, 0.f, 0.f};
+        cmd.viewportW = ctx.vpW;
+        cmd.viewportH = ctx.vpH;
+        cmd.darkMode = ctx.darkMode ? 1u : 0u;
+        cmd.mode = isVerticalRail ? 1u : 0u;
+        if (ctx.windowActive && !ctx.darkMode && ctx.displayHeadroom > 1.02f && ctx.hdrMaxHeadroom > 1.02f) {
+            const float lin = std::min(ctx.displayHeadroom, 1.20f);
+            cmd.hdrHeadroom = std::min(ctx.hdrMaxHeadroom, 1.055f * std::pow(lin, 1.f / 2.4f) - .055f);
+        } else {
+            cmd.hdrHeadroom = 1.0f;
+        }
+        out.toolbarReflections.push_back(cmd);
+        return;
+    }
+#endif
     const float edge = refractive ? 26.f : 0.f;
     // The adjustable frost belongs to Liquid Glass. Default has its own
     // fixed Gaussian radius, independent of the saved Liquid Glass setting.
@@ -243,7 +279,9 @@ inline void drawFloatingPanel(const ElementContext &c, DrawList &out, Rect box,
     cmd.shadowOffsetY = 6.f;
     cmd.shadowBlur = 18.f;
     cmd.shadowAlpha = (c.darkMode ? 0.24f : 0.095f) * c.optShadow;
-    if (!c.darkMode) cmd.fillColor = Vec4::hex(0xfefefe, .88f);
+    if (!c.darkMode) cmd.fillColor = c.materialStyle == MaterialStyle::Vibrant
+        ? Vec4::rgba(1.f, 1.f, 1.f, clampf(.16f * c.optFillAlpha, 0.f, .95f))
+        : Vec4::hex(0xfefefe, .88f);
     applyGlassOverride(cmd, panelStyle);
     out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
     out.glassOverlay.push_back(cmd);

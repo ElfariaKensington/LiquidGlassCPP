@@ -252,8 +252,33 @@ inline void drawTabTrack(const ElementContext &c, DrawList &out, Rect track) {
     const auto fill = c.darkMode
         ? Vec4::hex(c.frostedToolbar ? 0x373739 : c.blackBackdrop ? 0x1a1a1c : 0x373739, .62f)
         : toolbarInk(c, .09f);
-    if (out.glassMain.empty()) {
+    if (out.glassMain.empty() && out.toolbarReflections.empty()) {
         out.backdropRects.push_back(makeRectCmd(c, track, 18, fill));
+        return;
+    }
+    const bool hasToolbarGlass = !c.frostedToolbar && !out.toolbarReflections.empty();
+    if (hasToolbarGlass) {
+        auto surface = makeGlassCmd(c, track, 18, GlassVariant::ControlPill);
+        surface.refractionAmount = 16.0f * c.optRefract;
+        surface.refractionHeight = 10.0f * c.optBevel;
+        surface.blurMix = clampf(0.42f * c.optBlur, 0.f, 1.f);
+        surface.dispersion = 0.24f;
+        surface.saturation = (c.darkMode ? 1.28f : 1.24f) * c.optSaturation;
+        surface.fillColor = c.darkMode
+            ? Vec4::hex(c.blackBackdrop ? 0x1c1c1e : 0x2c2c2e, 0.48f)
+            : Vec4::hex(0xe8e8ec, 0.62f);
+        surface.faceWhite = c.darkMode ? 0.56f : 0.96f;
+        surface.faceBlack = c.darkMode ? 0.14f : 0.04f;
+        surface.rimHighlightAmount = (c.darkMode ? 0.22f : 0.16f) * c.optRim;
+        surface.shadowAlpha = (c.darkMode ? 0.14f : 0.025f) * c.optShadow;
+        surface.shadowBlur = 4.0f;
+        surface.shadowOffsetY = 1.0f;
+        surface.hdrRestingSheenOpacity = 0.f;
+        surface.hdrRestingExposure = (c.displayHeadroom > 1.02f && !c.darkMode) ? 1.65f : 1.f;
+        surface.hdrRestingRimStrength = (c.displayHeadroom > 1.02f && !c.darkMode) ? 0.90f : 0.f;
+        surface.hdrMaxHeadroom = toolbarGlassCeiling(surface, 1.46f);
+        surface.transparency = 0.f;
+        out.glassMain.push_back(surface);
         return;
     }
     // An existing glass layer (such as the toolbar's scroll-edge blur) must

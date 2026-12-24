@@ -12,10 +12,7 @@
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include <dwrite.h>
-#ifdef LG_EMBED_SAFARIUM_FONTS
 #include <dwrite_3.h>
-#include "safarium_ui_fonts.hpp"
-#endif
 #include <wrl/client.h>
 
 #include "renderer.hpp"
@@ -359,11 +356,9 @@ struct MetalRenderer::Impl {
         if (popupMemDC && popupOldBmp) SelectObject(popupMemDC, popupOldBmp);
         if (popupDib) DeleteObject(popupDib);
         if (popupMemDC) DeleteDC(popupMemDC);
-#ifdef LG_EMBED_SAFARIUM_FONTS
         embeddedFallback.Reset();
         embeddedCollection.Reset();
         if (embeddedLoader) dwFactory->UnregisterFontFileLoader(embeddedLoader.Get());
-#endif
     }
 
     static constexpr int kAtlasSize = 2048;
@@ -377,13 +372,11 @@ struct MetalRenderer::Impl {
     ComPtr<IDWriteGdiInterop>      dwGdiInterop;
     ComPtr<IDWriteRenderingParams> dwParams;
     std::wstring uiFontFamily = L"Segoe UI";
-#ifdef LG_EMBED_SAFARIUM_FONTS
     ComPtr<IDWriteInMemoryFontFileLoader> embeddedLoader;
     ComPtr<IDWriteFontCollection1> embeddedCollection;
     ComPtr<IDWriteFontFallback> embeddedFallback;
 
-    bool loadEmbeddedFonts() {
-        using namespace embedded_font;
+    bool loadEmbeddedFonts(const EmbeddedFonts& fonts) {
         ComPtr<IDWriteFactory5> factory;
         if (FAILED(dwFactory.As(&factory))) return false;
         ComPtr<IDWriteInMemoryFontFileLoader> loader;
@@ -392,10 +385,8 @@ struct MetalRenderer::Impl {
         embeddedLoader = std::move(loader);
         ComPtr<IDWriteFontSetBuilder1> builder;
         if (FAILED(factory->CreateFontSetBuilder(&builder))) return false;
-        const std::span<const unsigned char> fonts[] = {
-            Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf, NotoSansSymbols2_Regular_ttf
-        };
-        for (auto font : fonts) {
+        for (size_t i = 0; i <= fonts.weights.size(); ++i) {
+            const auto font = i == fonts.weights.size() ? fonts.symbols : fonts.weights[i];
             ComPtr<IDWriteFontFile> file;
             if (FAILED(embeddedLoader->CreateInMemoryFontFileReference(factory.Get(), font.data(),
                     static_cast<UINT32>(font.size()), nullptr, &file)) ||
@@ -406,14 +397,13 @@ struct MetalRenderer::Impl {
             FAILED(factory->CreateFontCollectionFromFontSet(set.Get(), &embeddedCollection))) return false;
         ComPtr<IDWriteFontFallbackBuilder> fallback;
         DWRITE_UNICODE_RANGE all{0, 0x10ffff};
-        const wchar_t* symbols[] = {L"Noto Sans Symbols 2"};
+        const wchar_t* symbols[] = {fonts.symbolFamily.c_str()};
         if (FAILED(factory->CreateFontFallbackBuilder(&fallback)) ||
             FAILED(fallback->AddMapping(&all, 1, symbols, 1, embeddedCollection.Get())) ||
             FAILED(fallback->CreateFontFallback(&embeddedFallback))) return false;
-        uiFontFamily = L"Inter";
+        uiFontFamily = fonts.family;
         return true;
     }
-#endif
 
     int pixelW = 0;
     int pixelH = 0;
@@ -827,10 +817,7 @@ struct MetalRenderer::Impl {
         }
 
         ComPtr<IDWriteTextFormat> fmt;
-        IDWriteFontCollection* collection = nullptr;
-#ifdef LG_EMBED_SAFARIUM_FONTS
-        collection = embeddedCollection.Get();
-#endif
+        IDWriteFontCollection* collection = embeddedCollection.Get();
         dwFactory->CreateTextFormat(uiFontFamily.c_str(), collection, dwWeight,
                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                     sizePt * scale, L"en-us", &fmt);
@@ -843,10 +830,8 @@ struct MetalRenderer::Impl {
         ComPtr<IDWriteTextLayout> layout;
         dwFactory->CreateTextLayout(wtext.c_str(), (UINT32)wtext.size(), fmt.Get(), 4096.0f, 1024.0f, &layout);
         if (!layout) return textCache.emplace(key, CachedTextRun{}).first->second;
-#ifdef LG_EMBED_SAFARIUM_FONTS
         ComPtr<IDWriteTextLayout2> layout2;
-        if (SUCCEEDED(layout.As(&layout2))) layout2->SetFontFallback(embeddedFallback.Get());
-#endif
+        if (embeddedFallback && SUCCEEDED(layout.As(&layout2))) layout2->SetFontFallback(embeddedFallback.Get());
         DWRITE_TEXT_METRICS tm{};
         DWRITE_OVERHANG_METRICS ohm{};
         layout->GetMetrics(&tm);
@@ -1208,17 +1193,17 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     if (impl_->dwFactory) {
         impl_->dwFactory->GetGdiInterop(&impl_->dwGdiInterop);
         impl_->dwFactory->CreateRenderingParams(&impl_->dwParams);
-#ifdef LG_EMBED_SAFARIUM_FONTS
-        if (!impl_->loadEmbeddedFonts()) return false;
-#else
-        ComPtr<IDWriteFontCollection> sysFonts;
-        if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
-            UINT32 idx = 0; BOOL exists = FALSE;
-            if (SUCCEEDED(sysFonts->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
-                impl_->uiFontFamily = L"Segoe UI Variable Text";
+        if (const auto* fonts = embeddedFonts()) {
+            if (!impl_->loadEmbeddedFonts(*fonts)) return false;
+        } else {
+            ComPtr<IDWriteFontCollection> sysFonts;
+            if (SUCCEEDED(impl_->dwFactory->GetSystemFontCollection(&sysFonts))) {
+                UINT32 idx = 0; BOOL exists = FALSE;
+                if (SUCCEEDED(sysFonts->FindFamilyName(L"Segoe UI Variable Text", &idx, &exists)) && exists) {
+                    impl_->uiFontFamily = L"Segoe UI Variable Text";
+                }
             }
         }
-#endif
     }
 
     return true;

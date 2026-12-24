@@ -70,6 +70,8 @@ struct ElementContext {
     float backdropChroma = 0;
     bool frostedToolbar = false; // The non-refractive Default toolbar only.
 
+    MaterialStyle materialStyle = defaultMaterialStyle();
+
     // Optional appearance selection for a host-supplied, opaque sRGB
     // background sample. The glass shader still samples the actual scene.
     void adaptToBackdrop(Vec4 color) {
@@ -208,7 +210,7 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
                                  variant == GlassVariant::ControlPill ||
                                  variant == GlassVariant::Tinted;
     GlassVariant effVar = (ctx.windowActive || retainsMaterial) ? variant : GlassVariant::Inactive;
-    GlassOpticalParams p = makeGlassParams(effVar, ctx.darkMode, tint);
+    GlassOpticalParams p = makeGlassParams(effVar, ctx.darkMode, tint, ctx.materialStyle);
     float maxR = std::min(r.w, r.h) * 0.5f;
     float effR = std::clamp(radius, 0.0f, maxR);
     bool isLens = (effVar == GlassVariant::LensKnob);
@@ -271,7 +273,7 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     cmd.hoverRimBias = control ? .97f : 0.f;
     if (control) {
         cmd.hdrMaxHeadroom = toolbarGlassCeiling(cmd, GlassShine::pressedExposure);
-        if (effVar == GlassVariant::Tinted) {
+        if (effVar == GlassVariant::Tinted && ctx.materialStyle == MaterialStyle::Standard) {
             if (ctx.hdrRestingExposure <= 1.f) cmd.hdrRestingRimStrength = 0.f;
         } else if (cmd.hdrDisplayHeadroom > 1.02f && ctx.hdrRestingExposure <= 1.f) {
             cmd.hdrRestingExposure = GlassShine::restingExposure;
@@ -288,6 +290,7 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
 inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
                                      const GlassStyleOverride* explicitStyle = nullptr,
                                      bool preserveTintFill = false) {
+    if (ctx.materialStyle == MaterialStyle::Vibrant) return;
     if (!explicitStyle || !explicitStyle->hdrRestingExposure) cmd.hdrRestingExposure = 1.0f;
     if (!explicitStyle || !explicitStyle->hdrRestingRimStrength) cmd.hdrRestingRimStrength = 0.0f;
     if (!explicitStyle || !explicitStyle->hdrRestingSheenOpacity) cmd.hdrRestingSheenOpacity = 0.0f;

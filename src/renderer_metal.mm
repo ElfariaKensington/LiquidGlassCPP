@@ -10,9 +10,6 @@
 #include "image_renderer.inl"
 #include "frame_history.hpp"
 #include "sf_icons.hpp"
-#ifdef LG_EMBED_SAFARIUM_FONTS
-#include "safarium_ui_fonts.hpp"
-#endif
 #include <unordered_map>
 #include <string_view>
 #include <algorithm>
@@ -178,12 +175,7 @@ struct SharedTextAtlas {
 
 struct ImageTexture { id<MTLTexture> value = nil; };
 
-#ifdef LG_EMBED_SAFARIUM_FONTS
-static NSFont* bundledFont(float size, uint8_t weight) {
-    using namespace embedded_font;
-    const std::span<const unsigned char> fonts[] = {
-        Inter_Regular_otf, Inter_Medium_otf, Inter_SemiBold_otf, Inter_Bold_otf
-    };
+static NSFont* bundledFont(const EmbeddedFonts& fonts, float size, uint8_t weight) {
     auto descriptorFrom = [](std::span<const unsigned char> data) {
         auto bytes = CFDataCreateWithBytesNoCopy(nullptr, data.data(), CFIndex(data.size()), kCFAllocatorNull);
         if (!bytes) return static_cast<CTFontDescriptorRef>(nullptr);
@@ -191,9 +183,9 @@ static NSFont* bundledFont(float size, uint8_t weight) {
         CFRelease(bytes);
         return descriptor;
     };
-    CTFontDescriptorRef primary = descriptorFrom(fonts[weight]);
+    CTFontDescriptorRef primary = descriptorFrom(fonts.weights[weight]);
     if (!primary) return nil;
-    CTFontDescriptorRef symbols = descriptorFrom(NotoSansSymbols2_Regular_ttf);
+    CTFontDescriptorRef symbols = descriptorFrom(fonts.symbols);
     NSDictionary* attributes = symbols ? @{(__bridge NSString*)kCTFontCascadeListAttribute: @[(__bridge id)symbols]} : @{};
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateCopyWithAttributes(primary, (__bridge CFDictionaryRef)attributes);
     NSFont* result = CFBridgingRelease(CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
@@ -202,7 +194,6 @@ static NSFont* bundledFont(float size, uint8_t weight) {
     CFRelease(primary);
     return result;
 }
-#endif
 
 struct SharedMetalState {
     id<MTLDevice> device = nil;
@@ -216,6 +207,7 @@ struct SharedMetalState {
     id<MTLRenderPipelineState> pipeUIRect = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
     id<MTLRenderPipelineState> pipePunchout = nil;
+    id<MTLRenderPipelineState> pipeToolbarReflection = nil;
     id<MTLRenderPipelineState> pipeColorText = nil;
     id<MTLRenderPipelineState> pipeText = nil;
     std::unordered_map<int, std::shared_ptr<SharedTextAtlas>> textAtlases;
@@ -234,12 +226,10 @@ struct SharedMetalState {
         uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
         auto it = fontCache.find(key);
         if (it != fontCache.end()) return it->second;
-#ifdef LG_EMBED_SAFARIUM_FONTS
-        NSFont* f = bundledFont(float(size10) * 0.1f, weight);
-        (void)nsWeight;
-#else
-        NSFont* f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
-#endif
+        NSFont* f = nil;
+        if (const auto* fonts = embeddedFonts(); fonts && weight < fonts->weights.size())
+            f = bundledFont(*fonts, float(size10) * 0.1f, weight);
+        if (!f) f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
         if (f) fontCache.emplace(key, f);
         return f;
     }
@@ -267,6 +257,7 @@ struct MetalRenderer::Impl {
     id<MTLRenderPipelineState> pipePopupSource = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
     id<MTLRenderPipelineState> pipePunchout = nil;
+    id<MTLRenderPipelineState> pipeToolbarReflection = nil;
 
     // midSceneTex holds the input of the final pass. sceneTex can serve as a
     // second target for deep scenes, a parent snapshot or toolbar scratch.
@@ -744,10 +735,12 @@ struct MetalRenderer::Impl {
                     if (peak > 1.0f) ++stats.pixelsAboveSDR;
                     if (rgba.empty()) continue;
                     const size_t j = size_t(y) * w * 4 + i;
-                    rgba[j] = (uint8_t)std::clamp(r * 255.0f + 0.5f, 0.0f, 255.0f);
-                    rgba[j + 1] = (uint8_t)std::clamp(g * 255.0f + 0.5f, 0.0f, 255.0f);
-                    rgba[j + 2] = (uint8_t)std::clamp(b * 255.0f + 0.5f, 0.0f, 255.0f);
-                    rgba[j + 3] = 255;
+                    const float a = std::clamp(halfToFloat(fp16[i + 3]), 0.f, 1.f);
+                    const auto a8 = uint8_t(a * 255.f + .5f);
+                    rgba[j] = std::min(a8, uint8_t(std::clamp(r * 255.f + .5f, 0.f, 255.f)));
+                    rgba[j + 1] = std::min(a8, uint8_t(std::clamp(g * 255.f + .5f, 0.f, 255.f)));
+                    rgba[j + 2] = std::min(a8, uint8_t(std::clamp(b * 255.f + .5f, 0.f, 255.f)));
+                    rgba[j + 3] = a8;
                 }
             }
             if (std::getenv("LG_LOG_HDR")) {
@@ -817,7 +810,9 @@ static SharedMetalState& sharedMetalState() {
     }
 
     NSError* err = nil;
-    id<MTLLibrary> lib = [s.device newLibraryWithSource:src options:nil error:&err];
+    MTLCompileOptions* options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"LG_VIBRANT_MATERIAL": @(defaultMaterialStyle() == MaterialStyle::Vibrant ? 1 : 0)};
+    id<MTLLibrary> lib = [s.device newLibraryWithSource:src options:options error:&err];
     if (!lib) {
         fprintf(stderr, "Metal shader compile error: %s\n", [[err localizedDescription] UTF8String]);
         return s;
@@ -848,7 +843,24 @@ static SharedMetalState& sharedMetalState() {
     s.pipeKawaseDown  = makePipe(@"fullscreen_vert", @"kawase_down_frag", false);
     s.pipeKawaseUp    = makePipe(@"fullscreen_vert", @"kawase_up_frag", false);
     s.pipePopupSource = makePipe(@"fullscreen_vert", @"popup_source_frag", false);
-    s.pipeGlass       = makePipe(@"fullscreen_vert", @"glass_frag", true);
+    {
+        // Dual-source blend for pipeGlass: replaces sharp underlying pixels inside glass
+        // with blurred translucent premultiplied RGBA while keeping Porter-Duff outer shadows.
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [lib newFunctionWithName:@"fullscreen_vert"];
+        d.fragmentFunction = [lib newFunctionWithName:@"glass_frag"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+        d.colorAttachments[0].blendingEnabled = YES;
+        d.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        d.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+        d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        NSError* pe = nil;
+        s.pipeGlass = [s.device newRenderPipelineStateWithDescriptor:d error:&pe];
+        if (!s.pipeGlass) fprintf(stderr, "Pipeline error (glass_frag dual): %s\n", [[pe localizedDescription] UTF8String]);
+    }
     s.pipeImage       = makePipe(@"fullscreen_vert", @"image_frag", true);
     s.pipeUIRect      = makePipe(@"fullscreen_vert", @"ui_rect_frag", true);
 
@@ -868,6 +880,7 @@ static SharedMetalState& sharedMetalState() {
         d.fragmentFunction = [blitLib newFunctionWithName:@"punchfrag"];
         s.pipePunchout = [s.device newRenderPipelineStateWithDescriptor:d error:nil];
     }
+    s.pipeToolbarReflection = makePipe(@"toolbar_refl_vert", @"toolbar_refl_frag", false);
 
     MTLVertexDescriptor* tvd = [[MTLVertexDescriptor alloc] init];
     tvd.attributes[0].format = MTLVertexFormatFloat2;
@@ -884,7 +897,7 @@ static SharedMetalState& sharedMetalState() {
     s.pipeText = makePipe(@"text_vert", @"text_frag", true, tvd);
 
     s.initialized = s.pipeBackdrop && s.pipePopupSource && s.pipeGlass && s.pipeImage &&
-                    s.pipeUIRect && s.pipeText && s.pipeColorText;
+                    s.pipeUIRect && s.pipeText && s.pipeColorText && s.pipeToolbarReflection;
     return s;
 }
 
@@ -923,12 +936,14 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     impl_->pipeGlass       = shared.pipeGlass;
     impl_->pipeImage       = shared.pipeImage;
     impl_->pipeUIRect      = shared.pipeUIRect;
-    impl_->pipeBlit        = shared.pipeBlit;
-    impl_->pipePunchout    = shared.pipePunchout;
-    impl_->pipeColorText   = shared.pipeColorText;
-    impl_->pipeText        = shared.pipeText;
+    impl_->pipeBlit              = shared.pipeBlit;
+    impl_->pipePunchout          = shared.pipePunchout;
+    impl_->pipeToolbarReflection = shared.pipeToolbarReflection;
+    impl_->pipeColorText         = shared.pipeColorText;
+    impl_->pipeText              = shared.pipeText;
 
-    return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage && impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText;
+    return impl_->pipeBackdrop && impl_->pipePopupSource && impl_->pipeGlass && impl_->pipeImage &&
+           impl_->pipeUIRect && impl_->pipeText && impl_->pipeColorText && impl_->pipeToolbarReflection;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
@@ -981,26 +996,41 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
 // the silhouette. The window and child share the command queue and glyph atlas.
 void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     const Rect b = popup.popupFrame;
-    if (!handle || b.w <= 0 || b.h <= 0 || !impl_->hasParentSnapshot || !impl_->sceneTex) return;
-    CAMetalLayer* layer = (__bridge CAMetalLayer*)handle;
-    if (!layer.device) {
-        layer.device = impl_->device;
-        layer.pixelFormat = impl_->layer.pixelFormat;
-        layer.colorspace = impl_->layer.colorspace;
-        layer.wantsExtendedDynamicRangeContent = impl_->layer.wantsExtendedDynamicRangeContent;
-        layer.opaque = NO;
-    }
-    // A later glass layer may need to sample the previous contents.
-    if (layer.framebufferOnly) layer.framebufferOnly = NO;
+    const bool captureOnly = (!handle && !impl_->pendingCapturePath.empty());
+    if ((!handle && !captureOnly) || b.w <= 0 || b.h <= 0 || !impl_->hasParentSnapshot || !impl_->sceneTex) return;
     int pw = (int)std::round(b.w * impl_->scale), ph = (int)std::round(b.h * impl_->scale);
     if (pw <= 0 || ph <= 0) return;
-    if (layer.drawableSize.width != pw || layer.drawableSize.height != ph)
-        layer.drawableSize = CGSizeMake(pw, ph);
-    id<CAMetalDrawable> target = [layer nextDrawable];
-    if (!target) return;
+    id<CAMetalDrawable> target = nil;
+    id<MTLTexture> targetTex = nil;
+    if (captureOnly) {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                      width:(NSUInteger)pw
+                                                                                     height:(NSUInteger)ph
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        targetTex = [impl_->device newTextureWithDescriptor:td];
+        if (!targetTex) return;
+    } else {
+        CAMetalLayer* layer = (__bridge CAMetalLayer*)handle;
+        if (!layer.device) {
+            layer.device = impl_->device;
+            layer.pixelFormat = impl_->layer.pixelFormat;
+            layer.colorspace = impl_->layer.colorspace;
+            layer.wantsExtendedDynamicRangeContent = impl_->layer.wantsExtendedDynamicRangeContent;
+            layer.opaque = NO;
+        }
+        // A later glass layer may need to sample the previous contents.
+        if (layer.framebufferOnly) layer.framebufferOnly = NO;
+        if (layer.drawableSize.width != pw || layer.drawableSize.height != ph)
+            layer.drawableSize = CGSizeMake(pw, ph);
+        target = [layer nextDrawable];
+        if (!target) return;
+        targetTex = target.texture;
+    }
     auto cb = [impl_->queue commandBuffer];
     auto rp = [MTLRenderPassDescriptor renderPassDescriptor];
-    rp.colorAttachments[0].texture = target.texture;
+    rp.colorAttachments[0].texture = targetTex;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0,0,0,0);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -1019,14 +1049,14 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
     const Vec4 parentRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
     bool failed = false;
-    auto snapshot = [&]() {
+    auto snapshot = [&](bool popoverBlur) {
         [enc endEncoding];
         enc = nil;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         // Keep the actual drawable transparent outside the panel. Only the
         // sampling texture includes the parent, even beyond its window edge.
-        if (!impl_->popupSource || impl_->popupSource.width != target.texture.width ||
-            impl_->popupSource.height != target.texture.height) {
+        if (!impl_->popupSource || impl_->popupSource.width != targetTex.width ||
+            impl_->popupSource.height != targetTex.height) {
             impl_->popupSource = impl_->makeTexture(pw, ph);
             impl_->popupBlur = {};
             if (!impl_->popupSource) return false;
@@ -1039,11 +1069,11 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         Vec4 crop{b.x / parentRect.z, b.y / parentRect.w, b.w / parentRect.z, b.h / parentRect.w};
         [copy setRenderPipelineState:impl_->pipePopupSource];
         [copy setFragmentTexture:impl_->sceneTex atIndex:0];
-        [copy setFragmentTexture:target.texture atIndex:1];
+        [copy setFragmentTexture:targetTex atIndex:1];
         [copy setFragmentBytes:&crop length:sizeof(crop) atIndex:0];
         [copy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [copy endEncoding];
-        return impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur);
+        return impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur, {}, popoverBlur);
     };
     auto glass = [&](std::span<const GlassCmdGPU> commands) {
         for (auto& batch : detail::splitIntoDepthLayers(commands)) {
@@ -1056,14 +1086,16 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
                 }
             }
             const bool local = enc != nil;
+            const bool popoverBlur = defaultMaterialStyle() == MaterialStyle::Vibrant &&
+                std::any_of(batch.begin(), batch.end(), [](const GlassCmdGPU& g) { return g.menuSurface != 0u; });
             if (failed) return;
             // Only the first layer without local content samples the parent
             // directly. Later layers blur the smaller, composited popup.
             if (local) {
-                if (!snapshot()) { failed = true; return; }
+                if (!snapshot(popoverBlur)) { failed = true; return; }
             } else {
                 auto region = detail::BlurRegion::forPopup(batch, b, parentRect.z, parentRect.w);
-                if (!impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur, region)) {
+                if (!impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur, region, popoverBlur)) {
                     failed = true;
                     return;
                 }
@@ -1105,6 +1137,15 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     impl_->pixelH = oldH;
     [enc endEncoding];
     if (failed) return;
+    if (captureOnly) {
+        [cb commit];
+        [cb waitUntilCompleted];
+        auto path = std::exchange(impl_->pendingCapturePath, {});
+        if (cb.status == MTLCommandBufferStatusCompleted && !path.empty()) {
+            impl_->captureTexture(targetTex, path);
+        }
+        return;
+    }
     [cb presentDrawable:target];
     [cb commit];
 }
@@ -1238,14 +1279,67 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             impl_->encodeTexts(enc, texts, tier, vpW, vpH);
         };
         bool failed = false;
+        auto reflectToolbar = [&](id<MTLTexture> baseTarget, id<MTLTexture> destination) {
+            detail::BlurRegion reflRegion{1.f, 1.f, 0.f, 0.f, false};
+            const float invW = vpW > 0.f ? 1.f / vpW : 0.f;
+            const float invH = vpH > 0.f ? 1.f / vpH : 0.f;
+            for (const auto& cmd : list.toolbarReflections) {
+                const float pad = 28.f + cmd.refractionDepth + cmd.frost;
+                reflRegion.left   = std::min(reflRegion.left,   std::clamp((cmd.x - pad) * invW, 0.f, 1.f));
+                reflRegion.top    = std::min(reflRegion.top,    std::clamp((cmd.y - pad) * invH, 0.f, 1.f));
+                reflRegion.right  = std::max(reflRegion.right,  std::clamp((cmd.x + cmd.w + pad) * invW, 0.f, 1.f));
+                reflRegion.bottom = std::max(reflRegion.bottom, std::clamp((cmd.y + cmd.h + cmd.fadeBottom + pad) * invH, 0.f, 1.f));
+                if (cmd.frost > 4.0f) reflRegion.deep = true;
+            }
+            if (!reflRegion.empty() &&
+                !impl_->runBlurPyramid(cb, baseTarget, impl_->sceneBlur, reflRegion, false)) {
+                failed = true;
+                return false;
+            }
+            changes = {};
+            copyScene(baseTarget, destination);
+            id<MTLTexture> medTex = reflRegion.empty() ? baseTarget : impl_->sceneBlur[detail::BlurPlan::HalfB];
+            id<MTLTexture> hvyTex = (reflRegion.deep && !reflRegion.empty()) ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medTex;
+            [enc setRenderPipelineState:impl_->pipeToolbarReflection];
+            [enc setFragmentTexture:baseTarget atIndex:0];
+            [enc setFragmentTexture:medTex atIndex:1];
+            [enc setFragmentTexture:hvyTex atIndex:2];
+            const MTLScissorRect full{0, 0, (NSUInteger)impl_->pixelW, (NSUInteger)impl_->pixelH};
+            for (const auto& cmd : list.toolbarReflections) {
+                if (cmd.opacity <= 0.001f || cmd.w <= 0.f || cmd.h <= 0.f) continue;
+                const int x0 = std::clamp((int)std::floor(cmd.x * impl_->scale), 0, impl_->pixelW);
+                const int y0 = std::clamp((int)std::floor(cmd.y * impl_->scale), 0, impl_->pixelH);
+                const int x1 = std::clamp((int)std::ceil((cmd.x + cmd.w) * impl_->scale), 0, impl_->pixelW);
+                const int y1 = std::clamp((int)std::ceil((cmd.y + cmd.h + std::max(cmd.fadeBottom, 0.f)) * impl_->scale), 0, impl_->pixelH);
+                if (x1 <= x0 || y1 <= y0) continue;
+                [enc setScissorRect:MTLScissorRect{(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}];
+                [enc setFragmentBytes:&cmd length:sizeof(cmd) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            [enc setScissorRect:full];
+            return true;
+        };
         bool usedScratch = false;
         auto backdrop = [&](bool, detail::GlassInput input) {
             if (impl_->inputCache.begin(input, reuse)) return true;
-            enc = begin(current);
+            const bool hasRefl = !list.toolbarReflections.empty();
+            // Render the backdrop into the other target. The reflection is the
+            // first sampled pass and leaves the rest of the plan unchanged.
+            auto baseTarget = current;
+            if (hasRefl) {
+                if (!impl_->ensureTarget(impl_->midSceneTex)) { failed = true; return false; }
+                baseTarget = current == impl_->midSceneTex ? alternate : impl_->midSceneTex;
+            }
+            enc = begin(baseTarget);
             [enc setRenderPipelineState:impl_->pipeBackdrop];
             [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
+            if (hasRefl) {
+                [enc endEncoding];
+                enc = nil;
+                if (!reflectToolbar(baseTarget, current)) return false;
+            }
             return false;
         };
         auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
@@ -1322,7 +1416,10 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             };
             auto pBackdrop = [&](bool, detail::GlassInput) {
                 if (enc) { [enc endEncoding]; enc = nil; }
-                enc = begin(sceneCur, MTLLoadActionDontCare);
+                const bool hasRefl = !list.toolbarReflections.empty();
+                id<MTLTexture> otherTex = (sceneCur == impl_->midSceneTex) ? impl_->sceneTex : impl_->midSceneTex;
+                id<MTLTexture> baseTarget = hasRefl ? otherTex : sceneCur;
+                enc = begin(baseTarget, MTLLoadActionDontCare);
                 [enc setRenderPipelineState:impl_->pipeBackdrop];
                 [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -1330,6 +1427,11 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 impl_->encodeTexts(enc, list.texts, 0, vpW, vpH);
                 [enc endEncoding];
                 enc = nil;
+                if (hasRefl) {
+                    if (!reflectToolbar(baseTarget, sceneCur)) return false;
+                    [enc endEncoding];
+                    enc = nil;
+                }
                 punchDrawable();
                 return false;
             };

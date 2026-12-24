@@ -194,8 +194,8 @@ static void layoutAndCustomization() {
     // Fitted button with icon items: menu width matches button width.
     PopUpButton iconPop;
     iconPop.frame = {180, 140, 151, 24};
-    iconPop.addItem("Safarium", 1).reserveIcon = true;
-    iconPop.addItem("Safari (Stock)", 2).reserveIcon = true;
+    iconPop.addItem("Example", 1).reserveIcon = true;
+    iconPop.addItem("Second option", 2).reserveIcon = true;
     iconPop.setValue(2);
     assert(iconPop.open(wideCtx));
     DrawList iconDl;
@@ -253,6 +253,10 @@ static void overlayLayeringAndAllFloatingElements() {
         auto passes = detail::overlayPasses(out, flatSplit);
         assert(passes.size() == 3 && passes[0].usesPopoverBlur());
         assert(!passes[1].usesPopoverBlur() && !passes[2].usesPopoverBlur());
+        setDefaultMaterialStyle(MaterialStyle::Vibrant);
+        auto vibrant = detail::overlayPasses(out, flatSplit);
+        assert(vibrant[0].usesPopoverBlur() && vibrant[1].usesPopoverBlur() && vibrant[2].usesPopoverBlur());
+        setDefaultMaterialStyle(MaterialStyle::Standard);
         assert(out.glassOverlay.front().menuSurface == 1);
     }
 

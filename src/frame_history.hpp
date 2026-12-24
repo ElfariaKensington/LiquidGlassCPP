@@ -7,7 +7,7 @@
 namespace lg::detail {
 
 // Compare submitted commands, never texture contents. Retain only the image
-// revisions, since images are mutable and an old surface may be needed by CEF.
+// revisions, since images are mutable and an old surface may still be in use by the host.
 class FrameHistory {
     DrawList previous_;
     std::vector<uint64_t> revisions_;
@@ -60,6 +60,7 @@ public:
         if (!valid_) return false;
         const auto u = uniforms(list);
         if (std::memcmp(&previous_.backdrop, &u, sizeof(u)) ||
+            !sameCommands(previous_.toolbarReflections, list.toolbarReflections) ||
             !sameCommands(previous_.backdropRects, list.backdropRects)) return false;
         size_t i = 0;
         auto skip = [&] {

@@ -12,17 +12,32 @@ inline PopoverTransform drawFloatingPopover(const ElementContext &ctx, DrawList 
     if (!local.glassOverlay.empty()) {
         auto &panel = local.glassOverlay.back();
         panel.menuSurface = 1u;
-        panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
-        panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
-        panel.saturation = (ctx.darkMode ? 1.50f : 1.18f) * ctx.optSaturation;
-        panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
-        panel.faceBlack = ctx.darkMode ? 0.08f : 0.30f;
-        panel.maxLuma = ctx.darkMode ? 0.56f : 1.00f;
-        panel.bleedAmount = 0.18f * ctx.optRefract;
-        panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
-        panel.fillColor = ctx.darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
-                                       : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.52f);
-        panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.12f) * ctx.optShadow * xf.opacity;
+        if (ctx.materialStyle == MaterialStyle::Vibrant) {
+            panel.blurMix = clampf(0.97f * ctx.optBlur, 0.0f, 1.0f);
+            panel.refractionAmount = 24.0f * xf.scale * ctx.optRefract;
+            panel.saturation = (ctx.darkMode ? 1.48f : 1.54f) * ctx.optSaturation;
+            panel.faceWhite = ctx.darkMode ? 0.78f : 1.00f;
+            panel.faceBlack = ctx.darkMode ? 0.06f : 0.18f;
+            panel.maxLuma = ctx.darkMode ? 0.44f : 1.00f;
+            panel.bleedAmount = (ctx.darkMode ? 0.30f : 0.26f) * ctx.optRefract;
+            panel.rimHighlightAmount = (ctx.darkMode ? 0.50f : 0.70f) * ctx.optRim;
+            panel.fillColor = ctx.darkMode
+                ? Vec4::rgba(0.12f, 0.13f, 0.16f, clampf(0.19f * ctx.optFillAlpha, 0.f, 0.95f))
+                : Vec4::rgba(1.00f, 1.00f, 1.00f, clampf(0.22f * ctx.optFillAlpha, 0.f, 0.95f));
+            panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.11f) * ctx.optShadow * xf.opacity;
+        } else {
+            panel.blurMix = clampf(1.00f * ctx.optBlur, 0.0f, 1.0f);
+            panel.refractionAmount = 22.0f * xf.scale * ctx.optRefract;
+            panel.saturation = (ctx.darkMode ? 1.50f : 1.18f) * ctx.optSaturation;
+            panel.faceWhite = ctx.darkMode ? 0.96f : 1.00f;
+            panel.faceBlack = ctx.darkMode ? 0.08f : 0.30f;
+            panel.maxLuma = ctx.darkMode ? 0.56f : 1.00f;
+            panel.bleedAmount = 0.18f * ctx.optRefract;
+            panel.rimHighlightAmount = (ctx.darkMode ? 0.52f : 0.72f) * ctx.optRim;
+            panel.fillColor = ctx.darkMode ? Vec4::rgba(0.15f, 0.16f, 0.19f, 0.30f)
+                                           : Vec4::rgba(0.98f, 0.98f, 0.99f, 0.52f);
+            panel.shadowAlpha = (ctx.darkMode ? 0.30f : 0.12f) * ctx.optShadow * xf.opacity;
+        }
         applyMenuShadow(ctx, panel, xf.scale);
         applyGlassOverride(panel, glassStyle);
         if (glassStyle.cornerRadius)
