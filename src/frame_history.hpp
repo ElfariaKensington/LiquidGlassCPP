@@ -80,7 +80,9 @@ public:
 
     bool matchesInput(const DrawList& list, GlassInput input, GlassSlice last = {}) const {
         if (input == GlassInput::None) return false;
+        if (previous_.underlayPunchoutRect != list.underlayPunchoutRect) return false;
         if (input == GlassInput::Composite) {
+            if (list.underlayPunchoutRect.w > 0.f && list.underlayPunchoutRect.h > 0.f) return false;
             if (last.tier == GlassSlice::None) return false;
             // All glass outside the final slice must match, even when groups resort.
             auto sameOutside = [&](GlassSlice::Tier tier, std::span<const GlassCmdGPU> a,
@@ -121,7 +123,8 @@ public:
     }
 
     bool matches(const DrawList& list) const {
-        return matchesBase(list) &&
+        return previous_.underlayPunchoutRect == list.underlayPunchoutRect &&
+               matchesBase(list) &&
                sameGlass(previous_.glassMain, list.glassMain) &&
                sameCommands(previous_.uiMainRects, list.uiMainRects) &&
                sameGlass(previous_.glassChrome, list.glassChrome) &&

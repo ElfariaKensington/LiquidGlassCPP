@@ -283,10 +283,12 @@ struct DrawList {
     float popupRoom = 0;
     Rect popupFrame{};
     bool popupIgnoresMouse = false;
+    Rect underlayPunchoutRect{};
 
     void clear() {
         popupFrame = {};
         popupIgnoresMouse = false;
+        underlayPunchoutRect = {};
         backdropRects.clear();
         glassMain.clear();
         uiMainRects.clear();

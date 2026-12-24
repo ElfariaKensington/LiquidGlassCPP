@@ -215,6 +215,7 @@ struct SharedMetalState {
     id<MTLRenderPipelineState> pipeImage = nil;
     id<MTLRenderPipelineState> pipeUIRect = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
+    id<MTLRenderPipelineState> pipePunchout = nil;
     id<MTLRenderPipelineState> pipeColorText = nil;
     id<MTLRenderPipelineState> pipeText = nil;
     std::unordered_map<int, std::shared_ptr<SharedTextAtlas>> textAtlases;
@@ -265,6 +266,7 @@ struct MetalRenderer::Impl {
     id<MTLRenderPipelineState> pipeColorText = nil;
     id<MTLRenderPipelineState> pipePopupSource = nil;
     id<MTLRenderPipelineState> pipeBlit = nil;
+    id<MTLRenderPipelineState> pipePunchout = nil;
 
     // midSceneTex holds the input of the final pass. sceneTex can serve as a
     // second target for deep scenes, a parent snapshot or toolbar scratch.
@@ -854,7 +856,8 @@ static SharedMetalState& sharedMetalState() {
         @"#include <metal_stdlib>\nusing namespace metal;\n"
          "struct Out { float4 pos [[position]]; float2 uv; };\n"
          "vertex Out bvert(uint id [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; Out o; o.pos=float4(p[id],0,1); o.uv=float2(p[id].x*0.5+0.5,0.5-p[id].y*0.5); return o; }\n"
-         "fragment float4 bfrag(Out in [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return t.sample(s, in.uv); }\n";
+         "fragment float4 bfrag(Out in [[stage_in]], texture2d<float> t [[texture(0)]]) { constexpr sampler s(filter::nearest); return t.sample(s, in.uv); }\n"
+         "fragment float4 punchfrag() { return float4(0.0); }\n";
     id<MTLLibrary> blitLib = [s.device newLibraryWithSource:blitSrc options:nil error:nil];
     {
         MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
@@ -862,6 +865,8 @@ static SharedMetalState& sharedMetalState() {
         d.fragmentFunction = [blitLib newFunctionWithName:@"bfrag"];
         d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
         s.pipeBlit = [s.device newRenderPipelineStateWithDescriptor:d error:nil];
+        d.fragmentFunction = [blitLib newFunctionWithName:@"punchfrag"];
+        s.pipePunchout = [s.device newRenderPipelineStateWithDescriptor:d error:nil];
     }
 
     MTLVertexDescriptor* tvd = [[MTLVertexDescriptor alloc] init];
@@ -919,6 +924,7 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
     impl_->pipeImage       = shared.pipeImage;
     impl_->pipeUIRect      = shared.pipeUIRect;
     impl_->pipeBlit        = shared.pipeBlit;
+    impl_->pipePunchout    = shared.pipePunchout;
     impl_->pipeColorText   = shared.pipeColorText;
     impl_->pipeText        = shared.pipeText;
 
@@ -981,6 +987,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         layer.device = impl_->device;
         layer.pixelFormat = impl_->layer.pixelFormat;
         layer.colorspace = impl_->layer.colorspace;
+        layer.wantsExtendedDynamicRangeContent = impl_->layer.wantsExtendedDynamicRangeContent;
         layer.opaque = NO;
     }
     // A later glass layer may need to sample the previous contents.
@@ -1163,12 +1170,13 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         if (!cb) return false;
 
         const bool hasPopup = list.popupTarget && list.popupTarget->popupFrame.w > 0;
+        const bool hasPunchout = list.underlayPunchoutRect.w > 0.f && list.underlayPunchoutRect.h > 0.f && impl_->pipePunchout != nil;
         if (!hasPopup && impl_->popupSource) {
             impl_->popupSource = nil;
             impl_->popupBlur = {};
         }
-        if (hasPopup && !impl_->ensureTarget(impl_->sceneTex)) return false;
-        id<MTLTexture> output = hasPopup ? impl_->sceneTex : drawable.texture;
+        if ((hasPopup || hasPunchout) && !impl_->ensureTarget(impl_->sceneTex)) return false;
+        id<MTLTexture> output = (hasPopup && !hasPunchout) ? impl_->sceneTex : drawable.texture;
         detail::ScenePlan plan(list);
         const bool compositeInput = plan.count && plan.input == detail::GlassInput::None;
         const bool resume = compositeInput && reuseInput && impl_->inputCache.source == detail::GlassInput::Composite &&
@@ -1288,18 +1296,133 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             }
             current = target;
         };
-        plan.composite(list, backdrop, glass, ui, resume);
-        if (failed) return false;
-        [enc endEncoding];
+        if (hasPunchout) {
+            if (!impl_->ensureTarget(impl_->midSceneTex)) return false;
+            id<MTLTexture> sceneCur = (plan.count % 2 == 1) ? impl_->midSceneTex : impl_->sceneTex;
+            bool drawToFg = false;
+            bool drawToScene = false;
+            auto punchDrawable = [&]() {
+                auto fgEnc = begin(drawable.texture, MTLLoadActionDontCare);
+                [fgEnc setRenderPipelineState:impl_->pipeBlit];
+                [fgEnc setFragmentTexture:sceneCur atIndex:0];
+                [fgEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                const int x0 = std::clamp(int(std::round(list.underlayPunchoutRect.x * impl_->scale)), 0, impl_->pixelW);
+                const int y0 = std::clamp(int(std::round(list.underlayPunchoutRect.y * impl_->scale)), 0, impl_->pixelH);
+                const int x1 = std::clamp(int(std::round(list.underlayPunchoutRect.right() * impl_->scale)), 0, impl_->pixelW);
+                const int y1 = std::clamp(int(std::round(list.underlayPunchoutRect.bottom() * impl_->scale)), 0, impl_->pixelH);
+                if (x1 > x0 && y1 > y0) {
+                    [fgEnc setScissorRect:MTLScissorRect{NSUInteger(x0), NSUInteger(y0), NSUInteger(x1 - x0), NSUInteger(y1 - y0)}];
+                    [fgEnc setRenderPipelineState:impl_->pipePunchout];
+                    [fgEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [fgEnc setScissorRect:MTLScissorRect{0, 0, NSUInteger(impl_->pixelW), NSUInteger(impl_->pixelH)}];
+                }
+                [fgEnc endEncoding];
+                drawToFg = true;
+                drawToScene = (plan.count > 0 || hasPopup);
+            };
+            auto pBackdrop = [&](bool, detail::GlassInput) {
+                if (enc) { [enc endEncoding]; enc = nil; }
+                enc = begin(sceneCur, MTLLoadActionDontCare);
+                [enc setRenderPipelineState:impl_->pipeBackdrop];
+                [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                impl_->drawLayer(enc, list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH}, 0);
+                impl_->encodeTexts(enc, list.texts, 0, vpW, vpH);
+                [enc endEncoding];
+                enc = nil;
+                punchDrawable();
+                return false;
+            };
+            auto pGlass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
+                              bool popover, bool last) {
+                if (failed) return;
+                if (enc) { [enc endEncoding]; enc = nil; }
+                const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
+                if (!impl_->runBlurPyramid(cb, sceneCur, impl_->sceneBlur, region, popover)) {
+                    failed = true;
+                    return;
+                }
+                const bool hasFrost = frost && !frost->horizontal.empty();
+                id<MTLTexture> scratch = nil;
+                if (hasFrost) {
+                    scratch = impl_->makeTexture(impl_->pixelW, impl_->pixelH);
+                    if (!scratch) { failed = true; return; }
+                    auto blur = begin(scratch, MTLLoadActionClear);
+                    impl_->drawGlassCulled(blur, frost->horizontal, sceneCur, sceneCur, sceneCur);
+                    [blur endEncoding];
+                }
+                auto medium = region.empty() ? sceneCur : impl_->sceneBlur[detail::BlurPlan::HalfB];
+                auto heavy = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medium;
 
-        if (!hasPopup && !usedScratch && !privatePair) {
-            impl_->sceneTex = nil;
-            impl_->inputCache.horizontal.reset();
-        }
-        if (hasPopup) {
-            impl_->hasParentSnapshot = true;
-            copyScene(impl_->sceneTex, drawable.texture);
+                {
+                    auto fgEnc = begin(drawable.texture, MTLLoadActionLoad);
+                    impl_->drawGlassCulled(fgEnc, layer, sceneCur, medium, heavy);
+                    if (hasFrost) impl_->drawGlassCulled(fgEnc, frost->vertical, sceneCur, scratch, sceneCur);
+                    [fgEnc endEncoding];
+                }
+
+                if (!last || hasPopup) {
+                    id<MTLTexture> sceneNext = (sceneCur == impl_->midSceneTex) ? impl_->sceneTex : impl_->midSceneTex;
+                    changes = {};
+                    copyScene(sceneCur, sceneNext);
+                    impl_->drawGlassCulled(enc, layer, sceneCur, medium, heavy);
+                    if (hasFrost) impl_->drawGlassCulled(enc, frost->vertical, sceneCur, scratch, sceneCur);
+                    [enc endEncoding];
+                    enc = nil;
+                    sceneCur = sceneNext;
+                    drawToScene = true;
+                } else {
+                    drawToScene = false;
+                }
+            };
+            auto pUI = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
+                           std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
+                if (enc) { [enc endEncoding]; enc = nil; }
+                if (!drawToFg && !drawToScene) return;
+                bool hasTierText = false;
+                for (const auto& tc : texts) { if (tc.tier == tier) { hasTierText = true; break; } }
+                bool hasLevelImg = false;
+                for (size_t i = offset; i < images.size(); ++i) { if (images[i].style.layer == level) { hasLevelImg = true; break; } }
+                if (rects.empty() && !hasTierText && !hasLevelImg) return;
+                if (drawToFg) {
+                    auto fgEnc = begin(drawable.texture, MTLLoadActionLoad);
+                    impl_->drawLayer(fgEnc, rects, images, level, {0,0,vpW,vpH}, offset);
+                    impl_->encodeTexts(fgEnc, texts, tier, vpW, vpH);
+                    [fgEnc endEncoding];
+                }
+                if (drawToScene) {
+                    auto scEnc = begin(sceneCur, MTLLoadActionLoad);
+                    impl_->drawLayer(scEnc, rects, images, level, {0,0,vpW,vpH}, offset);
+                    impl_->encodeTexts(scEnc, texts, tier, vpW, vpH);
+                    [scEnc endEncoding];
+                }
+            };
+            plan.composite(list, pBackdrop, pGlass, pUI, false);
+            if (enc) { [enc endEncoding]; enc = nil; }
+            if (failed) return false;
+            if (hasPopup) {
+                if (sceneCur != impl_->sceneTex) {
+                    changes = {};
+                    copyScene(sceneCur, impl_->sceneTex);
+                    [enc endEncoding];
+                    enc = nil;
+                }
+                impl_->hasParentSnapshot = true;
+            }
+        } else {
+            plan.composite(list, backdrop, glass, ui, resume);
+            if (failed) return false;
             [enc endEncoding];
+
+            if (!hasPopup && !usedScratch && !privatePair) {
+                impl_->sceneTex = nil;
+                impl_->inputCache.horizontal.reset();
+            }
+            if (hasPopup) {
+                impl_->hasParentSnapshot = true;
+                copyScene(impl_->sceneTex, drawable.texture);
+                [enc endEncoding];
+            }
         }
         if (onCompleted && !waitForCompletion) {
             auto cbFn = std::make_shared<std::function<void(bool)>>(std::move(onCompleted));

@@ -33,8 +33,10 @@
 @property (strong) GlassMetalSurfaceView* metalSurfaceView;
 @property (nonatomic) BOOL behindWindowBlurActive;
 @property (nonatomic) BOOL behindWindowBlurDark;
+@property (nonatomic) BOOL behindWindowBlurUnderlay;
 @property (nonatomic) BOOL behindWindowBlurInitialized;
 - (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark;
+- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark hasUnderlay:(BOOL)hasUnderlay;
 @property (nonatomic) lg::MetalRenderer* renderer;
 @property (nonatomic) lg::PlatformApp* app;
 @property (nonatomic) NSInteger trackedButton;
@@ -216,12 +218,19 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
 }
 
 - (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark {
-    if (_behindWindowBlurInitialized && _behindWindowBlurActive == enabled && (!enabled || _behindWindowBlurDark == dark)) {
+    [self syncBehindWindowBlur:enabled darkMode:dark hasUnderlay:NO];
+}
+
+- (void)syncBehindWindowBlur:(BOOL)enabled darkMode:(BOOL)dark hasUnderlay:(BOOL)hasUnderlay {
+    if (_behindWindowBlurInitialized && _behindWindowBlurActive == enabled &&
+        _behindWindowBlurUnderlay == hasUnderlay &&
+        ((!enabled && !hasUnderlay) || _behindWindowBlurDark == dark)) {
         return;
     }
     _behindWindowBlurInitialized = YES;
     _behindWindowBlurActive = enabled;
     _behindWindowBlurDark = dark;
+    _behindWindowBlurUnderlay = hasUnderlay;
     if (enabled) {
         NSAppearanceName appName = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
         self.backdropBlurView.appearance = [NSAppearance appearanceNamed:appName];
@@ -232,10 +241,10 @@ static NSAccessibilitySubrole mapA11ySubrole(const lg::AccessibilityNode& node) 
             self.window.backgroundColor = NSColor.clearColor;
         }
     } else {
-        self.metalSurfaceView.metalLayer.opaque = YES;
+        self.metalSurfaceView.metalLayer.opaque = !hasUnderlay;
         if (self.window) {
             self.window.backgroundColor = dark
-                ? [NSColor colorWithSRGBRed:0.11 green:0.11 blue:0.118 alpha:1.0]
+                ? [NSColor colorWithSRGBRed:0.086 green:0.086 blue:0.094 alpha:1.0]
                 : NSColor.whiteColor;
             self.window.opaque = YES;
         }
@@ -2422,9 +2431,12 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
 
     const BOOL behindBlurImmediate = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
     const BOOL darkImmediate = (_drawList.backdrop.darkMode != 0u);
-    if (behindBlurImmediate) [self.metalView syncBehindWindowBlur:YES darkMode:darkImmediate];
+    const BOOL hasUnderlayImmediate = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    if (behindBlurImmediate || hasUnderlayImmediate)
+        [self.metalView syncBehindWindowBlur:behindBlurImmediate darkMode:darkImmediate hasUnderlay:hasUnderlayImmediate];
     bool submitted = _renderer.renderImmediate(_drawList, options.waitForCompletion, std::move(onGpuDone));
-    if (!behindBlurImmediate) [self.metalView syncBehindWindowBlur:NO darkMode:darkImmediate];
+    if (!behindBlurImmediate && !hasUnderlayImmediate)
+        [self.metalView syncBehindWindowBlur:NO darkMode:darkImmediate hasUnderlay:NO];
     [self syncPopupAfterRender];
     [CATransaction flush];
 
@@ -2531,9 +2543,12 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
         [nsCursorForShape(nextCursor) set];
     const BOOL behindBlur = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
     const BOOL darkBackdrop = (_drawList.backdrop.darkMode != 0u);
-    if (behindBlur) [self.metalView syncBehindWindowBlur:YES darkMode:darkBackdrop];
+    const BOOL hasUnderlay = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    if (behindBlur || hasUnderlay)
+        [self.metalView syncBehindWindowBlur:behindBlur darkMode:darkBackdrop hasUnderlay:hasUnderlay];
     const bool rendered = _renderer.renderIfChanged(_drawList);
-    if (!behindBlur) [self.metalView syncBehindWindowBlur:NO darkMode:darkBackdrop];
+    if (!behindBlur && !hasUnderlay)
+        [self.metalView syncBehindWindowBlur:NO darkMode:darkBackdrop hasUnderlay:NO];
     _unchangedFrames = rendered ? 0 : (_unchangedFrames + 1);
     [self syncPopupAfterRender];
     if (!self.app || [self pauseSettledFrame]) return;
