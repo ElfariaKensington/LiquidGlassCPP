@@ -143,9 +143,9 @@ public:
         return result;
     }
 
-#if defined(_WIN32) || defined(__linux__)
+#if defined(_WIN32)
     // Exchange a complete, tightly packed CEF paint for the previous allocation.
-    // Keep the image identity on same-size updates so D3D/OpenGL can reuse its texture.
+    // Keep the image identity on same-size updates so D3D can reuse its texture.
     bool exchangeBGRA(int w, int h, std::vector<uint8_t>& bytes) {
         if (!detail::validImageSize(w, h) || bytes.size() != size_t(w) * h * 4) return false;
         if (!data_ || width() != w || height() != h) {
@@ -173,8 +173,8 @@ public:
         const bool premultiplied = format == PixelFormat::PremultipliedRGBA8 || format == PixelFormat::PremultipliedBGRA8;
         auto& pixels = data_->pixels;
         data_->rgbaCache.clear();
-#if defined(_WIN32) || defined(__linux__)
-        // D3D11 and OpenGL can upload BGRA directly. Preserve premultiplied CEF buffers
+#if defined(_WIN32)
+        // D3D11 can sample BGRA directly. Preserve premultiplied CEF buffers
         // in their native channel order and convert only CPU pixel consumers.
         data_->bgraStorage = format == PixelFormat::PremultipliedBGRA8;
 #else

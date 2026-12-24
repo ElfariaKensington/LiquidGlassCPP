@@ -330,7 +330,7 @@ public:
     bool init(void* caMetalLayer, float scaleFactor);
     void resize(int pixelW, int pixelH, float scaleFactor);
     void render(const DrawList& list);
-#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#if defined(_WIN32) || defined(__APPLE__)
     // Host display ticks can reuse the last presented frame. Explicit renders
     // and diagnostics always submit, including when the commands are identical.
     bool renderIfChanged(const DrawList& list);
@@ -355,23 +355,6 @@ public:
     bool canReuseFrame() const;
     // The window host refreshes swapchain format and headroom when the monitor or HDR mode changes.
     float refreshDisplayHeadroom();
-#endif
-#ifdef __linux__
-    struct WindowFrameVisual {
-        int padLeftPx = 0, padRightPx = 0, padTopPx = 0, padBottomPx = 0;
-        float cornerRadiusPt = 0.0f;
-        bool hasShadow = false;
-        bool windowActive = true;
-        bool darkMode = false;
-        bool operator==(const WindowFrameVisual&) const = default;
-    };
-    bool canReuseFrame() const;
-    void setWindowFrameVisual(const WindowFrameVisual& visual);
-    void setDesktopBackdrop(const Image& wallpaper, Vec4 screenUVRect);
-    void setDesktopBackdropRect(Vec4 screenUVRect);
-    bool canReusePopupFrame(const DrawList& popup) const;
-    bool renderPopupIfChanged(void* handle, const DrawList& popup);
-    void invalidatePopupFrame();
 #endif
     float measureTextWidth(const std::string& text, float sizePt, FontWeight weight);
     // End-truncate a label on a UTF-8 boundary, probing up to 256 bytes.
