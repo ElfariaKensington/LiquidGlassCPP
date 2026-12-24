@@ -122,6 +122,11 @@ inline void render(const SidebarRenderFn& fn, SidebarCustomContext c, Rect frame
     c.clip = clip(frame, c.clip);
     if (c.clip.z > 0 && c.clip.w > 0) fn(c);
 }
+inline Rect liftedFrame(Rect mark, float lift, const SidebarItemStyle& style, const SidebarSelectionConfig& selection) {
+    float dx = style.bubbleLiftExpandW == 10 ? selection.liftExpandW : style.bubbleLiftExpandW;
+    float dy = style.bubbleLiftExpandH == 8 ? selection.liftExpandH : style.bubbleLiftExpandH;
+    return mark.inset(-std::max(0.f, dx) * lift / 2, -std::max(0.f, dy) * lift / 2);
+}
 } // namespace sidebar_detail
 
 struct SidebarRowState {
@@ -130,6 +135,8 @@ struct SidebarRowState {
     Vec4 clip{};
     float lift = 0; // Host animation progress for a dragged selection
     std::optional<Rect> selectionFrame; // Host-interpolated slide or drag position
+    Rect tintFrame{};
+    float tintRadius = 0;
 };
 
 inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
@@ -158,9 +165,7 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
     float markRadius = resolveCornerRadius(selection.cornerRadius.value_or(radius), mark.h);
     if (style.alwaysGlass || bubble || lift > 0) {
         Rect box = bubble || lift > 0 ? mark : r;
-        float dx = style.bubbleLiftExpandW == 10 ? selection.liftExpandW : style.bubbleLiftExpandW;
-        float dy = style.bubbleLiftExpandH == 8 ? selection.liftExpandH : style.bubbleLiftExpandH;
-        box = box.inset(-std::max(0.f, dx) * lift / 2, -std::max(0.f, dy) * lift / 2);
+        box = sidebar_detail::liftedFrame(box, lift, style, selection);
         auto variant = lift > 0 ? GlassVariant::LensKnob : GlassVariant::ControlPill;
         if (bubble || lift > 0) variant = selection.bubbleGlass.variant.value_or(variant);
         variant = style.itemGlass.variant.value_or(variant);
@@ -202,23 +207,34 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
     float left = r.x + style.padLeft.value_or(10) + std::max(0, item.indentLevel) * style.indentWidth.value_or(14);
     float right = r.right() - style.padRight.value_or(10);
     float cy = r.center().y, gap = style.iconGap.value_or(10.5f);
-    auto text = [&](const std::string& value, Rect slot, float y, float size, FontWeight weight, Vec4 color, int align) {
+    const auto mask = state.tintFrame;
+    const bool follows = mask.w > 0 && sidebarSelectable(item) && control.enabled;
+    auto text = [&](const std::string& value, Rect slot, float y, float size, FontWeight weight, Vec4 color,
+                    int align, std::optional<Vec4> tint = {}) {
         Vec4 visible = sidebar_detail::clip(slot, clip);
         if (value.empty() || visible.z <= 0 || visible.w <= 0) return;
         if (!item.enabled || !control.enabled) color = tc.textDisabled;
         putTextCmd(ctx, out, value, align ? slot.center().x : slot.x, y, size, weight, color, align, 2, visible);
+        if (!follows || !tint || mask.bottom() <= slot.y || mask.y >= slot.bottom()) return;
+#ifdef __APPLE__
+        out.tintLastText({mask, *tint, state.tintRadius});
+#else
+        auto& call = out.texts.back();
+        float h = std::max(1.f, call.sizePt);
+        float overlap = std::min(mask.bottom(), y + h / 2) - std::max(mask.y, y - h / 2);
+        call.color = lerp4(color, *tint, clampf(overlap / h, 0, 1));
+#endif
     };
     Vec4 label = style.labelColor.value_or(state.floating ? tc.textPrimary : tc.textSecondary);
     Vec4 icon = style.iconColor.value_or(label);
-    if (selected) {
-        label = style.selectedLabelColor.value_or(style.labelColor.value_or(accent ? Vec4::hex(0xffffff) : tc.textPrimary));
-        icon = style.selectedIconColor.value_or(style.iconColor.value_or(accent || state.floating ? label : tc.accentBlue));
-    }
+    const auto selectedLabel = style.selectedLabelColor.value_or(style.labelColor.value_or(accent ? Vec4::hex(0xffffff) : tc.textPrimary));
+    const auto selectedIcon = style.selectedIconColor.value_or(style.iconColor.value_or(accent || state.floating ? selectedLabel : tc.accentBlue));
+    if (selected && !follows) { label = selectedLabel; icon = selectedIcon; }
     if (item.customLeading || !item.sfIcon.empty() || !item.glyph.empty()) {
         float size = style.iconSize.value_or(13.5f);
         Rect slot{left, r.y, size, r.h};
         if (item.customLeading) sidebar_detail::render(item.customLeading, c, slot);
-        else text(item.sfIcon.empty() ? item.glyph : item.sfIcon, slot, cy, size, FontWeight::Regular, icon, 1);
+        else text(item.sfIcon.empty() ? item.glyph : item.sfIcon, slot, cy, size, FontWeight::Regular, icon, 1, selectedIcon);
         left += size + gap;
     }
     if (item.customTrailing || !item.badge.empty()) {
@@ -228,7 +244,7 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
         else {
             rect({slot.x, cy - 8, w, 16}, resolveCornerRadius(style.badgeCornerRadius.value_or(8), 16),
                  style.badgeBgColor.value_or(tc.borderedIdle));
-            text(item.badge, slot, cy, 10, FontWeight::Medium, style.badgeTextColor.value_or(label), 1);
+            text(item.badge, slot, cy, 10, FontWeight::Medium, style.badgeTextColor.value_or(label), 1, style.badgeTextColor.value_or(selectedLabel));
         }
         right -= w + gap;
     }
@@ -236,8 +252,9 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
     if (item.customContent) sidebar_detail::render(item.customContent, c, body);
     else {
         auto weight = style.fontWeight.value_or(item.isSectionHeader ? FontWeight::Semibold : FontWeight::Regular);
-        if (selected) weight = style.selectedFontWeight.value_or(style.fontWeight.value_or(FontWeight::Medium));
-        text(item.label, body, cy - (item.subtitle.empty() ? 0 : 6), style.fontSize.value_or(item.isSectionHeader ? 11.5f : 13.f), weight, label, 0);
+        if (follows ? mask.contains(r.center()) : selected)
+            weight = style.selectedFontWeight.value_or(style.fontWeight.value_or(FontWeight::Medium));
+        text(item.label, body, cy - (item.subtitle.empty() ? 0 : 6), style.fontSize.value_or(item.isSectionHeader ? 11.5f : 13.f), weight, label, 0, selectedLabel);
         text(item.subtitle, body, cy + 7, style.subtitleFontSize.value_or(11), FontWeight::Regular,
              style.subtitleColor.value_or(tc.textSecondary), 0);
         if (item.progress >= 0) rect({left, r.bottom() - 3, body.w * clampf(item.progress, 0, 1), 2}, 1, item.dotColor);
@@ -284,12 +301,26 @@ inline void drawSidebarContent(const ElementContext& ctx, DrawList& out, const T
             layout.floating ? cfg.floatingFooterSubtitle : cfg.dockedFooterSubtitle, tc.textPrimary);
     if (viewport.z > 0 && viewport.w > 0) {
         int hover = layout.hitTest(ctx.mouse, items);
+        Rect mask{};
+        float radius = 0;
+        const auto& selection = cfg.selection;
+        if (selection.tintFollowsBubble && selection.mode == SidebarSelectionConfig::Mode::LiquidGlassBubble &&
+            state.selectionFrame && state.selected >= 0 && size_t(state.selected) < items.size() &&
+            sidebarSelectable(items[state.selected])) {
+            const auto& style = items[state.selected].style;
+            float lift = selection.enableDragGlide ? clampf(state.lift, 0, 1) : 0;
+            if (selection.animateSlide || lift > 0) {
+                mask = sidebar_detail::liftedFrame(*state.selectionFrame, lift, style, selection);
+                radius = lift > 0 ? mask.h / 2 : resolveCornerRadius(selection.cornerRadius.value_or(
+                    style.cornerRadius.value_or(layout.floating ? 9.f : 7.f)), mask.h);
+            }
+        }
         for (size_t i = 0; i < std::min(layout.rows.size(), items.size()); ++i) {
             int index = int(i);
             ControlState row{index == state.selected, index == hover, index == state.pressed,
                              index == state.focused, items[i].enabled};
             drawSidebarRow(ctx, out, tc, layout.rows[i], items[i],
-                           {row, layout.floating, viewport, state.lift, state.selectionFrame}, cfg.selection);
+                           {row, layout.floating, viewport, state.lift, state.selectionFrame, mask, radius}, cfg.selection);
         }
     }
     for (size_t i = 0; i < std::min(layout.widgets.size(), cfg.widgets.size()); ++i) {

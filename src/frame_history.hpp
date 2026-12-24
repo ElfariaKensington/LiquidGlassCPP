@@ -58,6 +58,9 @@ public:
     // foreground image cannot change the texture below main glass.
     bool matchesBase(const DrawList& list, ImageLayer through = ImageLayer::Overlay) const {
         if (!valid_) return false;
+#ifdef __APPLE__
+        if (previous_.textTints != list.textTints) return false;
+#endif
         const auto u = uniforms(list);
         if (std::memcmp(&previous_.backdrop, &u, sizeof(u)) ||
             !sameCommands(previous_.toolbarReflections, list.toolbarReflections) ||

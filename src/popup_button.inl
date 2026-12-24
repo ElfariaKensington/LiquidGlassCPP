@@ -122,7 +122,7 @@ class PopUpButton {
         if (r.w <= 0 || r.h <= 0) { close(); return; }
         auto s = state();
         if (!ctx.windowActive) s.focused = s.hovered = s.pressed = false;
-        if (isOpen() && !pullsDown) s.focused = false;
+        if (!ctx.showButtonFocusRings || (isOpen() && !pullsDown)) s.focused = false;
         auto theme = themeFor(ctx);
         if (drawBackground) drawBackground(ctx, out, r, s);
         else if (glassStyle) {

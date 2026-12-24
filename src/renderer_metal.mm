@@ -268,6 +268,10 @@ struct MetalRenderer::Impl {
     BlurTargets sceneBlur{}, popupBlur{};
     id<MTLTexture> popupSource = nil;
     bool hasParentSnapshot = false;
+    bool embedded = false, solidParent = false;
+    std::optional<detail::BlurRegion> parentBlur;
+    bool parentPopover = false;
+    Vec4 darkBevel{4.2f, .16f, .14f, 0};
 
     std::shared_ptr<SharedTextAtlas> atlas;
     detail::TextMetricsCache textMetrics;
@@ -318,6 +322,7 @@ struct MetalRenderer::Impl {
         pixelW = pw;
         pixelH = ph;
         sceneTex = midSceneTex = nil;
+        hasParentSnapshot = false;
         sceneBlur = {};
     }
 
@@ -514,10 +519,12 @@ struct MetalRenderer::Impl {
 
     void encodeTexts(id<MTLRenderCommandEncoder> enc,
                      std::span<const DrawList::TextCall> calls,
-                     int tier, float vpW, float vpH) {
+                     int tier, float vpW, float vpH, std::span<const DrawList::TextTint> masks,
+                     Vec2 offset = {}) {
         if (calls.empty()) return;
         id<MTLTexture> bound = nil;
         TextUniformsGPU tu{vpW, vpH};
+        uint16_t activeTint = 0;
         const MTLScissorRect full{0, 0, NSUInteger(pixelW), NSUInteger(pixelH)};
         MTLScissorRect active = full;
         // Keep inline vertex data below Metal's 4 KiB limit. Preserve draw
@@ -564,6 +571,18 @@ struct MetalRenderer::Impl {
             id<MTLTexture> source = run.colorLine ?: atlas->texture;
             const bool clipChanged = sc.x != active.x || sc.y != active.y ||
                                      sc.width != active.width || sc.height != active.height;
+            if (tc.tint != activeTint || !bound) {
+                flush();
+                activeTint = tc.tint;
+                std::array<Vec4, 3> tint{};
+                if (tc.tint && tc.tint <= masks.size()) {
+                    const auto& mask = masks[tc.tint - 1];
+                    const auto& box = mask.frame;
+                    tint = {{{box.x - offset.x, box.y - offset.y, box.w, box.h}, mask.color,
+                             {mask.radius, 1.f / scale, 0, 0}}};
+                }
+                [enc setFragmentBytes:tint.data() length:sizeof(tint) atIndex:0];
+            }
             if (count == capacity || clipChanged || bound != source) flush();
             if (clipChanged) {
                 [enc setScissorRect:sc];
@@ -673,7 +692,8 @@ struct MetalRenderer::Impl {
                          Vec4 sourceRect = {}) {
         if (cmds.empty()) return;
         [enc setRenderPipelineState:pipeGlass];
-        [enc setFragmentBytes:&sourceRect length:sizeof(sourceRect) atIndex:1];
+        std::array<Vec4, 2> pass{sourceRect, darkBevel};
+        [enc setFragmentBytes:pass.data() length:sizeof(pass) atIndex:1];
         [enc setFragmentTexture:sharp atIndex:0];
         [enc setFragmentTexture:blurMed atIndex:1];
         [enc setFragmentTexture:blurHeavy atIndex:2];
@@ -787,7 +807,12 @@ static SharedMetalState& sharedMetalState() {
     s.queue = [s.device newCommandQueue];
 
     NSString* execDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
-    NSString* bundleRes = [[NSBundle mainBundle] pathForResource:@"shaders" ofType:@"metal"];
+#ifdef SWIFTPM_MODULE_BUNDLE
+    NSBundle* resources = SWIFTPM_MODULE_BUNDLE;
+#else
+    NSBundle* resources = [NSBundle mainBundle];
+#endif
+    NSString* bundleRes = [resources pathForResource:@"shaders" ofType:@"metal"];
     NSMutableArray<NSString*>* candidates = [NSMutableArray array];
     if (bundleRes) [candidates addObject:bundleRes];
     [candidates addObjectsFromArray:@[
@@ -992,14 +1017,63 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     return true;
 }
 
+void MetalRenderer::setDarkBevel(float radius, float strength, float verticalGain) {
+    Vec4 next{std::max(.01f, radius), strength, verticalGain, 0};
+    if (next == impl_->darkBevel) return;
+    impl_->darkBevel = next;
+    invalidateFrame();
+}
+
+bool MetalRenderer::setPopupBackdrop(Vec4 color, const Image& image, Rect frame, ImageScale scale) {
+    if (!impl_->queue || impl_->pixelW < 2 || impl_->pixelH < 2) return false;
+    invalidateFrame();
+    impl_->hasParentSnapshot = false;
+    impl_->embedded = true;
+    impl_->solidParent = !image;
+    impl_->parentBlur.reset();
+    if (!image) {
+        // A uniform background has the same value at every blur tap.
+        impl_->sceneTex = nil;
+        impl_->sceneBlur = {};
+        if (!impl_->constantTex) impl_->constantTex = impl_->makeTexture(1, 1);
+        if (!impl_->constantTex) return false;
+    } else if (!impl_->ensureTarget(impl_->sceneTex)) return false;
+    auto cb = [impl_->queue commandBuffer];
+    auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    auto attachment = pass.colorAttachments[0];
+    attachment.texture = image ? impl_->sceneTex : impl_->constantTex;
+    attachment.loadAction = MTLLoadActionClear;
+    attachment.clearColor = MTLClearColorMake(color.x, color.y, color.z, color.w);
+    attachment.storeAction = MTLStoreActionStore;
+    auto encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) return false;
+    if (image) {
+        sharedMetalState().imageCache.prune();
+        Rect viewport{0, 0, impl_->pixelW / impl_->scale, impl_->pixelH / impl_->scale};
+        if (frame.w <= 0 || frame.h <= 0) frame = viewport;
+        ImageCall call{image, frame, {.layer = ImageLayer::Backdrop, .scale = scale}, 0};
+        impl_->drawLayer(encoder, {}, {&call, 1}, ImageLayer::Backdrop, viewport);
+    }
+    [encoder endEncoding];
+    [cb commit];
+    impl_->hasParentSnapshot = true;
+    return true;
+}
+
 // Draw a child panel without a backdrop blit, retaining transparency outside
 // the silhouette. The window and child share the command queue and glyph atlas.
 void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     const Rect b = popup.popupFrame;
     const bool captureOnly = (!handle && !impl_->pendingCapturePath.empty());
-    if ((!handle && !captureOnly) || b.w <= 0 || b.h <= 0 || !impl_->hasParentSnapshot || !impl_->sceneTex) return;
+    auto parent = impl_->solidParent ? impl_->constantTex : impl_->sceneTex;
+    if ((!handle && !captureOnly) || b.w <= 0 || b.h <= 0 || !impl_->hasParentSnapshot || !parent) return;
     int pw = (int)std::round(b.w * impl_->scale), ph = (int)std::round(b.h * impl_->scale);
     if (pw <= 0 || ph <= 0) return;
+    const bool full = !b.x && !b.y && pw == impl_->pixelW && ph == impl_->pixelH;
+    const bool reusable = impl_->embedded && full && handle == (__bridge void*)impl_->layer &&
+                          !hasPendingCapture() && !impl_->layer.presentsWithTransaction;
+    if (reusable && impl_->history.matches(popup)) return;
+    if (impl_->embedded && handle) impl_->history.invalidate();
     id<CAMetalDrawable> target = nil;
     id<MTLTexture> targetTex = nil;
     if (captureOnly) {
@@ -1045,11 +1119,15 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     auto clip = [&](Vec4& r) {
         if (r.z > 0) { r.x -= b.x; r.y -= b.y; }
     };
-    auto labels = popup.texts;
-    for (auto& t : labels) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
+    std::vector<DrawList::TextCall> shifted;
+    if (b.x || b.y) {
+        shifted = popup.texts;
+        for (auto& t : shifted) { t.x -= b.x; t.y -= b.y; clip(t.clipRect); }
+    }
+    const auto& labels = shifted.empty() ? popup.texts : shifted;
     const Vec4 parentRect{b.x, b.y, oldW / impl_->scale, oldH / impl_->scale};
     bool failed = false;
-    auto snapshot = [&](bool popoverBlur) {
+    auto snapshot = [&](bool popoverBlur, detail::BlurRegion region) {
         [enc endEncoding];
         enc = nil;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -1068,12 +1146,12 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         auto copy = [cb renderCommandEncoderWithDescriptor:pass];
         Vec4 crop{b.x / parentRect.z, b.y / parentRect.w, b.w / parentRect.z, b.h / parentRect.w};
         [copy setRenderPipelineState:impl_->pipePopupSource];
-        [copy setFragmentTexture:impl_->sceneTex atIndex:0];
+        [copy setFragmentTexture:parent atIndex:0];
         [copy setFragmentTexture:targetTex atIndex:1];
         [copy setFragmentBytes:&crop length:sizeof(crop) atIndex:0];
         [copy drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [copy endEncoding];
-        return impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur, {}, popoverBlur);
+        return region.empty() || impl_->runBlurPyramid(cb, impl_->popupSource, impl_->popupBlur, region, popoverBlur);
     };
     auto glass = [&](std::span<const GlassCmdGPU> commands) {
         for (auto& batch : detail::splitIntoDepthLayers(commands)) {
@@ -1091,21 +1169,32 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
             if (failed) return;
             // Only the first layer without local content samples the parent
             // directly. Later layers blur the smaller, composited popup.
+            auto region = full || local ? detail::BlurRegion::forLayer(batch, pw, ph, impl_->scale)
+                                        : detail::BlurRegion::forPopup(batch, b, parentRect.z, parentRect.w);
             if (local) {
-                if (!snapshot(popoverBlur)) { failed = true; return; }
-            } else {
-                auto region = detail::BlurRegion::forPopup(batch, b, parentRect.z, parentRect.w);
-                if (!impl_->runBlurPyramid(cb, impl_->sceneTex, impl_->sceneBlur, region, popoverBlur)) {
-                    failed = true;
-                    return;
+                if (!snapshot(popoverBlur, region)) { failed = true; return; }
+            } else if (!impl_->solidParent && !region.empty()) {
+                const auto& cached = impl_->parentBlur;
+                const bool reuse = impl_->embedded && cached && impl_->parentPopover == popoverBlur &&
+                                   (cached->deep || !region.deep) && cached->covers(region);
+                if (!reuse) {
+                    if (!impl_->runBlurPyramid(cb, parent, impl_->sceneBlur, region, popoverBlur)) {
+                        failed = true;
+                        return;
+                    }
+                    if (impl_->embedded) {
+                        impl_->parentBlur = region;
+                        impl_->parentPopover = popoverBlur;
+                    }
                 }
             }
             beginPass();
             const auto& blur = local ? impl_->popupBlur : impl_->sceneBlur;
-            const auto medium = blur[detail::BlurPlan::HalfB];
-            const auto heavy = local || detail::needsDeepBlur(batch) ? blur[detail::BlurPlan::QuarterB] : medium;
-            impl_->drawGlassCulled(enc, batch, local ? impl_->popupSource : impl_->sceneTex,
-                                   medium, heavy, local ? Vec4{} : parentRect);
+            auto sharp = local ? impl_->popupSource : parent;
+            const bool skip = region.empty() || (!local && impl_->solidParent);
+            auto medium = skip ? sharp : blur[detail::BlurPlan::HalfB];
+            auto heavy = skip || !region.deep ? medium : blur[detail::BlurPlan::QuarterB];
+            impl_->drawGlassCulled(enc, batch, sharp, medium, heavy, local ? Vec4{} : parentRect);
         }
     };
     auto ui = [&](std::span<const UIRectCmdGPU> commands, std::span<const ImageCall> images,
@@ -1120,7 +1209,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         }
         beginPass();
         impl_->drawLayer(enc, rects, images, level, b, rectOffset);
-        impl_->encodeTexts(enc, texts, tier, b.w, b.h);
+        impl_->encodeTexts(enc, texts, tier, b.w, b.h, popup.textTints, {b.x, b.y});
     };
     ui(popup.backdropRects, popup.images, labels, ImageLayer::Backdrop, 0);
     glass(popup.glassMain);
@@ -1136,7 +1225,10 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     impl_->pixelW = oldW;
     impl_->pixelH = oldH;
     [enc endEncoding];
-    if (failed) return;
+    if (failed) {
+        impl_->parentBlur.reset();
+        return;
+    }
     if (captureOnly) {
         [cb commit];
         [cb waitUntilCompleted];
@@ -1148,6 +1240,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     }
     [cb presentDrawable:target];
     [cb commit];
+    if (reusable) impl_->history.remember(popup);
 }
 
 void MetalRenderer::invalidateFrame() { impl_->history.invalidate(); }
@@ -1164,7 +1257,15 @@ bool MetalRenderer::canPauseDisplayLink() const {
 void MetalRenderer::releaseTransientResources() {
     // The compositor owns the last presented drawable. Discard only scratch
     // storage and the keys that would otherwise authorize sampling it again.
-    if (impl_->hasParentSnapshot) return;
+    if (impl_->hasParentSnapshot) {
+        if (impl_->embedded) {
+            impl_->popupSource = nil;
+            impl_->popupBlur = {};
+            impl_->parentBlur.reset();
+            impl_->sceneBlur = {};
+        }
+        return;
+    }
     impl_->inputCache = {};
     impl_->sceneTex = impl_->midSceneTex = impl_->constantTex = impl_->popupSource = nil;
     impl_->sceneBlur = {};
@@ -1172,6 +1273,7 @@ void MetalRenderer::releaseTransientResources() {
 }
 
 bool MetalRenderer::renderIfChanged(const DrawList& list) {
+    if (impl_->embedded) invalidateFrame();
     // Overflow panels use intermediate targets left by this exact frame.
     const bool reusable = !hasPendingCapture() && !(list.popupTarget && list.popupTarget->popupFrame.w > 0)
                           && !impl_->layer.presentsWithTransaction;
@@ -1196,6 +1298,8 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     std::function<void(bool completed)> onCompleted) {
     impl_->unchangedFrames = 0;
     impl_->hasParentSnapshot = false;
+    impl_->embedded = impl_->solidParent = false;
+    impl_->parentBlur.reset();
     const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
     invalidateFrame();
     sharedMetalState().imageCache.prune();
@@ -1276,7 +1380,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             if (!enc) return;
             changes = {};
             impl_->drawLayer(enc, rects, images, level, {0,0,vpW,vpH}, offset);
-            impl_->encodeTexts(enc, texts, tier, vpW, vpH);
+            impl_->encodeTexts(enc, texts, tier, vpW, vpH, list.textTints);
         };
         bool failed = false;
         auto reflectToolbar = [&](id<MTLTexture> baseTarget, id<MTLTexture> destination) {
@@ -1424,7 +1528,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 [enc setFragmentBytes:&list.backdrop length:sizeof(list.backdrop) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 impl_->drawLayer(enc, list.backdropRects, list.images, ImageLayer::Backdrop, {0,0,vpW,vpH}, 0);
-                impl_->encodeTexts(enc, list.texts, 0, vpW, vpH);
+                impl_->encodeTexts(enc, list.texts, 0, vpW, vpH, list.textTints);
                 [enc endEncoding];
                 enc = nil;
                 if (hasRefl) {
@@ -1489,13 +1593,13 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 if (drawToFg) {
                     auto fgEnc = begin(drawable.texture, MTLLoadActionLoad);
                     impl_->drawLayer(fgEnc, rects, images, level, {0,0,vpW,vpH}, offset);
-                    impl_->encodeTexts(fgEnc, texts, tier, vpW, vpH);
+                    impl_->encodeTexts(fgEnc, texts, tier, vpW, vpH, list.textTints);
                     [fgEnc endEncoding];
                 }
                 if (drawToScene) {
                     auto scEnc = begin(sceneCur, MTLLoadActionLoad);
                     impl_->drawLayer(scEnc, rects, images, level, {0,0,vpW,vpH}, offset);
-                    impl_->encodeTexts(scEnc, texts, tier, vpW, vpH);
+                    impl_->encodeTexts(scEnc, texts, tier, vpW, vpH, list.textTints);
                     [scEnc endEncoding];
                 }
             };

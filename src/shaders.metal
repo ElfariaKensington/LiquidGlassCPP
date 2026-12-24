@@ -413,12 +413,15 @@ static inline float4 gaussianFrostRGBA(texture2d<float> tex, float2 uv, float2 a
     return sum / total;
 }
 
+struct GlassPass { float4 sourceRect, darkBevel; };
+
 fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
                                  texture2d<float> sharpTex     [[texture(0)]],
                                  texture2d<float> blurMedTex   [[texture(1)]],
                                  texture2d<float> blurHeavyTex [[texture(2)]],
                                  constant GlassCmdGPU& cmd     [[buffer(0)]],
-                                 constant float4& sourceRect   [[buffer(1)]]) {
+                                 constant GlassPass& pass      [[buffer(1)]]) {
+    float4 sourceRect = pass.sourceRect;
     float2 viewport = float2(cmd.viewportW, cmd.viewportH);
     float2 pt = in.uv * viewport;
 
@@ -959,7 +962,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
     if (toolbarButton) lipDistance = dark ? (distIn - 0.36) / 0.47 : (distIn - 0.46) / 0.48;
     float crispRim = exp(-lipDistance * lipDistance);
     float bevelGlow = dark
-        ? (exp(-distIn / 4.2) * (0.16 + 0.14 * abs(n.y)))
+        ? (exp(-distIn / pass.darkBevel.x) * (pass.darkBevel.y + pass.darkBevel.z * abs(n.y)))
         : (exp(-distIn / 1.5) * (0.05 + 0.08 * max(0.0, -n.y)));
 
     float spec = cmd.rimHighlightAmount * (
@@ -1346,20 +1349,36 @@ vertex TextVertOut text_vert(TextVertexIn in [[stage_in]],
     return out;
 }
 
-fragment float4 color_text_frag(TextVertOut in [[stage_in]], texture2d<float> line [[texture(0)]]) {
+struct TextTint {
+    float4 frame, color, parameters;
+};
+
+static inline float4 textInk(TextVertOut in, constant TextTint& tint) {
+    if (tint.frame.z <= 0.0) return in.color;
+    float2 halfSize = tint.frame.zw * 0.5;
+    float2 local = in.pos.xy * tint.parameters.y - tint.frame.xy - halfSize;
+    float d = sdSquircleBox(local, halfSize, tint.parameters.x);
+    return mix(in.color, tint.color, 1.0 - smoothstep(-1.0, 1.0, d));
+}
+
+fragment float4 color_text_frag(TextVertOut in [[stage_in]], texture2d<float> line [[texture(0)]],
+                                constant TextTint& tint [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float4 pixel = line.sample(s, in.uv);
     if (pixel.a < 0.005) discard_fragment();
     float3 rgb = pixel.rgb / pixel.a;
-    return float4(all(rgb > 0.995) ? in.color.rgb : rgb, in.color.a * pixel.a);
+    float4 ink = textInk(in, tint);
+    return float4(all(rgb > 0.995) ? ink.rgb : rgb, ink.a * pixel.a);
 }
 
 fragment float4 text_frag(TextVertOut in [[stage_in]],
-                          texture2d<float> atlas [[texture(0)]]) {
+                          texture2d<float> atlas [[texture(0)]],
+                          constant TextTint& tint [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float a = atlas.sample(s, in.uv).r;
     if (a < 0.005) discard_fragment();
-    return float4(in.color.rgb, in.color.a * a);
+    float4 ink = textInk(in, tint);
+    return float4(ink.rgb, ink.a * a);
 }
 
 struct ImageUniforms {
