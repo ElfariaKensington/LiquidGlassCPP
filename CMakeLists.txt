@@ -135,7 +135,8 @@ if(LG_BUILD_TESTS)
                           field_customization sidebar_customization value_customization layout_customization
                           view_customization selection_customization toolbar_model
                           popup_button text_area scroll_view images presentation platform_services
-                          date_picker table_outline menu_bar_view render_plan async_images text_metrics glass_app)
+                          date_picker table_outline menu_bar_view render_plan async_images text_metrics glass_app
+                          behind_window_rim)
         add_executable(${test} tests/${test}.cpp)
         target_link_libraries(${test} PRIVATE LiquidGlass)
         if(MSVC)

@@ -6,6 +6,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "renderer.hpp"
+#include "behind_window_tint.hpp"
 #include "text_metrics.hpp"
 #include "image_renderer.inl"
 #include "frame_history.hpp"
@@ -299,6 +300,8 @@ struct MetalRenderer::Impl {
     float scale = 2.0f;
 
     std::string pendingCapturePath;
+    Vec4 behindWindowTint{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec4 activeListAmbientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
     HDRFrameCompletion pendingHDRCompletion;
 
     id<MTLTexture> makeTexture(int w, int h, MTLPixelFormat fmt = MTLPixelFormatRGBA16Float) {
@@ -700,7 +703,9 @@ struct MetalRenderer::Impl {
         for (const auto& g : cmds) {
             const auto b = detail::metalRasterBounds(g, pixelW, pixelH, scale);
             if (!setScissorBounds(enc, b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
-            [enc setFragmentBytes:&g length:sizeof(g) atIndex:0];
+            GlassCmdGPU resolved = g;
+            resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(g, activeListAmbientRimTint, behindWindowTint);
+            [enc setFragmentBytes:&resolved length:sizeof(resolved) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         MTLScissorRect full{0, 0, (NSUInteger)pixelW, (NSUInteger)pixelH};
@@ -1073,6 +1078,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     const bool reusable = impl_->embedded && full && handle == (__bridge void*)impl_->layer &&
                           !hasPendingCapture() && !impl_->layer.presentsWithTransaction;
     if (reusable && impl_->history.matches(popup)) return;
+    impl_->activeListAmbientRimTint = popup.ambientRimTint;
     if (impl_->embedded && handle) impl_->history.invalidate();
     id<CAMetalDrawable> target = nil;
     id<MTLTexture> targetTex = nil;
@@ -1245,6 +1251,21 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
 
 void MetalRenderer::invalidateFrame() { impl_->history.invalidate(); }
 
+void MetalRenderer::setBehindWindowTint(Vec4 tint) {
+    if (!std::isfinite(tint.x) || !std::isfinite(tint.y) || !std::isfinite(tint.z) || !std::isfinite(tint.w))
+        tint = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (std::fabs(tint.x - impl_->behindWindowTint.x) < 0.002f &&
+        std::fabs(tint.y - impl_->behindWindowTint.y) < 0.002f &&
+        std::fabs(tint.z - impl_->behindWindowTint.z) < 0.002f &&
+        std::fabs(tint.w - impl_->behindWindowTint.w) < 0.002f) return;
+    impl_->behindWindowTint = tint;
+    impl_->history.invalidate();
+}
+
+Vec4 MetalRenderer::behindWindowTint() const {
+    return impl_->behindWindowTint;
+}
+
 bool MetalRenderer::hasPendingCapture() const {
     return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
 }
@@ -1297,6 +1318,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
     impl_->unchangedFrames = 0;
+    impl_->activeListAmbientRimTint = list.ambientRimTint;
     impl_->hasParentSnapshot = false;
     impl_->embedded = impl_->solidParent = false;
     impl_->parentBlur.reset();

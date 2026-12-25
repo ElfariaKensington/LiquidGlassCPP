@@ -54,6 +54,7 @@ struct GlassStyleOverride {
     std::optional<float> hdrRestingExposure;  // Linear SDR-relative exposure; 1.0 disables resting sheen
     std::optional<float> hdrRestingRimStrength; // 0..1, only effective with actual display headroom
     std::optional<float> hdrRestingSheenOpacity; // 0..1, Optional low-opacity body sheen
+    std::optional<Vec4>  ambientRimTint;         // Behind-window rim tint (rgb + alpha; negative alpha opts out)
 };
 
 inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, bool isLens = false) {
@@ -98,6 +99,7 @@ inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, b
     if (ov.hdrRestingExposure) cmd.hdrRestingExposure = std::max(1.0f, *ov.hdrRestingExposure);
     if (ov.hdrRestingRimStrength) cmd.hdrRestingRimStrength = clampf(*ov.hdrRestingRimStrength,0,1);
     if (ov.hdrRestingSheenOpacity) cmd.hdrRestingSheenOpacity = clampf(*ov.hdrRestingSheenOpacity,0,1);
+    if (ov.ambientRimTint) cmd.ambientRimTint = *ov.ambientRimTint;
     if (ov.enableHoverHdrShine && !*ov.enableHoverHdrShine) cmd.hdrHoverShine = 0.0f;
     if (ov.enablePressHdrShine && !*ov.enablePressHdrShine) cmd.hdrPressShine = 0.0f;
 }

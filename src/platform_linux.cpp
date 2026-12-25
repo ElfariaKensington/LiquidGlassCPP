@@ -1,6 +1,8 @@
 #if defined(__linux__)
 #include "elements.hpp"
+#include "behind_window_tint.hpp"
 #include <gio/gio.h>
+#include <png.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <pwd.h>
@@ -307,6 +309,11 @@ struct LinuxWindow {
     bool xdndHasEntered = false;
     bool xdndPendingDrop = false;
     DragData xdndData;
+    int lastRootX = INT32_MIN, lastRootY = INT32_MIN;
+    int lastSampleW = 0, lastSampleH = 0;
+    std::chrono::steady_clock::time_point lastTintRefresh{};
+
+    void refreshBehindWindowTint(bool force = false);
 
     void updateWindowCorners() {
 #ifdef LG_USE_XSHAPE
@@ -868,6 +875,7 @@ struct LinuxWindow {
         if (!renderer->init((void*)1,scale)) return false;
         renderer->resize(winW,winH,scale);
         iBeam = XCreateFontCursor(dpy,XC_xterm);
+        refreshBehindWindowTint(true);
         return true;
     }
     ~LinuxWindow() {
@@ -1042,6 +1050,7 @@ struct LinuxWindow {
                 renderer->resize(winW, winH, scale);
                 updateWindowCorners();
             }
+            refreshBehindWindowTint(false);
         } else if (ev.type == FocusIn || ev.type == FocusOut) {
             if (ev.xfocus.mode == NotifyGrab || ev.xfocus.mode == NotifyUngrab ||
                 ev.xfocus.detail == NotifyInferior) return;
@@ -1333,6 +1342,278 @@ struct LinuxWindow {
         return res;
     }
 };
+
+struct LinuxWallpaperCache {
+    std::string path;
+    int64_t mtimeSec = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+LinuxWallpaperCache& linuxWallpaperCache() {
+    static LinuxWallpaperCache cache;
+    return cache;
+}
+
+bool decodeLinuxPngThumb(const std::string& path, int64_t mtimeSec, LinuxWallpaperCache& out) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    unsigned char sig[8]{};
+    if (std::fread(sig, 1, 8, fp) != 8 || png_sig_cmp(sig, 0, 8) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) { std::fclose(fp); return false; }
+    png_infop info = png_create_info_struct(png);
+    if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); std::fclose(fp); return false; }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(fp);
+        return false;
+    }
+    png_init_io(png, fp);
+    png_set_sig_bytes(png, 8);
+    png_read_info(png, info);
+    const png_uint_32 srcW = png_get_image_width(png, info);
+    const png_uint_32 srcH = png_get_image_height(png, info);
+    const int colorType = png_get_color_type(png, info);
+    const int bitDepth = png_get_bit_depth(png, info);
+    if (srcW == 0 || srcH == 0 || srcW > 16384 || srcH > 16384) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(fp);
+        return false;
+    }
+    if (bitDepth == 16) png_set_strip_16(png);
+    if (colorType == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
+    if (colorType == PNG_COLOR_TYPE_RGB || colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_PALETTE)
+        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+    png_read_update_info(png, info);
+
+    std::vector<uint8_t> full(size_t(srcW) * size_t(srcH) * 4u);
+    std::vector<png_bytep> rows(srcH);
+    for (png_uint_32 y = 0; y < srcH; ++y) rows[y] = full.data() + size_t(y) * size_t(srcW) * 4u;
+    png_read_image(png, rows.data());
+    png_destroy_read_struct(&png, &info, nullptr);
+    std::fclose(fp);
+
+    const int dstW = 64;
+    const int dstH = std::max(1, int(std::round(64.0 * double(srcH) / double(srcW))));
+    std::vector<uint8_t> thumb(size_t(dstW) * size_t(dstH) * 4u, 255);
+    for (int y = 0; y < dstH; ++y) {
+        const size_t sy = std::min<size_t>(srcH - 1, size_t(double(y + 0.5) * double(srcH) / double(dstH)));
+        for (int x = 0; x < dstW; ++x) {
+            const size_t sx = std::min<size_t>(srcW - 1, size_t(double(x + 0.5) * double(srcW) / double(dstW)));
+            const size_t sIdx = (sy * size_t(srcW) + sx) * 4u;
+            const size_t dIdx = (size_t(y) * size_t(dstW) + size_t(x)) * 4u;
+            thumb[dIdx + 0] = full[sIdx + 0];
+            thumb[dIdx + 1] = full[sIdx + 1];
+            thumb[dIdx + 2] = full[sIdx + 2];
+            thumb[dIdx + 3] = full[sIdx + 3];
+        }
+    }
+    out.path = path;
+    out.mtimeSec = mtimeSec;
+    out.width = dstW;
+    out.height = dstH;
+    out.rgba = std::move(thumb);
+    return true;
+}
+
+bool parseLinuxHexColor(const char* str, Vec4& out) {
+    if (!str) return false;
+    while (*str && std::isspace(static_cast<unsigned char>(*str))) ++str;
+    if (*str == '#') ++str;
+    const size_t len = std::strlen(str);
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    if (len == 6) {
+        int vals[6];
+        for (int i = 0; i < 6; ++i) {
+            vals[i] = hexVal(str[i]);
+            if (vals[i] < 0) return false;
+        }
+        out = {
+            float(vals[0] * 16 + vals[1]) / 255.0f,
+            float(vals[2] * 16 + vals[3]) / 255.0f,
+            float(vals[4] * 16 + vals[5]) / 255.0f,
+            1.0f,
+        };
+        return true;
+    }
+    return false;
+}
+
+std::atomic<bool> gLinuxPixmapError{false};
+int linuxPixmapErrorHandler(Display*, XErrorEvent*) {
+    gLinuxPixmapError.store(true, std::memory_order_relaxed);
+    return 0;
+}
+
+uint8_t extractMaskChannel(unsigned long pixel, unsigned long mask) {
+    if (mask == 0) return 0;
+    unsigned long v = pixel & mask;
+    int shift = 0;
+    while (((mask >> shift) & 1ul) == 0ul) ++shift;
+    unsigned long maxVal = mask >> shift;
+    if (maxVal == 0) return 0;
+    unsigned long comp = (v >> shift) * 255ul / maxVal;
+    return static_cast<uint8_t>(std::min<unsigned long>(255ul, comp));
+}
+
+Vec4 sampleLinuxRootPixmapTint(Display* dpy, int screen, int rootX, int rootY, int winW, int winH) {
+    if (!dpy || winW <= 0 || winH <= 0) return {0.0f, 0.0f, 0.0f, 0.0f};
+    Window root = RootWindow(dpy, screen);
+    const char* atomNames[2] = {"_XROOTPMAP_ID", "ESETROOT_PMAP_ID"};
+    Pixmap pmap = None;
+    for (const char* name : atomNames) {
+        Atom atom = XInternAtom(dpy, name, True);
+        if (atom == None) continue;
+        Atom actualType = None;
+        int actualFormat = 0;
+        unsigned long nItems = 0, bytesAfter = 0;
+        unsigned char* prop = nullptr;
+        if (XGetWindowProperty(dpy, root, atom, 0, 1, False, XA_PIXMAP,
+                               &actualType, &actualFormat, &nItems, &bytesAfter, &prop) == Success && prop) {
+            if (actualType == XA_PIXMAP && actualFormat == 32 && nItems == 1) {
+                pmap = *reinterpret_cast<Pixmap*>(prop);
+            }
+            XFree(prop);
+        }
+        if (pmap != None) break;
+    }
+    if (pmap == None) return {0.0f, 0.0f, 0.0f, 0.0f};
+
+    gLinuxPixmapError.store(false, std::memory_order_relaxed);
+    auto prevHandler = XSetErrorHandler(linuxPixmapErrorHandler);
+    Window dummyRoot = None;
+    int px = 0, py = 0;
+    unsigned int pw = 0, ph = 0, bw = 0, depth = 0;
+    Status okGeom = XGetGeometry(dpy, pmap, &dummyRoot, &px, &py, &pw, &ph, &bw, &depth);
+    XSync(dpy, False);
+    Vec4 result{0.0f, 0.0f, 0.0f, 0.0f};
+    if (okGeom && !gLinuxPixmapError.load(std::memory_order_relaxed) && pw > 0 && ph > 0) {
+        const int sx = std::clamp(rootX, 0, int(pw) - 1);
+        const int sy = std::clamp(rootY, 0, int(ph) - 1);
+        const int sw = std::clamp(std::min(winW, int(pw) - sx), 1, int(pw));
+        const int sh = std::clamp(std::min(winH, int(ph) - sy), 1, int(ph));
+        XImage* img = XGetImage(dpy, pmap, sx, sy, static_cast<unsigned int>(sw),
+                                static_cast<unsigned int>(sh), AllPlanes, ZPixmap);
+        XSync(dpy, False);
+        if (img && !gLinuxPixmapError.load(std::memory_order_relaxed)) {
+            const int gridW = std::min(32, sw);
+            const int gridH = std::min(18, sh);
+            std::vector<uint8_t> rgba(size_t(gridW) * size_t(gridH) * 4u, 255);
+            for (int gy = 0; gy < gridH; ++gy) {
+                const int iy = std::min(sh - 1, int(double(gy + 0.5) * double(sh) / double(gridH)));
+                for (int gx = 0; gx < gridW; ++gx) {
+                    const int ix = std::min(sw - 1, int(double(gx + 0.5) * double(sw) / double(gridW)));
+                    const unsigned long p = XGetPixel(img, ix, iy);
+                    const size_t idx = (size_t(gy) * size_t(gridW) + size_t(gx)) * 4u;
+                    rgba[idx + 0] = extractMaskChannel(p, img->red_mask);
+                    rgba[idx + 1] = extractMaskChannel(p, img->green_mask);
+                    rgba[idx + 2] = extractMaskChannel(p, img->blue_mask);
+                    rgba[idx + 3] = 255;
+                }
+            }
+            result = detail::sampleBehindWindowRGBA(rgba.data(), gridW, gridH, {0.0f, 0.0f, 1.0f, 1.0f}, true);
+        }
+        if (img) XDestroyImage(img);
+    }
+    XSetErrorHandler(prevHandler);
+    return result;
+}
+
+Vec4 sampleLinuxGSettingsBehindWindowTint(Display* dpy, int screen, int rootX, int rootY, int winW, int winH) {
+    GSettingsSchemaSource* src = g_settings_schema_source_get_default();
+    if (!src) return {0.0f, 0.0f, 0.0f, 0.0f};
+    GSettingsSchema* schema = g_settings_schema_source_lookup(src, "org.gnome.desktop.background", TRUE);
+    if (!schema) return {0.0f, 0.0f, 0.0f, 0.0f};
+    GSettings* settings = g_settings_new("org.gnome.desktop.background");
+    Vec4 result{0.0f, 0.0f, 0.0f, 0.0f};
+    if (settings) {
+        const char* uriKeys[2] = {"picture-uri-dark", "picture-uri"};
+        for (const char* key : uriKeys) {
+            if (!g_settings_schema_has_key(schema, key)) continue;
+            gchar* uri = g_settings_get_string(settings, key);
+            if (uri && uri[0] != '\0') {
+                gchar* path = g_filename_from_uri(uri, nullptr, nullptr);
+                if (path && path[0] != '\0') {
+                    struct stat st{};
+                    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+                        auto& cache = linuxWallpaperCache();
+                        std::string pathStr(path);
+                        const int64_t mtimeSec = int64_t(st.st_mtime);
+                        bool valid = (cache.path == pathStr && cache.mtimeSec == mtimeSec && !cache.rgba.empty());
+                        if (!valid) valid = decodeLinuxPngThumb(pathStr, mtimeSec, cache);
+                        if (valid && !cache.rgba.empty()) {
+                            const int sw = std::max(1, DisplayWidth(dpy, screen));
+                            const int sh = std::max(1, DisplayHeight(dpy, screen));
+                            const auto region = detail::behindWindowRegionOnScreen(
+                                {float(rootX), float(rootY), float(winW), float(winH)},
+                                {0.0f, 0.0f, float(sw), float(sh)}, true);
+                            result = detail::sampleBehindWindowRGBA(cache.rgba.data(), cache.width, cache.height, region, true);
+                        }
+                    }
+                }
+                g_free(path);
+            }
+            g_free(uri);
+            if (result.w > 0.001f) break;
+        }
+        if (result.w <= 0.001f && g_settings_schema_has_key(schema, "primary-color")) {
+            gchar* colStr = g_settings_get_string(settings, "primary-color");
+            Vec4 rgb{};
+            if (parseLinuxHexColor(colStr, rgb)) {
+                result = {rgb.x, rgb.y, rgb.z, detail::computeAmbientRimStrength(rgb.x, rgb.y, rgb.z)};
+            }
+            g_free(colStr);
+        }
+        g_object_unref(settings);
+    }
+    g_settings_schema_unref(schema);
+    return result;
+}
+
+void LinuxWindow::refreshBehindWindowTint(bool force) {
+    if (!dpy || !win || !renderer) return;
+    int rootX = 0, rootY = 0;
+    Window child = None;
+    XTranslateCoordinates(dpy, win, RootWindow(dpy, screen), 0, 0, &rootX, &rootY, &child);
+    const auto now = std::chrono::steady_clock::now();
+    if (!force) {
+        const bool movedEnough = std::abs(rootX - lastRootX) >= 16 || std::abs(rootY - lastRootY) >= 16 ||
+                                 std::abs(winW - lastSampleW) >= 16 || std::abs(winH - lastSampleH) >= 16;
+        if (!movedEnough) return;
+        if (lastTintRefresh.time_since_epoch().count() != 0 &&
+            std::chrono::duration<double>(now - lastTintRefresh).count() < 0.08) return;
+    }
+    lastRootX = rootX;
+    lastRootY = rootY;
+    lastSampleW = winW;
+    lastSampleH = winH;
+    lastTintRefresh = now;
+
+    Vec4 tint = sampleLinuxRootPixmapTint(dpy, screen, rootX, rootY, winW, winH);
+    if (tint.w <= 0.001f) {
+        tint = sampleLinuxGSettingsBehindWindowTint(dpy, screen, rootX, rootY, winW, winH);
+    }
+    const Vec4 prev = renderer->behindWindowTint();
+    renderer->setBehindWindowTint(tint);
+    detail::WindowAccess::updateBehindWindowTint(app, tint);
+    if (std::fabs(prev.x - tint.x) >= 0.004f || std::fabs(prev.y - tint.y) >= 0.004f ||
+        std::fabs(prev.z - tint.z) >= 0.004f || std::fabs(prev.w - tint.w) >= 0.004f) {
+        needsRepaint = true;
+    }
+}
 }
 
 FileDialogCapabilities queryFileDialogCapabilities() {

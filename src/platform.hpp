@@ -784,7 +784,9 @@ public:
     const SystemPreferences& systemPreferences() const { return preferences_; }
     bool prefersReducedMotion() const { return preferences_.reduceMotion.value_or(false); }
     float displayHeadroom() const { return displayHeadroom_; }
+    Vec4 behindWindowTint() const { return behindWindowTint_; }
     virtual void onDisplayHeadroomChanged(float) {}
+    virtual void onBehindWindowTintChanged(Vec4) {}
     virtual void onSystemPreferencesChanged(const SystemPreferences&) {}
     virtual void onSystemSessionEvent(SystemSessionEvent) {}
     virtual void onWindowFullscreenChanged(bool) {}
@@ -852,6 +854,7 @@ private:
     std::vector<FrameSubmissionCompletion> deferredFrameCompletions_;
     SystemPreferences preferences_;
     float displayHeadroom_ = 1.0f;
+    Vec4 behindWindowTint_{0.0f, 0.0f, 0.0f, 0.0f};
 
     void drainDeferredImmediateFrames() {
         constexpr int kMaxCoalescedPasses = 2;
@@ -969,6 +972,16 @@ struct WindowAccess {
         if (std::fabs(value - app.displayHeadroom_) < .001f) return;
         app.displayHeadroom_ = value;
         app.onDisplayHeadroomChanged(value);
+    }
+    static void updateBehindWindowTint(PlatformApp& app, Vec4 tint) {
+        if (!std::isfinite(tint.x) || !std::isfinite(tint.y) || !std::isfinite(tint.z) || !std::isfinite(tint.w))
+            tint = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (std::fabs(tint.x - app.behindWindowTint_.x) < .004f &&
+            std::fabs(tint.y - app.behindWindowTint_.y) < .004f &&
+            std::fabs(tint.z - app.behindWindowTint_.z) < .004f &&
+            std::fabs(tint.w - app.behindWindowTint_.w) < .004f) return;
+        app.behindWindowTint_ = tint;
+        app.onBehindWindowTintChanged(tint);
     }
     static void detachDialogs(PlatformApp& app) {
         auto pending = app.fileDialogPending();

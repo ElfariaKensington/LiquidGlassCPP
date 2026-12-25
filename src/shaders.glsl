@@ -200,6 +200,7 @@ layout(std140) uniform GlassCmdGPU {
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
+    vec4 ambientRimTint;
 } cmd;
 
 float sdSquircleBox(vec2 p, vec2 b, float r) {
@@ -715,6 +716,13 @@ void main() {
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
 
     vec3 rimTint = mix(vec3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), max(0.0, cmd.bleedAmount) * 0.75);
+    float envWeight = clamp(cmd.ambientRimTint.a, 0.0, 1.0);
+    vec3 envRim = vec3(1.0);
+    if (envWeight > 0.001) {
+        vec3 envCol = adjustSaturation(clamp(cmd.ambientRimTint.rgb, 0.0, 1.0), 1.45);
+        envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
+        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
+    }
     if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
         // Horizontal highlights taper off before the vertical cap.
         float lip = distIn / 0.85;
@@ -722,6 +730,11 @@ void main() {
              * (selectedTab ? n.y * n.y : 0.16 + 0.84 * n.y * n.y);
     }
     glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
+    if (envWeight > 0.001) {
+        float envRimFloor = envWeight * (dark ? 0.14 : 0.06)
+                          * (crispRim * (0.45 + 0.55 * abs(n.y)) + bevelGlow * 0.45);
+        glassCol += envRim * envRimFloor * cmd.rimHighlightAmount;
+    }
 
     if (selectedTab) {
         // Preserve the translucent face and lift only the two horizontal lips.

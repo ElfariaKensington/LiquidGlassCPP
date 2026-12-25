@@ -1,5 +1,6 @@
 #if defined(__linux__)
 #include "renderer.hpp"
+#include "behind_window_tint.hpp"
 #include "text_metrics.hpp"
 #include "image_renderer.inl"
 #include <png.h>
@@ -293,6 +294,8 @@ struct MetalRenderer::Impl {
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
+    Vec4 behindWindowTint{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec4 activeListAmbientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
     HDRFrameCompletion pendingHDRCompletion;
 
     void destroyFBO(FBO2D& r) {
@@ -577,8 +580,10 @@ struct MetalRenderer::Impl {
         for (const auto& g : cmds) {
             const auto b = detail::rasterBounds(g);
             if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
+            GlassCmdGPU resolved = g;
+            resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(g, activeListAmbientRimTint, behindWindowTint);
             gl.BindBuffer(GL_UNIFORM_BUFFER, uboGlass);
-            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(g), &g);
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(resolved), &resolved);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
         glDisable(GL_SCISSOR_TEST);
@@ -959,6 +964,16 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
     return true;
 }
 
+void MetalRenderer::setBehindWindowTint(Vec4 tint) {
+    if (!std::isfinite(tint.x) || !std::isfinite(tint.y) || !std::isfinite(tint.z) || !std::isfinite(tint.w))
+        tint = {0.0f, 0.0f, 0.0f, 0.0f};
+    impl_->behindWindowTint = tint;
+}
+
+Vec4 MetalRenderer::behindWindowTint() const {
+    return impl_->behindWindowTint;
+}
+
 bool MetalRenderer::hasPendingCapture() const {
     return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
 }
@@ -987,6 +1002,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
     impl_->imageCache.prune();
+    impl_->activeListAmbientRimTint = list.ambientRimTint;
     if (impl_->pixelW < 2 || impl_->pixelH < 2) {
         if (onCompleted) onCompleted(false);
         return false;
@@ -1066,6 +1082,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     int pw = std::max(2, (int)std::round(b.w * impl_->scale));
     int ph = std::max(2, (int)std::round(b.h * impl_->scale));
     if (!impl_->ensurePopupTargets(pw, ph)) return;
+    impl_->activeListAmbientRimTint = popup.ambientRimTint;
 
     auto& gl = impl_->gl;
     int oldW = impl_->pixelW;

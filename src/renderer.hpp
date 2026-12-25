@@ -95,6 +95,9 @@ struct alignas(16) GlassCmdGPU {
     float hdrRestingRimStrength = .14f;
     float hdrDisplayHeadroom = 1.0f;
     float hdrRestingSheenOpacity = 0.0f; // Optional low-opacity panel-wide exposure lift
+    // Behind-window ambient environment reflection tint for glass rims:
+    // rgb = ambient desktop color (0..1), a > 0 enables rim blend, a < 0 explicitly opts out.
+    Vec4 ambientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct alignas(16) ToolbarReflectionCmdGPU {
@@ -332,11 +335,15 @@ struct DrawList {
     Rect popupFrame{};
     bool popupIgnoresMouse = false;
     Rect underlayPunchoutRect{};
+    // Per-frame ambient behind-window rim reflection override (a > 0 overrides
+    // platform-sampled desktop tint; a < 0 disables behind-window rim reflection).
+    Vec4 ambientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
 
     void clear() {
         popupFrame = {};
         popupIgnoresMouse = false;
         underlayPunchoutRect = {};
+        ambientRimTint = {0.0f, 0.0f, 0.0f, 0.0f};
         backdropRects.clear();
         toolbarReflections.clear();
         glassMain.clear();
@@ -388,6 +395,10 @@ public:
     bool renderIfChanged(const DrawList& list);
     void invalidateFrame();
 #endif
+    // Ambient behind-window desktop tint sampled by the window host and applied to
+    // glass rim highlights unless overridden or opted out per DrawList or GlassCmdGPU.
+    void setBehindWindowTint(Vec4 tint);
+    Vec4 behindWindowTint() const;
     bool hasPendingCapture() const;
 #ifdef __APPLE__
     bool canPauseDisplayLink() const;

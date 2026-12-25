@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
@@ -7,10 +8,108 @@
 #import <OpenDirectory/OpenDirectory.h>
 
 #include "platform_macos.hpp"
+#include "behind_window_tint.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <sys/stat.h>
 #include <unordered_map>
+
+namespace lg::detail {
+namespace {
+
+struct MacWallpaperThumb {
+    std::string path;
+    int64_t mtimeSec = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+std::mutex& macWallpaperCacheMutex() {
+    static std::mutex m;
+    return m;
+}
+
+MacWallpaperThumb& macWallpaperCache() {
+    static MacWallpaperThumb cache;
+    return cache;
+}
+
+bool decodeMacWallpaperThumbnail(NSString* path, int64_t mtimeSec, MacWallpaperThumb& out) {
+    if (!path || path.length == 0) return false;
+    NSURL* url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+    if (!src) return false;
+    NSDictionary* opts = @{
+        (__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString*)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize: @64,
+    };
+    CGImageRef cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+    CFRelease(src);
+    if (!cgImg) return false;
+    const int w = std::clamp(int(CGImageGetWidth(cgImg)), 1, 64);
+    const int h = std::clamp(int(CGImageGetHeight(cgImg)), 1, 64);
+    std::vector<uint8_t> rgba(size_t(w) * size_t(h) * 4u, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba.data(), size_t(w), size_t(h), 8, size_t(w) * 4u, cs,
+        uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder32Big));
+    if (ctx) {
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cgImg);
+        CGContextRelease(ctx);
+    }
+    if (cs) CGColorSpaceRelease(cs);
+    CGImageRelease(cgImg);
+    if (!ctx) return false;
+    out.path = path.UTF8String ? path.UTF8String : "";
+    out.mtimeSec = mtimeSec;
+    out.width = w;
+    out.height = h;
+    out.rgba = std::move(rgba);
+    return true;
+}
+
+Vec4 sampleMacBehindWindowTint(NSString* wallpaperPath, int64_t mtimeSec,
+                               Rect winBounds, Rect screenBounds,
+                               bool hasFillFallback, Vec4 fillFallback) {
+    if (wallpaperPath && wallpaperPath.length > 0) {
+        std::string key = wallpaperPath.UTF8String ? wallpaperPath.UTF8String : "";
+        MacWallpaperThumb local;
+        bool hit = false;
+        {
+            std::lock_guard<std::mutex> lock(macWallpaperCacheMutex());
+            auto& cache = macWallpaperCache();
+            if (cache.path == key && cache.mtimeSec == mtimeSec && !cache.rgba.empty()) {
+                local = cache;
+                hit = true;
+            }
+        }
+        if (!hit) {
+            if (decodeMacWallpaperThumbnail(wallpaperPath, mtimeSec, local)) {
+                std::lock_guard<std::mutex> lock(macWallpaperCacheMutex());
+                macWallpaperCache() = local;
+                hit = true;
+            }
+        }
+        if (hit && !local.rgba.empty()) {
+            const auto region = behindWindowRegionOnScreen(winBounds, screenBounds, false);
+            Vec4 sampled = sampleBehindWindowRGBA(local.rgba.data(), local.width, local.height, region, true);
+            if (sampled.w > 0.001f) return sampled;
+        }
+    }
+    if (hasFillFallback) {
+        return {fillFallback.x, fillFallback.y, fillFallback.z,
+                computeAmbientRimStrength(fillFallback.x, fillFallback.y, fillFallback.z)};
+    }
+    return {0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+} // namespace
+} // namespace lg::detail
 
 @class LGAccessibleElement;
 
@@ -2182,6 +2281,10 @@ static void ensureMacSystemSessionObservers() {
     [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidChangeScreen:)
         name:NSWindowDidChangeScreenNotification object:self.window];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidMove:)
+        name:NSWindowDidMoveNotification object:self.window];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(activeSpaceDidChange:)
+        name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowVisibilityChanged:)
         name:NSWindowDidChangeOcclusionStateNotification object:self.window];
     if (_retainedApp) {
@@ -2191,6 +2294,7 @@ static void ensureMacSystemSessionObservers() {
              name:NSApplicationDidResignActiveNotification object:nil];
     }
     if (self.app) lg::detail::WindowAccess::updatePreferences(*self.app, lg::querySystemPreferences());
+    [self refreshBehindWindowTint];
     return YES;
 }
 
@@ -2228,7 +2332,52 @@ static void ensureMacSystemSessionObservers() {
     }
 }
 
-- (void)windowDidResize:(NSNotification*)note { [self wakeDisplay]; }
+- (void)refreshBehindWindowTint {
+    if (!self.window) return;
+    NSScreen* screen = self.window.screen ?: [NSScreen mainScreen];
+    if (!screen) return;
+    const NSRect wf = self.window.frame;
+    const NSRect sf = screen.frame;
+    const lg::Rect winRect{float(wf.origin.x), float(wf.origin.y), float(wf.size.width), float(wf.size.height)};
+    const lg::Rect scrRect{float(sf.origin.x), float(sf.origin.y), float(sf.size.width), float(sf.size.height)};
+    NSURL* wallURL = [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen];
+    NSString* wallPath = (wallURL && wallURL.isFileURL) ? [wallURL.path copy] : nil;
+    int64_t mtimeSec = 0;
+    if (wallPath.length > 0) {
+        struct stat st{};
+        if (stat(wallPath.UTF8String, &st) == 0) {
+            if (S_ISREG(st.st_mode)) mtimeSec = int64_t(st.st_mtimespec.tv_sec);
+            else wallPath = nil;
+        } else {
+            wallPath = nil;
+        }
+    }
+    bool hasFill = false;
+    lg::Vec4 fillCol{};
+    NSDictionary* opts = [NSWorkspace.sharedWorkspace desktopImageOptionsForScreen:screen];
+    if (NSColor* c = [opts objectForKey:NSWorkspaceDesktopImageFillColorKey]) {
+        if (NSColor* srgb = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace]) {
+            hasFill = true;
+            fillCol = {float(srgb.redComponent), float(srgb.greenComponent), float(srgb.blueComponent), 1.0f};
+        }
+    }
+    __weak LiquidGlassHostDelegate* weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        const lg::Vec4 tint = lg::detail::sampleMacBehindWindowTint(
+            wallPath, mtimeSec, winRect, scrRect, hasFill, fillCol);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LiquidGlassHostDelegate* strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.window) return;
+            strongSelf->_renderer.setBehindWindowTint(tint);
+            if (strongSelf.app) lg::detail::WindowAccess::updateBehindWindowTint(*strongSelf.app, tint);
+            [strongSelf wakeDisplay];
+        });
+    });
+}
+
+- (void)activeSpaceDidChange:(NSNotification*)note { (void)note; [self refreshBehindWindowTint]; }
+- (void)windowDidMove:(NSNotification*)note { (void)note; [self refreshBehindWindowTint]; }
+- (void)windowDidResize:(NSNotification*)note { [self wakeDisplay]; [self refreshBehindWindowTint]; }
 - (void)windowDidBecomeKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 - (void)windowDidResignKey:(NSNotification*)note { [self wakeDisplay]; [self.metalView updateFocus]; }
 - (void)windowWillEnterFullScreen:(NSNotification*)note {
@@ -2275,6 +2424,7 @@ static void ensureMacSystemSessionObservers() {
     [self wakeDisplay];
     _renderer.invalidateFrame();
     [self updateDisplayLinkFrameRate];
+    [self refreshBehindWindowTint];
 }
 - (void)windowVisibilityChanged:(NSNotification*)note {
     [self wakeDisplay];
