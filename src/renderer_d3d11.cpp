@@ -933,9 +933,10 @@ struct MetalRenderer::Impl {
             verts.reserve(group.size() * 6);
             for (const auto* tc : group) {
                 const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
-                float scDraw = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
-                float w = r.widthPt * scDraw;
-                float h = r.heightPt * scDraw;
+                float scDrawX = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
+                float scDrawY = (tc->drawScaleY > 0.01f) ? tc->drawScaleY : scDrawX;
+                float w = r.widthPt * scDrawX;
+                float h = r.heightPt * scDrawY;
                 float x0 = tc->x;
                 if (tc->align == 1) x0 -= w * 0.5f;
                 else if (tc->align == 2) x0 -= w;

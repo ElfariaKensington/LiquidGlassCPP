@@ -69,11 +69,12 @@ class AlertPresenter {
     Rect frame_{}, viewport_{}, promptRect_{}, suppressionRect_{}, accessoryRect_{};
     std::vector<Rect> buttons_;
     float scroll_ = 0, maxScroll_ = 0;
-    bool closing_ = false;
+    bool closing_ = false, stepped_ = false;
     float openedAt_ = -1.f, closedAt_ = -1.f, closeStartP_ = 1.f, lastP_ = 0.f, lastTime_ = 0.f;
     float suppressionAnim_ = 0.f, closingSuppressionAnim_ = 0.f, prevDrawTime_ = -1.f;
     AlertOptions closingOptions_;
     bool closingSuppression_ = false;
+    ElasticPanelDrag drag_{};
 
     static std::vector<std::string> wrap(Renderer& renderer, const std::string& value, float size, FontWeight weight, float width) {
         std::vector<std::string> lines;
@@ -140,6 +141,7 @@ class AlertPresenter {
         closeStartP_ = std::max(0.05f, lastP_);
         closedAt_ = lastTime_;
         openedAt_ = -1.f;
+        drag_.cancel();
         if (closing_) {
             closingOptions_ = options_;
             closingOptions_.accessory.draw = {};
@@ -225,12 +227,15 @@ class AlertPresenter {
 
 public:
     AlertAppearance appearance;
+    bool interactiveMotion = true;
+    ElasticPanelMotion elasticMotion{};
     bool isOpen() const { return bool(completion_); }
     bool isRendered() const { return bool(completion_) || closing_; }
     bool isAnimating() const {
         if (closing_) return true;
         if (!isOpen()) return false;
         if (openedAt_ < 0.f || lastP_ < 0.999f) return true;
+        if (interactiveMotion && drag_.animating()) return true;
         if (options_.suppression) {
             const float target = suppressionChecked_ ? 1.f : 0.f;
             if (std::abs(suppressionAnim_ - target) > 0.001f) return true;
@@ -238,6 +243,12 @@ public:
         return false;
     }
     Rect frame() const { return frame_; }
+    Vec2 dragOffset() const { return drag_.offset(); }
+    Vec2 dragStretch() const { return drag_.stretch(); }
+    void tick(float seconds, bool reducedMotion = false) {
+        drag_.step(seconds, interactiveMotion, reducedMotion, elasticMotion);
+        stepped_ = true;
+    }
     bool suppressionChecked() const { return suppressionChecked_; }
     std::string promptText() const { return options_.prompt ? field_.value() : std::string{}; }
     Rect actionFrame(int id) const {
@@ -256,7 +267,8 @@ public:
         };
         if (!validID(options.defaultActionID) || !validID(options.cancelActionID)) return false;
         options_ = std::move(options); completion_ = std::move(completion);
-        closing_ = false; openedAt_ = -1.f; prevDrawTime_ = -1.f; closingOptions_ = {};
+        closing_ = false; stepped_ = false; openedAt_ = -1.f; prevDrawTime_ = -1.f; closingOptions_ = {};
+        drag_.reset();
         session_ = std::make_shared<char>();
         suppressionChecked_ = options_.suppression && options_.suppression->checked;
         suppressionAnim_ = suppressionChecked_ ? 1.f : 0.f;
@@ -289,6 +301,7 @@ public:
         using E = InputEvent;
         if (event.type==E::FocusLost || event.type==E::Cancel) {
             pressed_=none; promptCaptured_=false;
+            drag_.cancel();
             if (options_.prompt) field_.input(event,seconds);
             if (auto handler=options_.accessory.input) handler(event,accessoryRect_);
             return false;
@@ -329,11 +342,25 @@ public:
             if (options_.dismissOnOutsideClick && !frame_.contains(point) && frame_.w>0) { dismiss(); return true; }
             pressed_=hit(point); promptCaptured_=pressed_==promptTarget;
             if (pressed_!=none) focus(pressed_);
-            if (promptCaptured_) field_.input(event,seconds);
-            else if (options_.accessory.input && viewport_.contains(point) && accessoryRect_.contains(point)) { auto handler=options_.accessory.input; handler(event,accessoryRect_); }
+            bool handled = false;
+            if (promptCaptured_) { field_.input(event,seconds); handled = true; }
+            else if (options_.accessory.input && viewport_.contains(point) && accessoryRect_.contains(point)) {
+                auto handler=options_.accessory.input;
+                std::weak_ptr<char> session=session_;
+                handled = handler(event,accessoryRect_);
+                if (session.expired()) return true;
+            }
+            if (interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
+                drag_.onPointerDown(point);
+            }
             return true;
         }
         if (event.type==E::MouseMove || event.type==E::MouseUp) {
+            if (drag_.captured) {
+                drag_.onPointerMove(point, elasticMotion);
+                if (event.type==E::MouseUp) drag_.onPointerUp();
+                return true;
+            }
             if (promptCaptured_) field_.input(event,seconds);
             else if (options_.accessory.input && pressed_==none) {
                 auto handler=options_.accessory.input; std::weak_ptr<char> session=session_;
@@ -358,6 +385,8 @@ public:
         prevDrawTime_ = ctx.time;
         lastTime_ = ctx.time;
         if (!isOpen() && !closing_) return;
+        if (!stepped_) drag_.step(dt, interactiveMotion, ctx.reducedMotion, elasticMotion);
+        stepped_ = false;
         float p = 1.f;
         if (isOpen()) {
             if (openedAt_ < 0.f) openedAt_ = ctx.time;
@@ -373,6 +402,7 @@ public:
                 closing_ = false;
                 lastP_ = 0.f;
                 closingOptions_ = {};
+                drag_.reset();
                 return;
             }
             float inv = 1.f - u;
@@ -421,10 +451,7 @@ public:
             const float effDim = clampf(appearance.dimOpacity + (ctx.darkMode ? 0.14f : 0.f), 0.f, 1.f) * p;
             out.uiOverlayRects.push_back(makeRectCmd(ctx,{0,0,ctx.vpW,ctx.vpH},0,Vec4::hex(0,effDim)));
         }
-        const size_t glassStart = out.glassOverlay.size();
-        const size_t rectStart = out.uiOverlayRects.size();
-        const size_t textStart = out.texts.size();
-        const size_t imageStart = out.images.size();
+        const auto surfaceStart = detail::beginOverlaySurface(out);
         drawFloatingPanel(ctx,out,drawFrame,appearance.surface);
         float x=drawViewport.x,y=drawViewport.y-scroll_;
         std::string symbol=opts.icon.empty()?(opts.severity==AlertSeverity::Informational?"sf:info.circle":"sf:exclamationmark.triangle"):opts.icon;
@@ -481,21 +508,9 @@ public:
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);
         }
-        if (p < 0.999f) {
-            for (size_t i = glassStart; i < out.glassOverlay.size(); ++i) {
-                auto& g = out.glassOverlay[i];
-                g.transparency = clampf(1.f - (1.f - g.transparency) * p, 0.f, 1.f);
-                g.shadowAlpha *= p;
-            }
-            for (size_t i = rectStart; i < out.uiOverlayRects.size(); ++i) {
-                auto& r = out.uiOverlayRects[i];
-                r.fillColor.w *= p;
-                r.borderColor.w *= p;
-                r.shadowColor.w *= p;
-            }
-            for (size_t i = textStart; i < out.texts.size(); ++i) out.texts[i].color.w *= p;
-            for (size_t i = imageStart; i < out.images.size(); ++i) out.images[i].style.opacity *= p;
-        }
+        detail::finishOverlaySurface(out, surfaceStart, drawFrame.center(),
+                                     interactiveMotion ? drag_.offset() : Vec2{0.f, 0.f},
+                                     interactiveMotion ? drag_.stretch() : Vec2{1.f, 1.f}, p);
     }
 };
 

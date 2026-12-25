@@ -99,4 +99,285 @@ static void alerts() {
     assert(alert.input(rc) && alert.isOpen());
     alert.dismiss();
 }
-int main() { presentation(); alerts(); }
+
+static InputEvent pointerEvent(InputEvent::Type type, float x, float y) {
+    InputEvent e{};
+    e.type = type;
+    e.x = x;
+    e.y = y;
+    return e;
+}
+
+static void elasticDrag() {
+    Renderer renderer;
+    ElementContext ctx{};
+    ctx.vpW = 800;
+    ctx.vpH = 600;
+    ctx.time = 1.0f;
+
+    // 1. AlertPresenter: drag right stretches X, squashes Y, shifts glass + buttons + text, bounces on release.
+    {
+        AlertPresenter alert;
+        AlertOptions opts;
+        opts.headline = "Delete profile?";
+        opts.informativeText = "This removes local history and site data.";
+        opts.actions = {{1, "Delete", AlertActionRole::Destructive}, {2, "Cancel", AlertActionRole::Cancel}};
+        int fired = 0;
+        assert(alert.present(opts, [&](AlertResult r) { fired = r.actionID.value_or(-1); }));
+
+        // Settle open animation.
+        DrawList rest;
+        alert.draw(ctx, rest, renderer);
+        ctx.time += 0.30f;
+        rest.clear();
+        alert.draw(ctx, rest, renderer);
+        assert(!alert.isAnimating());
+        const Rect restFrame = alert.frame();
+        const Rect restBtn = alert.actionFrame(1);
+        assert(rest.glassOverlay.size() == 1);
+        const float restCx = rest.glassOverlay[0].shapes[0].cx;
+        const float restCy = rest.glassOverlay[0].shapes[0].cy;
+        assert(std::abs(rest.glassOverlay[0].shapes[0].stretchX - 1.f) < 1e-4f);
+        assert(std::abs(rest.glassOverlay[0].shapes[0].stretchY - 1.f) < 1e-4f);
+        assert(rest.uiOverlayRects.size() >= 2); // dimmer + buttons
+        const Rect restDimmer{rest.uiOverlayRects[0].x, rest.uiOverlayRects[0].y,
+                              rest.uiOverlayRects[0].w, rest.uiOverlayRects[0].h};
+        const float restBtnDrawW = rest.uiOverlayRects[1].w;
+
+        // Grab non-control area (top-left inside alert body) and drag far right (outside frame).
+        const Vec2 grab{restFrame.x + 28.f, restFrame.y + 28.f};
+        assert(alert.input(pointerEvent(InputEvent::MouseDown, grab.x, grab.y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseMove, grab.x + 240.f, grab.y)));
+        assert(alert.isAnimating());
+
+        DrawList dragged;
+        for (int i = 0; i < 20; ++i) {
+            ctx.time += 1.f / 60.f;
+            dragged.clear();
+            alert.draw(ctx, dragged, renderer);
+        }
+        // Resting hit-test bounds remain anchored while visual commands stretch & shift.
+        assert(alert.frame().x == restFrame.x && alert.frame().y == restFrame.y);
+        assert(alert.actionFrame(1).x == restBtn.x && alert.actionFrame(1).y == restBtn.y);
+        assert(alert.dragOffset().x > 2.5f && std::abs(alert.dragOffset().y) < 0.2f);
+        assert(alert.dragStretch().x > 1.012f && alert.dragStretch().y < 0.992f);
+        const auto& g = dragged.glassOverlay[0].shapes[0];
+        assert(g.cx > restCx + 2.5f);
+        assert(g.stretchX > 1.012f && g.stretchY < 0.992f);
+        // Full-window dimmer stays stationary; buttons and text transform with the surface.
+        assert(dragged.uiOverlayRects[0].x == restDimmer.x && dragged.uiOverlayRects[0].w == restDimmer.w);
+        assert(dragged.uiOverlayRects[1].w > restBtnDrawW * 1.01f);
+        assert(!dragged.texts.empty() && dragged.texts[0].drawScale > 1.01f && dragged.texts[0].drawScaleY < 0.992f);
+
+        // Release outside frame: must not fire any button and must overshoot negatively before settling.
+        assert(alert.input(pointerEvent(InputEvent::MouseUp, grab.x + 240.f, grab.y)));
+        assert(fired == 0 && alert.isOpen() && alert.isAnimating());
+        float minOffsetX = 100.f;
+        float maxStretchY = 0.f;
+        for (int i = 0; i < 90; ++i) {
+            ctx.time += 1.f / 60.f;
+            dragged.clear();
+            alert.draw(ctx, dragged, renderer);
+            minOffsetX = std::min(minOffsetX, alert.dragOffset().x);
+            maxStretchY = std::max(maxStretchY, alert.dragStretch().y);
+        }
+        assert(minOffsetX < -0.10f && minOffsetX > -0.8f); // crisp single rebound without excessive bounce
+        assert(maxStretchY > 1.0003f); // subtle perpendicular rebound overshoot
+        assert(!alert.isAnimating());
+        assert(std::abs(alert.dragOffset().x) < 1e-3f && std::abs(alert.dragStretch().x - 1.f) < 1e-3f);
+
+        // Vertical drag stretches Y and squashes X.
+        assert(alert.input(pointerEvent(InputEvent::MouseDown, grab.x, grab.y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseMove, grab.x, grab.y + 180.f)));
+        for (int i = 0; i < 18; ++i) {
+            ctx.time += 1.f / 60.f;
+            dragged.clear();
+            alert.draw(ctx, dragged, renderer);
+        }
+        assert(alert.dragOffset().y > 1.8f);
+        assert(alert.dragStretch().y > 1.01f && alert.dragStretch().x < 0.994f);
+        assert(dragged.glassOverlay[0].shapes[0].cy > restCy + 1.8f);
+
+        // FocusLost cancels capture and returns cleanly to rest.
+        assert(!alert.input(InputEvent::signal(InputEvent::FocusLost)));
+        for (int i = 0; i < 90; ++i) {
+            ctx.time += 1.f / 60.f;
+            dragged.clear();
+            alert.draw(ctx, dragged, renderer);
+        }
+        assert(!alert.isAnimating() && std::abs(alert.dragOffset().y) < 1e-3f);
+
+        // Reduced motion disables drag stretch immediately.
+        ctx.reducedMotion = true;
+        assert(alert.input(pointerEvent(InputEvent::MouseDown, grab.x, grab.y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseMove, grab.x + 200.f, grab.y)));
+        ctx.time += 1.f / 60.f;
+        dragged.clear();
+        alert.draw(ctx, dragged, renderer);
+        assert(std::abs(alert.dragOffset().x) < 1e-4f && std::abs(alert.dragStretch().x - 1.f) < 1e-4f);
+        assert(alert.input(pointerEvent(InputEvent::MouseUp, grab.x + 200.f, grab.y)));
+        ctx.reducedMotion = false;
+
+        // Clicking an action button activates it normally without dragging the alert.
+        assert(alert.input(pointerEvent(InputEvent::MouseDown, restBtn.center().x, restBtn.center().y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseMove, restBtn.center().x + 4.f, restBtn.center().y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseUp, restBtn.center().x + 4.f, restBtn.center().y)));
+        assert(fired == 1 && !alert.isOpen());
+    }
+
+    // 2. ModalSheet: background drag stretches & bounces; consumed onInput does not hijack drag.
+    {
+        ModalSheet sheet;
+        sheet.size = {320, 200};
+        Rect childRect{};
+        bool childConsumed = false;
+        sheet.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
+            childRect = {r.x + 20.f, r.y + 20.f, 100.f, 28.f};
+            dl.uiOverlayRects.push_back(makeRectCmd(c, childRect, 8.f, Vec4::hex(0x007aff)));
+            putTextCmd(c, dl, "Sheet Action", childRect.center().x, childRect.center().y, 13.f,
+                       FontWeight::Medium, Vec4::hex(0xffffff), 1, 2);
+        };
+        sheet.onInput = [&](const InputEvent& e) {
+            if (e.type == InputEvent::MouseDown && childRect.contains({e.x, e.y})) {
+                childConsumed = true;
+                return true;
+            }
+            return false;
+        };
+        sheet.open();
+        ctx.time = 2.0f;
+        DrawList dl;
+        sheet.draw(ctx, dl);
+        ctx.time += 0.30f;
+        dl.clear();
+        sheet.draw(ctx, dl);
+        assert(!sheet.animating());
+
+        // Clicking child control is owned by onInput, not panel drag.
+        assert(sheet.input(pointerEvent(InputEvent::MouseDown, childRect.center().x, childRect.center().y)));
+        assert(childConsumed);
+        assert(sheet.input(pointerEvent(InputEvent::MouseMove, childRect.center().x + 180.f, childRect.center().y)));
+        ctx.time += 0.10f;
+        dl.clear();
+        sheet.draw(ctx, dl);
+        assert(std::abs(sheet.dragOffset().x) < 1e-4f);
+        assert(sheet.input(pointerEvent(InputEvent::MouseUp, childRect.center().x + 180.f, childRect.center().y)));
+
+        // Clicking empty sheet surface stretches and bounces on release.
+        const Vec2 bg{sheet.frame().right() - 24.f, sheet.frame().bottom() - 24.f};
+        assert(sheet.input(pointerEvent(InputEvent::MouseDown, bg.x, bg.y)));
+        assert(sheet.input(pointerEvent(InputEvent::MouseMove, bg.x - 200.f, bg.y)));
+        assert(sheet.animating());
+        for (int i = 0; i < 18; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            sheet.draw(ctx, dl);
+        }
+        assert(sheet.dragOffset().x < -2.f);
+        assert(sheet.dragStretch().x > 1.01f && sheet.dragStretch().y < 0.993f);
+        assert(dl.glassOverlay.size() == 1 && dl.glassOverlay[0].shapes[0].stretchX > 1.01f);
+        assert(dl.texts.size() == 1 && dl.texts[0].drawScale > 1.01f && dl.texts[0].drawScaleY < 0.993f);
+
+        assert(sheet.input(pointerEvent(InputEvent::MouseUp, bg.x - 200.f, bg.y)));
+        float maxOvershootX = -100.f;
+        for (int i = 0; i < 90; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            sheet.draw(ctx, dl);
+            maxOvershootX = std::max(maxOvershootX, sheet.dragOffset().x);
+        }
+        assert(maxOvershootX > 0.08f && maxOvershootX < 0.8f);
+        assert(!sheet.animating());
+
+        // interactiveMotion = false disables drag physics.
+        sheet.interactiveMotion = false;
+        assert(sheet.input(pointerEvent(InputEvent::MouseDown, bg.x, bg.y)));
+        assert(sheet.input(pointerEvent(InputEvent::MouseMove, bg.x + 200.f, bg.y)));
+        ctx.time += 0.05f;
+        dl.clear();
+        sheet.draw(ctx, dl);
+        assert(!sheet.animating() && std::abs(sheet.dragOffset().x) < 1e-4f);
+
+        // Custom elasticMotion object attributes adjust stretch, travel, and rebound damping.
+        sheet.interactiveMotion = true;
+        sheet.elasticMotion.offsetGain = {0.06f, 0.06f};
+        sheet.elasticMotion.maxOffset = {12.f, 10.f};
+        sheet.elasticMotion.stretchGain = 0.0005f;
+        sheet.elasticMotion.maxStretch = 0.08f;
+        sheet.elasticMotion.squashCoupling = 0.5f;
+        sheet.elasticMotion.releaseDamping = 1.0f; // critically damped: zero overshoot
+        assert(sheet.input(pointerEvent(InputEvent::MouseDown, bg.x, bg.y)));
+        assert(sheet.input(pointerEvent(InputEvent::MouseMove, bg.x + 240.f, bg.y)));
+        for (int i = 0; i < 20; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            sheet.draw(ctx, dl);
+        }
+        assert(sheet.dragOffset().x > 8.f);
+        assert(sheet.dragStretch().x > 1.055f);
+        assert(sheet.input(pointerEvent(InputEvent::MouseUp, bg.x + 240.f, bg.y)));
+        float minOvershootX = 100.f;
+        for (int i = 0; i < 90; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            sheet.draw(ctx, dl);
+            minOvershootX = std::min(minOvershootX, sheet.dragOffset().x);
+        }
+        assert(minOvershootX >= -0.05f); // critically damped avoids bounce-back
+        assert(!sheet.animating());
+
+        // Zero limits safely disable individual channels without NaN.
+        sheet.elasticMotion.maxOffset = {0.f, 0.f};
+        sheet.elasticMotion.maxStretch = 0.f;
+        assert(sheet.input(pointerEvent(InputEvent::MouseDown, bg.x, bg.y)));
+        assert(sheet.input(pointerEvent(InputEvent::MouseMove, bg.x + 200.f, bg.y + 200.f)));
+        ctx.time += 1.f / 60.f;
+        dl.clear();
+        sheet.draw(ctx, dl);
+        assert(std::isfinite(sheet.dragOffset().x) && std::abs(sheet.dragOffset().x) < 1e-4f);
+        assert(std::isfinite(sheet.dragStretch().x) && std::abs(sheet.dragStretch().x - 1.f) < 1e-4f);
+        assert(sheet.input(pointerEvent(InputEvent::MouseUp, bg.x + 200.f, bg.y + 200.f)));
+    }
+
+    // 3. AlertPresenter custom elasticMotion attributes override defaults.
+    {
+        AlertPresenter alert;
+        AlertOptions opts;
+        opts.headline = "Custom physics";
+        opts.actions = {{1, "OK", AlertActionRole::Default}};
+        alert.elasticMotion.maxOffset = {10.f, 9.f};
+        alert.elasticMotion.offsetGain = {0.06f, 0.06f};
+        alert.elasticMotion.maxStretch = 0.07f;
+        alert.elasticMotion.stretchGain = 0.00045f;
+        alert.elasticMotion.releaseDamping = 0.42f;
+        assert(alert.present(opts, [](AlertResult) {}));
+        DrawList dl;
+        ctx.time = 5.0f;
+        alert.draw(ctx, dl, renderer);
+        ctx.time += 0.30f;
+        dl.clear();
+        alert.draw(ctx, dl, renderer);
+        const Vec2 grab{alert.frame().x + 24.f, alert.frame().y + 24.f};
+        assert(alert.input(pointerEvent(InputEvent::MouseDown, grab.x, grab.y)));
+        assert(alert.input(pointerEvent(InputEvent::MouseMove, grab.x + 240.f, grab.y)));
+        for (int i = 0; i < 20; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            alert.draw(ctx, dl, renderer);
+        }
+        assert(alert.dragOffset().x > 7.f);
+        assert(alert.dragStretch().x > 1.045f);
+        assert(alert.input(pointerEvent(InputEvent::MouseUp, grab.x + 240.f, grab.y)));
+        float minOvershoot = 100.f;
+        for (int i = 0; i < 90; ++i) {
+            ctx.time += 1.f / 60.f;
+            dl.clear();
+            alert.draw(ctx, dl, renderer);
+            minOvershoot = std::min(minOvershoot, alert.dragOffset().x);
+        }
+        assert(minOvershoot < -1.0f); // lower releaseDamping produces stronger rebound
+        assert(!alert.isAnimating());
+    }
+}
+
+int main() { presentation(); alerts(); elasticDrag(); }

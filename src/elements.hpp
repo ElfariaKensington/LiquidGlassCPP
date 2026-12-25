@@ -72,6 +72,7 @@ struct ElementContext {
 
     MaterialStyle materialStyle = defaultMaterialStyle();
     bool retainInactiveGlass = false;
+    bool reducedMotion = false;
 
     // Optional appearance selection for a host-supplied, opaque sRGB
     // background sample. The glass shader still samples the actual scene.

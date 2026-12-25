@@ -544,14 +544,15 @@ struct MetalRenderer::Impl {
         for (const auto& tc : calls) {
             if (tc.tier != tier || tc.text.empty()) continue;
             const CachedTextRun& run = prepareText(tc.text, tc.sizePt, tc.weight, tc.toolbarCoverage ? (tc.tier == 2 ? 2 : 1) : 0);
-            float ds = tc.drawScale > 0.01f ? tc.drawScale : 1.0f;
-            float wPt = run.wPt * ds;
-            float hPt = run.hPt * ds;
+            float dsX = tc.drawScale > 0.01f ? tc.drawScale : 1.0f;
+            float dsY = tc.drawScaleY > 0.01f ? tc.drawScaleY : dsX;
+            float wPt = run.wPt * dsX;
+            float hPt = run.hPt * dsY;
             float x0 = tc.x;
             if (tc.align == 1) x0 -= wPt * 0.5f;
             else if (tc.align == 2) x0 -= wPt;
             float y0 = tc.y - hPt * 0.5f;
-            if (tc.snapToPixels && std::fabs(ds - 1.0f) < 0.001f) {
+            if (tc.snapToPixels && std::fabs(dsX - 1.0f) < 0.001f && std::fabs(dsY - 1.0f) < 0.001f) {
                 x0 = std::round(x0 * scale) / scale;
                 y0 = std::round(y0 * scale) / scale;
             }
