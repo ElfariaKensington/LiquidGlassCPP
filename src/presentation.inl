@@ -29,23 +29,260 @@ struct GridLayout {
     }
 };
 
+// Configurable rubber-band drag, squash-and-stretch, and spring rebound settings
+// shared by ModalSheet and AlertPresenter.
+struct ElasticPanelMotion {
+    Vec2 offsetGain{0.028f, 0.028f}; // Initial translation per pt of pointer drag
+    Vec2 maxOffset{5.5f, 4.8f};      // Asymptotic rubber-band translation limit in pt
+    float stretchGain = 0.00015f;    // Initial axial stretch per pt of pointer drag
+    float maxStretch = 0.032f;       // Asymptotic axial stretch limit (e.g. 0.032 = +3.2%)
+    float squashCoupling = 0.72f;    // Perpendicular squash ratio relative to axial stretch
+    float dragResponse = 0.14f;      // Spring response in seconds while dragging
+    float dragDamping = 0.86f;       // Spring damping ratio while dragging
+    float releaseResponse = 0.22f;   // Spring response in seconds on release
+    float releaseDamping = 0.62f;    // Spring damping ratio on release (lower = bouncier)
+};
+
+// Rubber-band drag translation and volume-preserving squash-and-stretch with a
+// bouncy spring return for modal alerts and floating sheets.
+struct ElasticPanelDrag {
+    bool captured = false;
+    Vec2 origin{};
+    Vec2 pointer{};
+    Spring2D offsetSpring{{0.f, 0.f}, 0.14f, 0.86f};
+    Spring2D stretchSpring{{1.f, 1.f}, 0.14f, 0.86f};
+
+    void reset() {
+        captured = false;
+        origin = pointer = {};
+        offsetSpring.snap({0.f, 0.f});
+        stretchSpring.snap({1.f, 1.f});
+    }
+    void onPointerDown(Vec2 pt) {
+        captured = true;
+        origin = pointer = pt;
+        offsetSpring.setTarget({0.f, 0.f});
+        stretchSpring.setTarget({1.f, 1.f});
+    }
+    void onPointerMove(Vec2 pt, const ElasticPanelMotion& cfg = {}) {
+        if (!captured) return;
+        pointer = pt;
+        offsetSpring.setTarget(targetOffset(cfg));
+        stretchSpring.setTarget(targetStretch(cfg));
+    }
+    void onPointerUp() {
+        captured = false;
+        offsetSpring.setTarget({0.f, 0.f});
+        stretchSpring.setTarget({1.f, 1.f});
+    }
+    void cancel() { onPointerUp(); }
+
+    static float resisted(float travel, float limit) {
+        if (!(limit > 0.f) || !std::isfinite(travel) || !std::isfinite(limit)) return 0.f;
+        const float r = travel / limit;
+        return travel / std::sqrt(1.f + r * r);
+    }
+    Vec2 targetOffset(const ElasticPanelMotion& cfg = {}) const {
+        if (!captured) return {0.f, 0.f};
+        const Vec2 d = pointer - origin;
+        const float gx = std::max(0.f, cfg.offsetGain.x);
+        const float gy = std::max(0.f, cfg.offsetGain.y);
+        return {resisted(d.x * gx, cfg.maxOffset.x), resisted(d.y * gy, cfg.maxOffset.y)};
+    }
+    Vec2 targetStretch(const ElasticPanelMotion& cfg = {}) const {
+        if (!captured) return {1.f, 1.f};
+        const Vec2 d = pointer - origin;
+        const float gain = std::max(0.f, cfg.stretchGain);
+        const float maxS = clampf(cfg.maxStretch, 0.f, 0.35f);
+        const float squash = clampf(cfg.squashCoupling, 0.f, 1.5f);
+        const float ax = resisted(std::abs(d.x) * gain, maxS);
+        const float ay = resisted(std::abs(d.y) * gain, maxS);
+        return {clampf(1.f + ax - ay * squash, 0.65f, 1.35f),
+                clampf(1.f + ay - ax * squash, 0.65f, 1.35f)};
+    }
+    void step(float dt, bool enabled, bool reducedMotion = false, const ElasticPanelMotion& cfg = {}) {
+        if (!enabled || reducedMotion) {
+            reset();
+            return;
+        }
+        const float resp = clampf(captured ? cfg.dragResponse : cfg.releaseResponse, 0.04f, 2.f);
+        const float damp = clampf(captured ? cfg.dragDamping : cfg.releaseDamping, 0.10f, 2.f);
+        offsetSpring.x.response = offsetSpring.y.response = resp;
+        offsetSpring.x.dampingRatio = offsetSpring.y.dampingRatio = damp;
+        stretchSpring.x.response = stretchSpring.y.response = resp;
+        stretchSpring.x.dampingRatio = stretchSpring.y.dampingRatio = damp;
+        offsetSpring.setTarget(targetOffset(cfg));
+        stretchSpring.setTarget(targetStretch(cfg));
+        if (dt > 0.f) {
+            offsetSpring.step(dt);
+            stretchSpring.step(dt);
+        }
+    }
+    bool animating() const {
+        return offsetSpring.x.moving() || offsetSpring.y.moving() ||
+               stretchSpring.x.moving() || stretchSpring.y.moving();
+    }
+    Vec2 offset() const { return offsetSpring.value(); }
+    Vec2 stretch() const { return stretchSpring.value(); }
+};
+
+namespace detail {
+struct OverlaySurfaceStart {
+    size_t glass = 0, rects = 0, texts = 0, images = 0;
+#ifdef __APPLE__
+    size_t textTints = 0;
+#endif
+    uint8_t basePriority = 0;
+};
+
+inline OverlaySurfaceStart beginOverlaySurface(const DrawList& out) {
+    return {out.glassOverlay.size(), out.uiOverlayRects.size(), out.texts.size(), out.images.size(),
+#ifdef __APPLE__
+            out.textTints.size(),
+#endif
+            out.currentOverlayPriority()};
+}
+
+inline void finishOverlaySurface(DrawList& out, const OverlaySurfaceStart& start,
+                                 Vec2 pivot, Vec2 offset, Vec2 stretch, float opacity) {
+    const bool hasTransform = std::abs(offset.x) > 0.01f || std::abs(offset.y) > 0.01f ||
+                              std::abs(stretch.x - 1.f) > 0.0003f || std::abs(stretch.y - 1.f) > 0.0003f;
+    const bool hasFade = opacity < 0.999f;
+    if (!hasTransform && !hasFade) return;
+
+    const uint8_t minEscape = static_cast<uint8_t>(DrawList::OverlayLayer::Menu);
+    auto escapes = [&](uint8_t prio) { return prio > start.basePriority && prio >= minEscape; };
+    auto pt = [&](float x, float y) -> Vec2 {
+        return {pivot.x + offset.x + (x - pivot.x) * stretch.x,
+                pivot.y + offset.y + (y - pivot.y) * stretch.y};
+    };
+    auto rect = [&](Rect r) -> Rect {
+        const Vec2 p = pt(r.x, r.y);
+        return {p.x, p.y, r.w * stretch.x, r.h * stretch.y};
+    };
+    auto clip = [&](Vec4& c) {
+        if (c.z > 0.f && c.w > 0.f) {
+            const Rect r = rect({c.x, c.y, c.z, c.w});
+            c = {r.x, r.y, r.w, r.h};
+        }
+    };
+    const float meanScale = 0.5f * (stretch.x + stretch.y);
+
+    for (size_t i = start.glass; i < out.glassOverlay.size(); ++i) {
+        if (escapes(out.overlayPriorityAtGlass(i))) continue;
+        auto& g = out.glassOverlay[i];
+        if (hasTransform) {
+            const uint32_t count = std::min<uint32_t>(g.shapeCount, kMaxShapesPerGroup);
+            for (uint32_t s = 0; s < count; ++s) {
+                const Vec2 c = pt(g.shapes[s].cx, g.shapes[s].cy);
+                g.shapes[s].cx = c.x;
+                g.shapes[s].cy = c.y;
+                if (g.shapes[s].radius < -0.5f) {
+                    g.shapes[s].hx *= stretch.x;
+                    g.shapes[s].hy *= stretch.y;
+                } else {
+                    g.shapes[s].stretchX *= stretch.x;
+                    g.shapes[s].stretchY *= stretch.y;
+                }
+            }
+            if (g.hoverAmount > 0.001f || g.pressAmount > 0.001f) {
+                const Vec2 p = pt(g.pointerX, g.pointerY);
+                g.pointerX = p.x;
+                g.pointerY = p.y;
+            }
+            g.mergeSmoothness *= meanScale;
+            g.shadowBlur *= meanScale;
+            g.shadowOffsetY *= stretch.y;
+            clip(g.clipRect);
+        }
+        if (hasFade) {
+            g.transparency = clampf(1.f - (1.f - g.transparency) * opacity, 0.f, 1.f);
+            g.shadowAlpha *= opacity;
+        }
+    }
+    for (size_t i = start.rects; i < out.uiOverlayRects.size(); ++i) {
+        if (escapes(out.overlayPriorityAtRect(i))) continue;
+        auto& r = out.uiOverlayRects[i];
+        if (hasTransform) {
+            const Rect box = rect({r.x, r.y, r.w, r.h});
+            r.x = box.x; r.y = box.y; r.w = box.w; r.h = box.h;
+            if (r.radius > 0.f) r.radius = std::min(r.radius * meanScale, 0.5f * std::min(r.w, r.h));
+            r.borderWidth *= meanScale;
+            r.shadowBlur *= meanScale;
+            r.shadowOffsetY *= stretch.y;
+            clip(r.clipRect);
+        }
+        if (hasFade) {
+            r.fillColor.w *= opacity;
+            r.borderColor.w *= opacity;
+            r.shadowColor.w *= opacity;
+        }
+    }
+    for (size_t i = start.texts; i < out.texts.size(); ++i) {
+        auto& t = out.texts[i];
+        if (t.tier != 2 || escapes(out.overlayPriorityAtText(i))) continue;
+        if (hasTransform) {
+            const Vec2 p = pt(t.x, t.y);
+            t.x = p.x; t.y = p.y;
+            const float prevY = t.drawScaleY > 0.01f ? t.drawScaleY : t.drawScale;
+            t.drawScale *= stretch.x;
+            t.drawScaleY = prevY * stretch.y;
+            t.snapToPixels = false;
+            clip(t.clipRect);
+        }
+        if (hasFade) t.color.w *= opacity;
+    }
+#ifdef __APPLE__
+    if (hasTransform && start.textTints < out.textTints.size()) {
+        std::vector<bool> transformed(out.textTints.size() - start.textTints, false);
+        for (size_t i = start.texts; i < out.texts.size(); ++i) {
+            const auto& t = out.texts[i];
+            if (t.tier != 2 || !t.tint || escapes(out.overlayPriorityAtText(i))) continue;
+            const size_t idx = size_t(t.tint) - 1;
+            if (idx >= start.textTints && idx < out.textTints.size() && !transformed[idx - start.textTints]) {
+                transformed[idx - start.textTints] = true;
+                auto& tt = out.textTints[idx];
+                tt.frame = rect(tt.frame);
+                tt.radius *= meanScale;
+            }
+        }
+    }
+#endif
+    for (size_t i = start.images; i < out.images.size(); ++i) {
+        auto& img = out.images[i];
+        if (img.style.layer != ImageLayer::Overlay || escapes(out.overlayPriorityAtImage(i))) continue;
+        if (hasTransform) {
+            img.frame = rect(img.frame);
+            img.style.radius *= meanScale;
+            clip(img.style.clipRect);
+        }
+        if (hasFade) img.style.opacity *= opacity;
+    }
+}
+} // namespace detail
+
 // In-window alternative to a native WindowKind::Sheet. Route events here first.
 // The host owns the content and can veto dismissal while validation is pending.
 class ModalSheet {
     bool visible_ = false;
     bool closing_ = false;
+    bool stepped_ = false;
     Rect frame_{};
     float openedAt_ = -1.f;
     float closedAt_ = -1.f;
     float closeStartP_ = 1.f;
     float lastP_ = 0.f;
     float lastTime_ = 0.f;
+    float prevDrawTime_ = -1.f;
+    ElasticPanelDrag drag_{};
 public:
     Vec2 size{420,280};
     float margin = 16;
     bool dismissOnEscape = true, dismissOnOutsideClick = false;
     bool dimBackdrop = true;
     bool drawGlassBacking = true;
+    bool interactiveMotion = true;
+    ElasticPanelMotion elasticMotion{};
     float verticalAlignment = 0.50f;
     GlassStyleOverride style;
     ControlPainter content;
@@ -55,12 +292,21 @@ public:
 
     bool isOpen() const { return visible_; }
     bool isRendered() const { return visible_ || closing_; }
-    bool animating() const { return (visible_ && lastP_ < 0.999f) || closing_; }
+    bool animating() const { return (visible_ && lastP_ < 0.999f) || closing_ || (interactiveMotion && drag_.animating()); }
     Rect frame() const { return frame_; }
+    Vec2 dragOffset() const { return drag_.offset(); }
+    Vec2 dragStretch() const { return drag_.stretch(); }
+    void tick(float seconds, bool reducedMotion = false) {
+        drag_.step(seconds, interactiveMotion, reducedMotion, elasticMotion);
+        stepped_ = true;
+    }
     void open() {
         if (!visible_) {
             openedAt_ = -1.f;
+            prevDrawTime_ = -1.f;
             closing_ = false;
+            stepped_ = false;
+            drag_.reset();
         }
         visible_ = true;
     }
@@ -71,6 +317,7 @@ public:
         closeStartP_ = std::max(0.05f, lastP_);
         closedAt_ = lastTime_;
         openedAt_ = -1.f;
+        drag_.cancel();
         if (auto notify = onDismiss) notify();
         return true;
     }
@@ -78,19 +325,32 @@ public:
         if (!visible_) return false;
         using E = InputEvent;
         const bool lifecycle = e.type == E::FocusLost || e.type == E::FocusGained || e.type == E::Cancel;
+        if (e.type == E::FocusLost || e.type == E::Cancel) drag_.cancel();
+        if (drag_.captured) {
+            if (e.type == E::MouseMove) { drag_.onPointerMove({e.x, e.y}, elasticMotion); return true; }
+            if (e.type == E::MouseUp) { drag_.onPointerMove({e.x, e.y}, elasticMotion); drag_.onPointerUp(); return true; }
+        }
         if (onInput && onInput(e)) return !lifecycle;
         if ((e.type == E::KeyDown && e.keyCode == KeyCode::Escape && dismissOnEscape) ||
             ((e.type == E::MouseDown || e.type == E::ContextMenu || e.type == E::MiddleMouseDown) &&
              dismissOnOutsideClick && !frame_.contains({e.x,e.y}))) dismiss();
+        else if (interactiveMotion && e.type == E::MouseDown && frame_.contains({e.x, e.y})) {
+            drag_.onPointerDown({e.x, e.y});
+        }
         return !lifecycle;
     }
     void draw(const ElementContext& ctx, DrawList& out) {
+        const float dt = (prevDrawTime_ >= 0.f && ctx.time >= prevDrawTime_)
+            ? std::min(0.1f, ctx.time - prevDrawTime_) : 0.f;
+        prevDrawTime_ = ctx.time;
         lastTime_ = ctx.time;
         if (!visible_ && !closing_) return;
+        if (!stepped_) drag_.step(dt, interactiveMotion, ctx.reducedMotion, elasticMotion);
+        stepped_ = false;
         float pad = std::max(0.f,margin);
         float w = clampf(size.x,0,std::max(0.f,ctx.vpW-2*pad));
         float h = clampf(size.y,0,std::max(0.f,ctx.vpH-2*pad));
-        if (w<=0 || h<=0) { closing_ = false; return; }
+        if (w<=0 || h<=0) { closing_ = false; drag_.reset(); return; }
         float p = 1.f;
         if (visible_) {
             if (openedAt_ < 0.f) openedAt_ = ctx.time;
@@ -106,6 +366,7 @@ public:
                 closing_ = false;
                 lastP_ = 0.f;
                 frame_ = {};
+                drag_.reset();
                 return;
             }
             float inv = 1.f - u;
@@ -122,35 +383,16 @@ public:
             out.uiOverlayRects.push_back(makeRectCmd(ctx, {0.f, 0.f, ctx.vpW, ctx.vpH}, 0.f,
                                                      Vec4::rgba(0.f, 0.f, 0.f, scrimAlpha)));
         }
-        const size_t glassStart = out.glassOverlay.size();
-        const size_t rectStart = out.uiOverlayRects.size();
-        const size_t textStart = out.texts.size();
-        const size_t imageStart = out.images.size();
+        const auto surfaceStart = detail::beginOverlaySurface(out);
         if (drawGlassBacking) {
             drawFloatingPanel(ctx, out, frame_, style);
         } else {
             out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         }
         if (content) content(ctx,out,frame_,{});
-        if (p < 0.999f) {
-            for (size_t i = glassStart; i < out.glassOverlay.size(); ++i) {
-                auto& g = out.glassOverlay[i];
-                g.transparency = clampf(1.f - (1.f - g.transparency) * p, 0.f, 1.f);
-                g.shadowAlpha *= p;
-            }
-            for (size_t i = rectStart; i < out.uiOverlayRects.size(); ++i) {
-                auto& r = out.uiOverlayRects[i];
-                r.fillColor.w *= p;
-                r.borderColor.w *= p;
-                r.shadowColor.w *= p;
-            }
-            for (size_t i = textStart; i < out.texts.size(); ++i) {
-                out.texts[i].color.w *= p;
-            }
-            for (size_t i = imageStart; i < out.images.size(); ++i) {
-                out.images[i].style.opacity *= p;
-            }
-        }
+        detail::finishOverlaySurface(out, surfaceStart, frame_.center(),
+                                     interactiveMotion ? drag_.offset() : Vec2{0.f, 0.f},
+                                     interactiveMotion ? drag_.stretch() : Vec2{1.f, 1.f}, p);
     }
 };
 } // namespace lg

@@ -199,6 +199,7 @@ struct DrawList {
         float drawScale = 1.0f; // GPU quad scale during animations
         bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
         bool snapToPixels = true; // Disable for continuously translated scroll content.
+        float drawScaleY = 0.0f; // Optional vertical GPU quad scale (<= 0 inherits drawScale)
 #ifdef __APPLE__
         uint16_t tint = 0; // One-based index into the owning draw list.
 #endif

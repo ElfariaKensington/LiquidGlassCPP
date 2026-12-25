@@ -384,7 +384,10 @@ public:
         ctx_.displayHeadroom = headroom;
         invalidate();
     }
-    void onSystemPreferencesChanged(const SystemPreferences&) override { invalidate(); }
+    void onSystemPreferencesChanged(const SystemPreferences&) override {
+        ctx_.reducedMotion = prefersReducedMotion();
+        invalidate();
+    }
     void onInput(const Event& e) override {
         if (!route(e) && unhandled) unhandled(e);
     }
