@@ -16,6 +16,7 @@
 #include <wrl/client.h>
 
 #include "renderer.hpp"
+#include "behind_window_tint.hpp"
 #include "text_metrics.hpp"
 #include "image_renderer.inl"
 #include "frame_history.hpp"
@@ -409,6 +410,8 @@ struct MetalRenderer::Impl {
     int pixelH = 0;
     float scale = 2.0f;
     std::string pendingCapturePath;
+    Vec4 behindWindowTint{0.0f, 0.0f, 0.0f, 0.0f};
+    Vec4 activeListAmbientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
     bool nextPresentImmediate = true;
     bool nextPresentCanSkip = false;
     UINT swapchainFlags = 0;
@@ -751,7 +754,9 @@ struct MetalRenderer::Impl {
         for (const auto& g : cmds) {
             const auto b = detail::rasterBounds(g);
             if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
-            updateCB(cbGlass.Get(), &g, sizeof(g));
+            GlassCmdGPU resolved = g;
+            resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(g, activeListAmbientRimTint, behindWindowTint);
+            updateCB(cbGlass.Get(), &resolved, sizeof(resolved));
             ctx->Draw(3, 0);
         }
         D3D11_RECT full{0, 0, pixelW, pixelH};
@@ -1268,6 +1273,21 @@ TextMetricsStats MetalRenderer::textMetricsStats() const {
 
 void MetalRenderer::invalidateFrame() { impl_->history.invalidate(); }
 
+void MetalRenderer::setBehindWindowTint(Vec4 tint) {
+    if (!std::isfinite(tint.x) || !std::isfinite(tint.y) || !std::isfinite(tint.z) || !std::isfinite(tint.w))
+        tint = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (std::fabs(tint.x - impl_->behindWindowTint.x) < 0.002f &&
+        std::fabs(tint.y - impl_->behindWindowTint.y) < 0.002f &&
+        std::fabs(tint.z - impl_->behindWindowTint.z) < 0.002f &&
+        std::fabs(tint.w - impl_->behindWindowTint.w) < 0.002f) return;
+    impl_->behindWindowTint = tint;
+    impl_->history.invalidate();
+}
+
+Vec4 MetalRenderer::behindWindowTint() const {
+    return impl_->behindWindowTint;
+}
+
 bool MetalRenderer::hasPendingCapture() const {
     return !impl_->pendingCapturePath.empty() || bool(impl_->pendingHDRCompletion);
 }
@@ -1297,6 +1317,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
     const bool reuseInput = std::exchange(impl_->inputCache.ready, false);
+    impl_->activeListAmbientRimTint = list.ambientRimTint;
     invalidateFrame();
     bool immediatePresent = std::exchange(impl_->nextPresentImmediate, true);
     const bool canSkip = std::exchange(impl_->nextPresentCanSkip, false);
@@ -1426,6 +1447,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
     int pw = std::max(2, (int)std::round(b.w * impl_->scale));
     int ph = std::max(2, (int)std::round(b.h * impl_->scale));
     if (!impl_->ensurePopupTargets(pw, ph)) return;
+    impl_->activeListAmbientRimTint = popup.ambientRimTint;
 
     int oldW = impl_->pixelW;
     int oldH = impl_->pixelH;

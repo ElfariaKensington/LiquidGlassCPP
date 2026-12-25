@@ -201,6 +201,7 @@ cbuffer GlassCmdGPU : register(b0) {
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
+    float4 ambientRimTint;
 };
 
 Texture2D<float4> sharpTex     : register(t0);
@@ -698,6 +699,13 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
 
     float3 rimTint = lerp(float3(1.0, 1.0, 1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), max(0.0, bleedAmount) * 0.75);
+    float envWeight = clamp(ambientRimTint.a, 0.0, 1.0);
+    float3 envRim = float3(1.0, 1.0, 1.0);
+    if (envWeight > 0.001) {
+        float3 envCol = adjustSaturation(clamp(ambientRimTint.rgb, 0.0, 1.0), 1.45);
+        envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
+        rimTint = lerp(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
+    }
     if (dark && (selectedTab || toolbarSurface != 0u)) {
         // Horizontal highlights taper off before the vertical cap.
         float lip = distIn / 0.85;
@@ -705,6 +713,11 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
              * (selectedTab ? n.y * n.y : 0.16 + 0.84 * n.y * n.y);
     }
     glassCol += rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
+    if (envWeight > 0.001) {
+        float envRimFloor = envWeight * (dark ? 0.14 : 0.06)
+                          * (crispRim * (0.45 + 0.55 * abs(n.y)) + bevelGlow * 0.45);
+        glassCol += envRim * envRimFloor * rimHighlightAmount;
+    }
 
     if (selectedTab) {
         // Preserve the translucent face and lift only the two horizontal lips.

@@ -10,6 +10,7 @@
 #include <list>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <wincodec.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -28,6 +29,7 @@
 #include <atomic>
 
 #include "elements.hpp"
+#include "behind_window_tint.hpp"
 #include "frame_pacing_win32.hpp"
 #include <algorithm>
 #include <chrono>
@@ -205,6 +207,131 @@ struct Win32Host {
     DWORD savedExStyle = 0;
     WINDOWPLACEMENT savedPlacement{sizeof(WINDOWPLACEMENT)};
 };
+
+namespace {
+struct Win32WallpaperCache {
+    std::wstring path;
+    FILETIME mtime{};
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba;
+};
+
+Win32WallpaperCache& win32WallpaperCache() {
+    static Win32WallpaperCache cache;
+    return cache;
+}
+
+bool decodeWin32WallpaperThumb(const std::wstring& path, FILETIME mtime, Win32WallpaperCache& out) {
+    if (path.empty()) return false;
+    IWICImagingFactory* factory = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(hr) || !factory) return false;
+
+    bool ok = false;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                     WICDecodeMetadataCacheOnLoad, &decoder)) && decoder &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) && frame) {
+        UINT srcW = 0, srcH = 0;
+        if (SUCCEEDED(frame->GetSize(&srcW, &srcH)) && srcW > 0 && srcH > 0) {
+            UINT dstW = 64u, dstH = 36u;
+            if (srcW >= srcH) {
+                dstW = 64u;
+                dstH = std::max(1u, UINT(std::round(64.0 * double(srcH) / double(srcW))));
+            } else {
+                dstH = 64u;
+                dstW = std::max(1u, UINT(std::round(64.0 * double(srcW) / double(srcH))));
+            }
+            if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
+                SUCCEEDED(scaler->Initialize(frame, dstW, dstH, WICBitmapInterpolationModeLinear)) &&
+                SUCCEEDED(factory->CreateFormatConverter(&converter)) && converter &&
+                SUCCEEDED(converter->Initialize(scaler, GUID_WICPixelFormat32bppRGBA,
+                                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                                WICBitmapPaletteTypeCustom))) {
+                std::vector<uint8_t> rgba(size_t(dstW) * size_t(dstH) * 4u, 0);
+                if (SUCCEEDED(converter->CopyPixels(nullptr, dstW * 4u, UINT(rgba.size()), rgba.data()))) {
+                    out.path = path;
+                    out.mtime = mtime;
+                    out.width = int(dstW);
+                    out.height = int(dstH);
+                    out.rgba = std::move(rgba);
+                    ok = true;
+                }
+            }
+        }
+    }
+    if (converter) converter->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    factory->Release();
+    return ok;
+}
+
+Vec4 sampleWin32BehindWindowTint(HWND hwnd) {
+    if (!hwnd) return {0.0f, 0.0f, 0.0f, 0.0f};
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return {0.0f, 0.0f, 0.0f, 0.0f};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    RECT mr = wr;
+    if (mon && GetMonitorInfoW(mon, &mi)) mr = mi.rcMonitor;
+
+    wchar_t wallBuf[MAX_PATH * 2]{};
+    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, DWORD(std::size(wallBuf)), wallBuf, 0) && wallBuf[0] != L'\0') {
+        std::wstring wallPath(wallBuf);
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(wallPath.c_str(), GetFileExInfoStandard, &fad) &&
+            (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            auto& cache = win32WallpaperCache();
+            bool valid = (cache.path == wallPath &&
+                          cache.mtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
+                          cache.mtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime &&
+                          !cache.rgba.empty());
+            if (!valid) valid = decodeWin32WallpaperThumb(wallPath, fad.ftLastWriteTime, cache);
+            if (valid && !cache.rgba.empty()) {
+                const Rect winR{float(wr.left), float(wr.top),
+                                float(std::max<LONG>(1, wr.right - wr.left)),
+                                float(std::max<LONG>(1, wr.bottom - wr.top))};
+                const Rect scrR{float(mr.left), float(mr.top),
+                                float(std::max<LONG>(1, mr.right - mr.left)),
+                                float(std::max<LONG>(1, mr.bottom - mr.top))};
+                const auto region = detail::behindWindowRegionOnScreen(winR, scrR, true);
+                const Vec4 sampled = detail::sampleBehindWindowRGBA(cache.rgba.data(), cache.width, cache.height, region, true);
+                if (sampled.w > 0.001f) return sampled;
+            }
+        }
+    }
+
+    // Fallback for solid-color desktops or unreadable wallpaper assets: DWM colorization or desktop color.
+    DWORD argb = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
+        const float r = float((argb >> 16) & 0xFFu) / 255.0f;
+        const float g = float((argb >> 8) & 0xFFu) / 255.0f;
+        const float b = float(argb & 0xFFu) / 255.0f;
+        const float strength = detail::computeAmbientRimStrength(r, g, b) * 0.65f;
+        if (strength > 0.01f) return {r, g, b, strength};
+    }
+    const COLORREF desk = GetSysColor(COLOR_DESKTOP);
+    const float r = float(GetRValue(desk)) / 255.0f;
+    const float g = float(GetGValue(desk)) / 255.0f;
+    const float b = float(GetBValue(desk)) / 255.0f;
+    return {r, g, b, detail::computeAmbientRimStrength(r, g, b)};
+}
+
+void refreshWin32BehindWindowTint(Win32Host& host) {
+    if (!host.hwnd || !host.renderer) return;
+    const Vec4 tint = sampleWin32BehindWindowTint(host.hwnd);
+    host.renderer->setBehindWindowTint(tint);
+    if (host.app) detail::WindowAccess::updateBehindWindowTint(*host.app, tint);
+}
+} // namespace
 
 // DWM only exposes a fixed system corner radius. Use the configured logical
 // radius for restored client windows, with a rectangular region when maximized.
@@ -799,7 +926,16 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SETTINGCHANGE:
-            if (host->hwnd) detail::WindowAccess::updatePreferences(*host->app, querySystemPreferences());
+            if (host->hwnd) {
+                detail::WindowAccess::updatePreferences(*host->app, querySystemPreferences());
+                refreshWin32BehindWindowTint(*host);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            if (host->hwnd) refreshWin32BehindWindowTint(*host);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_EXITSIZEMOVE:
+            if (host->hwnd) refreshWin32BehindWindowTint(*host);
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_WTSSESSION_CHANGE:
             switch (wp) {
@@ -966,8 +1102,11 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        case WM_PAINT:
         case WM_DISPLAYCHANGE:
+            if (host->renderer) host->renderer->invalidateFrame();
+            refreshWin32BehindWindowTint(*host);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case WM_PAINT:
         case WM_SHOWWINDOW:
             if (host->renderer) host->renderer->invalidateFrame();
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1040,6 +1179,7 @@ LRESULT CALLBACK glassWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 host->app->setViewport((float)pw / host->scale, (float)ph / host->scale);
                 host->renderer->resize(pw, ph, host->scale);
             }
+            if (wp == SIZE_MAXIMIZED || wp == SIZE_RESTORED) refreshWin32BehindWindowTint(*host);
             return 0;
         }
         case WM_SETFOCUS:
@@ -2246,6 +2386,7 @@ int runPlatformApp(PlatformApp& app, AppLifecycleConfig lifecycle) {
             return false;
         }
         host.renderer = &renderer;
+        refreshWin32BehindWindowTint(host);
 
         RECT crc{};
         GetClientRect(hwnd, &crc);

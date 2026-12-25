@@ -64,6 +64,7 @@ struct GlassCmdGPU {
     float hoverRimBias;
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
+    float4 ambientRimTint;
 };
 
 struct UIRectCmdGPU {
@@ -980,6 +981,13 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
     // Tint rim & bevel glow with the outward refracted color so glass edges bloom organically like CCD5257C bottom!
     float3 rimTint = mix(float3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), cmd.bleedAmount * 0.75);
+    float envWeight = clamp(cmd.ambientRimTint.a, 0.0, 1.0);
+    float3 envRim = float3(1.0);
+    if (envWeight > 0.001) {
+        float3 envCol = adjustSaturation(clamp(cmd.ambientRimTint.rgb, 0.0, 1.0), 1.45);
+        envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
+        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
+    }
     if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
         // Horizontal highlights taper off before the vertical cap.
         float lip = distIn / (toolbarButton ? 0.84 : 0.85);
@@ -1004,6 +1012,11 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         }
     }
     glassCol += lipWeight * rimTint * spec * pressRimBoost * (dark ? 0.72 : 0.86);
+    if (envWeight > 0.001) {
+        float envRimFloor = envWeight * (dark ? 0.14 : 0.06)
+                          * (crispRim * (0.45 + 0.55 * abs(n.y)) + bevelGlow * 0.45);
+        glassCol += lipWeight * envRim * envRimFloor * cmd.rimHighlightAmount;
+    }
 
     // Subtle vertical glass trough for frosted pills / cards (isLens returned early above)
     if (selectedTab) {

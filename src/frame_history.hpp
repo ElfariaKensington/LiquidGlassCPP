@@ -63,6 +63,7 @@ public:
 #endif
         const auto u = uniforms(list);
         if (std::memcmp(&previous_.backdrop, &u, sizeof(u)) ||
+            std::memcmp(&previous_.ambientRimTint, &list.ambientRimTint, sizeof(Vec4)) ||
             !sameCommands(previous_.toolbarReflections, list.toolbarReflections) ||
             !sameCommands(previous_.backdropRects, list.backdropRects)) return false;
         size_t i = 0;
