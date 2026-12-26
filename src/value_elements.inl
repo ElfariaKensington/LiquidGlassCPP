@@ -115,6 +115,8 @@ template<class D, class T, class Config> class ValueControl {
     ControlPainter drawTrack, drawThumb, drawLabel;
     // With continuous off, value() previews the drag and onChange waits for release.
     bool continuous = !std::is_same_v<Config, SwitchConfig>;
+    // Keep captured drags on the value axis. Opt out to cancel outside releases.
+    bool tracksOutside = true;
     std::function<void(T)> onChange, onCommit;
     std::function<void(bool)> onEditingChanged;
 
@@ -189,6 +191,10 @@ template<class D, class T, class Config> class ValueControl {
             focus();
             gel_.reset();
         } else if (!held) return false;
+        if (end && !state_.hovered && !tracksOutside) {
+            cancel();
+            return true;
+        }
         state_.pressed = !end;
         update(control().pointer(e, original_), begin ? Edit::Begin : end ? Edit::End : Edit::Drag);
         return true;
@@ -324,7 +330,7 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
 class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
     friend class detail::ValueControl<Switch, bool, SwitchConfig>;
     bool accepts(float) const { return true; }
-    bool commits() const { return state_.hovered; }
+    bool commits() const { return dragged_ || state_.hovered; }
     bool selected() const { return value(); }
     bool normalize(bool x) const { return x; }
     bool dragged_ = false;
@@ -338,9 +344,8 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
     bool pointer(const InputEvent& e, bool original) {
         if (e.type == InputEvent::MouseDown) dragged_ = false;
         if (std::abs(e.x - downX_) > 3) dragged_ = true;
-        if (e.type == InputEvent::MouseUp && !state_.hovered) return original;
         if (dragged_) return e.x >= bounds().center().x;
-        return e.type == InputEvent::MouseUp ? !original : original;
+        return e.type == InputEvent::MouseUp && state_.hovered ? !original : original;
     }
     std::optional<bool> key(const InputEvent& e) const {
         if (e.ch == ' ' || e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) return !value();
@@ -395,8 +400,6 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     enum class Distribution { FillEqually, Fit, Fill, FillProportionally };
     enum class Alignment { Leading, Center, Trailing };
     TrackingMode trackingMode = TrackingMode::SelectOne;
-    // Tab strips can keep a horizontal drag attached to the row beyond its bounds.
-    bool tracksOutside = false;
     Distribution distribution = Distribution::FillEqually;
     std::vector<std::string> labels;
     // Return the intrinsic width in points, including padding, for non-equal layouts.
@@ -459,11 +462,16 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         }
         return slots;
     }
-    static int hit(const std::vector<Rect>& slots, float x) {
-        for (size_t i = 0; i < slots.size(); ++i)
-            if (slots[i].w > 0 && x >= slots[i].x &&
-                (x < slots[i].right() || (i + 1 == slots.size() && x == slots[i].right()))) return int(i);
-        return -1;
+    static int hit(const std::vector<Rect>& slots, float x, bool clampToEnds = false) {
+        int last = -1;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].w <= 0) continue;
+            if (!clampToEnds && x < slots[i].x) return -1;
+            if (x < slots[i].right()) return int(i);
+            last = int(i);
+        }
+        // A fixed-width layout can compress the trailing flexible slots to zero.
+        return last >= 0 && (clampToEnds || x == slots[last].right()) ? last : -1;
     }
     int candidate_ = -1;
     bool navigating_ = false;
@@ -471,13 +479,10 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     bool accepts(float x) const { return isSegmentEnabled(hit(layout(), x)); }
     bool commits() const { return candidate_ >= 0; }
     int pointer(const InputEvent& e, int original) {
-        if (e.type == InputEvent::MouseDown) dragging_ = false;
-        if (tracksOutside && trackingMode == TrackingMode::SelectOne && std::abs(e.x - downX_) > 3)
-            dragging_ = true;
-        auto slots = layout();
-        candidate_ = state_.hovered ? hit(slots, e.x) : -1;
-        if (dragging_ && !slots.empty())
-            candidate_ = hit(slots, clampf(e.x, slots.front().x, slots.back().right()));
+        if (e.type == InputEvent::MouseDown || !tracksOutside || trackingMode != TrackingMode::SelectOne)
+            dragging_ = false;
+        else if (std::abs(e.x - downX_) > 3) dragging_ = true;
+        candidate_ = state_.hovered || dragging_ ? hit(layout(), e.x, dragging_) : -1;
         if (!isSegmentEnabled(candidate_)) candidate_ = -1;
         return candidate_ >= 0 ? candidate_ : original;
     }

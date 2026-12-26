@@ -169,8 +169,8 @@ Use `Transition::Identity` for immediate changes, `MatchedGeometry` for rectangl
 | Area | Entry points and limits |
 | --- | --- |
 | Buttons | `GlassButton::Behavior` supports momentary, toggle and radio interactions. Use `allowsMixedState`, alternate labels and icons, image positions, key equivalents and opt-in repeat. Radio group exclusivity belongs to the host. |
-| Sidebar bubble | With `LiquidGlassBubble`, set `selection.tintFollowsBubble` and supply the moving `SidebarState::selectionFrame`. Metal colors the covered parts of glyphs and icons. Other renderers blend the label color by vertical overlap. |
-| Tab strips | Set `SegmentedControl::tracksOutside` for single-selection tabs. A horizontal drag stays attached to the row and clamps to the end segments. Use `onCommit` to switch pages on release. Escape and focus loss cancel the drag. |
+| Sidebar bubble | Use [`SidebarSelectionDrag`](#dragging-a-selection) for input. With `LiquidGlassBubble`, set `selection.tintFollowsBubble` and supply the moving `SidebarState::selectionFrame`. Metal colors the covered parts of glyphs and icons. Other renderers blend the label color by vertical overlap. |
+| Tab strips | Single-selection drags stay attached to the row and clamp to the end segments by default. Use `onCommit` to switch pages on release. Set `tracksOutside = false` to require an inside release. |
 | Sliders and switches | Switches preview thumb travel continuously and send changes on release by default. Set `continuous = true` for live switch changes or `false` for release-only sliders. Sliders support vertical orientation, tick snapping, alternate increments and tick hit testing. |
 | Segments | Choose single, multiple or momentary tracking. Set widths, tags, alignment and distribution. Supply `measureSegment` for measured label widths. The fallback estimates width. |
 | Fields | Configure `editor.isEditable`, `isSelectable`, alignment, undo, `inputFilter` and `shouldChangeText`. Range APIs use UTF-8 byte offsets. `maximumCharacters` counts Unicode scalars. Use `shouldBeginEditing`, `shouldEndEditing`, `validateSubmit` and `onRequestCompletion` for host policy. |
@@ -237,7 +237,7 @@ level.draw(ctx, out);
 - The host routes focus, shortcuts and capture. Give the open menu the first chance at input. Forward cancellation, lost focus, pointer leave and captured releases even outside the control. Call `focus()` and `blur()` when keyboard focus changes.
 - `setValue` and `editor.setText` are silent. User changes invoke callbacks. A cancelled drag restores the original value and reports the rollback. Draw fields with a renderer before relying on text hit positions or clear-button bounds. `TextFieldConfig` defaults to a solid background. Enable `useGlassSurface` for a glass field.
 - Menu openings snapshot the visible rows and style. Set `style.selectionColor`, `style.rowHeight` and per-item `height` before opening. A shortcut matches the character and exact modifiers delivered to the active panel. `customContent` replaces row drawing and retains menu selection. Use the row's transform and clip. Context menus and submenus open immediately. Anchored popovers accept `style.revealCurve` and `style.revealDuration`, or `style.animates = false`.
-- The host owns sidebar scrolling and selection. Use `layout.hitTest(point, items)` and `activateSidebarItem` for enabled rows. Keep row indices synchronized when rebuilding the model.
+- The host owns sidebar scrolling and the selected row. Use `layout.hitTest(point, items)` for hover and ordinary presses. Keep row indices synchronized when rebuilding the model.
 
 ```cpp
 lg::Tab tab;
@@ -251,6 +251,27 @@ opacity.animateTo(1, {.duration=.2f, .curve=lg::Animation::linear(), .delay=.05f
 ```
 
 Advance both objects with `tick(seconds)` each frame. Use `opacity.value()` when drawing. Retargeting starts from the current sample. Curves take normalized time. The duration, delay and clock speed live in `Playback`. Zero repeats loops indefinitely. An autoreversing pass includes the return journey. `stop()` holds the current value. Pass `true` as the third argument to `animateTo` to skip motion. Use `Animated<T, Mix>` for a custom interpolator or `TabTransition::sample` for a custom path. Value controls accept an optional `transition` when `animated` is enabled.
+
+### Dragging a selection
+
+By default, a captured drag follows the control's axis even when the pointer leaves the control. Sidebar bubbles follow the vertical position of the bubble center, including the initial grab offset. Switches and single-selection segments follow horizontal movement. Sliders follow their configured axis. Escape, cancellation and focus loss abandon a drag. Buttons, momentary segments and multiple-selection segments still require an inside release.
+
+Set `tracksOutside = false` on a value control or `config.selection.tracksOutside = false` on a sidebar to cancel outside releases. Set `config.selection.enableDragGlide = false` for click-only sidebar selection.
+
+Keep one tracker per sidebar. Forward moves, pointer leave, release and cancellation to the tracker that accepted the press. The host decides what to do with the released row.
+
+```cpp
+lg::SidebarSelectionDrag drag;
+drag.onCommit = [&](int row) {
+    selected = row;
+    lg::activateSidebarItem(items[row]);
+};
+
+// In the input handler, using the same layout and items as the draw pass.
+if (drag.input(event, layout, items, config.selection)) return true;
+```
+
+Use `drag.preview()` for the tentative row and `drag.centerY()` for the moving bubble while `drag.dragging()` is true. A preview of `-1` means there is no eligible target. Cancel the tracker before reordering items. Hosts with their own capture logic can call `layout.dragTarget(bubble.center().y, items)` for both preview and release. It bridges row spacing and clamps to visible rows. Disabled rows, headings and separators cannot activate.
 
 ## Inspecting the APIs
 

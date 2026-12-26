@@ -150,6 +150,7 @@ struct SidebarSelectionConfig {
     float liftExpandW = 10.0f;
     float liftExpandH = 8.0f;
     GlassStyleOverride bubbleGlass; // Full glass tint/refraction/blur/rim/dispersion/shadow for Glass bubble
+    bool tracksOutside = true; // Only captured row drags can leave the sidebar.
 };
 
 struct SidebarItemStyle {

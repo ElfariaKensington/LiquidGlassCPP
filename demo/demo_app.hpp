@@ -49,12 +49,20 @@ struct SwitchState {
     bool on = false;
     bool holding = false;
     bool dragged = false;
+    bool original = false;
     float downX = 0.0f;
     lg::Spring1D anim{0.0f, 0.24f, 0.72f};
     lg::Spring1D lens{0.0f, 0.26f, 0.74f};
 
     SwitchState() = default;
     explicit SwitchState(bool initial) : on(initial), anim(initial ? 1.0f : 0.0f, 0.24f, 0.72f) {}
+
+    void begin(float x) {
+        original = on;
+        downX = x;
+        holding = true;
+        dragged = false;
+    }
 
     void step(float dt) {
         anim.target = on ? 1.0f : 0.0f;
@@ -138,7 +146,8 @@ private:
     void handleControlsMouseDown(lg::Vec2 p);
     void handleOpticsMouseDown(lg::Vec2 p);
     void handleMouseMove(lg::Vec2 p);
-    void handleMouseUp(lg::Vec2 p);
+    void updateValueDrags(lg::Vec2 p);
+    void handleMouseUp(lg::Vec2 p, bool cancelled = false);
     void handleKeyDown(const lg::InputEvent& ev);
 
     // Drawing passes
@@ -255,7 +264,14 @@ private:
     int sidebarSelected_ = 0;
     lg::Spring1D sidebarSelPos_{0.0f, 0.26f, 0.72f};
     lg::Spring1D sidebarSelLens_{0.0f, 0.42f, 0.82f};
-    bool sidebarDragging_ = false;
+    lg::SidebarSelectionDrag sidebarDrag_;
+    std::vector<lg::SidebarItem> sidebarItems_{
+        {.label="Overview",   .sfIcon="sf:clock"},
+        {.label="Controls",   .sfIcon="sf:slider.horizontal.3"},
+        {.label="Materials",  .sfIcon="sf:square.stack.3d.up"},
+        {.label="Animations", .sfIcon="sf:bolt"},
+        {.label="Overlays",   .sfIcon="sf:rectangle.on.rectangle"},
+    };
     std::array<SwitchState, 3> ctrlSwitches_{SwitchState{true}, SwitchState{true}, SwitchState{true}};
     std::array<SliderState, 3> ctrlSliders_{
         SliderState{0.62f, 0.095f, 0.64f},
@@ -330,8 +346,7 @@ private:
     lg::Rect cachedMorphMatSeg_{};
     lg::Rect cachedMorphGridBtn_{};
 
-    lg::Rect cachedCtrlSidebar_{};
-    lg::Rect cachedCtrlSidebarRows_[5]{};
+    lg::SidebarLayout cachedCtrlSidebar_;
     lg::Rect cachedCtrlSidebarStyleSeg_{};
     lg::Rect cachedCtrlSwitches_[3]{};
     lg::Rect cachedCtrlSliders_[3]{};

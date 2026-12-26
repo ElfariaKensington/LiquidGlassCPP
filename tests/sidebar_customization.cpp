@@ -3,7 +3,96 @@
 
 using namespace lg;
 
+static void selectionDragTest() {
+    using E = InputEvent;
+    for (bool floating : {false, true}) {
+        SidebarConfig cfg;
+        cfg.selection.mode = SidebarSelectionConfig::Mode::LiquidGlassBubble;
+        std::vector<SidebarItem> items(8);
+        items[1].hidden = true;
+        items[2].style.height = 44;
+        items[3] = SidebarItem::sectionHeader("Section");
+        items[4] = SidebarItem::separator();
+        items[5].enabled = false;
+        items[6].selectable = false;
+        auto layout = layoutSidebar({40, 10, 180, 300}, items, cfg, {.floating=floating});
+        const auto& rows = layout.rows;
+        SidebarSelectionDrag drag;
+        std::vector<int> commits;
+        drag.onCommit = [&](int row) {
+            assert(drag.held() == -1 && !drag.dragging() && drag.preview() == -1);
+            commits.push_back(row);
+        };
+        auto send = [&](E e) { return drag.input(e, layout, items, cfg.selection); };
+        auto down = [&] { assert(send({E::MouseDown, rows[0].x + 1, rows[0].y + 1})); };
+        float grab = rows[0].y + 1 - rows[0].center().y;
+        float outside = layout.bounds.right() + 80;
+        float y = rows[2].y + 4 + grab; // Cursor above row 2, bubble center inside it.
+        assert(!send({E::MouseDown, outside, rows[0].center().y}));
+        assert(!send({E::MouseUp, outside, y}));
+        down();
+        assert(send({E::MouseMove, outside, rows[0].y + 2}) && !drag.dragging());
+        assert(send({E::MouseUp, outside, rows[0].y + 2}) && commits.empty());
+        down();
+        assert(send({E::MouseMove, outside, y}));
+        assert(drag.dragging() && drag.preview() == 2 && drag.centerY() == rows[2].y + 4);
+        assert(send(E::signal(E::PointerLeave)) && drag.preview() == 2 && commits.empty());
+        assert(send({E::MouseUp, outside, y}) && commits == std::vector<int>{2});
+        assert(!send({E::MouseUp, outside, y}) && commits.size() == 1);
+        down();
+        assert(send({E::MouseMove, -30, y}) && drag.preview() == 2);
+        assert(send({E::MouseMove, 80, rows[7].center().y + grab}) && drag.preview() == 7);
+        assert(send({E::MouseUp, -30, 900}) && commits.back() == 7);
+        down();
+        assert(send({E::MouseMove, -30, y}));
+        assert(send({E::MouseUp, -30, -90}) && commits.back() == 0);
+        down();
+        assert(send({E::MouseUp, 80, rows[0].y + 1}) && commits.size() == 4);
+        for (int row : {3, 4, 5, 6}) {
+            down();
+            assert(send({E::MouseMove, outside, y}) && drag.preview() == 2);
+            assert(send({E::MouseUp, outside, rows[row].center().y + grab}));
+            assert(commits.size() == 4);
+        }
+        for (auto reason : {E::Cancel, E::FocusLost, E::KeyDown}) {
+            down();
+            assert(send({E::MouseMove, outside, y}));
+            auto e = E::signal(reason);
+            e.keyCode = KeyCode::Escape;
+            assert(send(e) && drag.held() < 0 && !drag.dragging());
+            assert(!send({E::MouseUp, 80, rows[2].center().y}) && commits.size() == 4);
+        }
+        cfg.selection.enableDragGlide = false;
+        down();
+        assert(send({E::MouseMove, outside, y}) && !drag.dragging());
+        assert(send({E::MouseUp, outside, y}) && commits.size() == 4);
+        cfg.selection.enableDragGlide = true;
+        cfg.selection.tracksOutside = false;
+        down();
+        assert(send({E::MouseMove, outside, y}) && drag.dragging() && drag.preview() == -1);
+        assert(send({E::MouseUp, outside, y}) && commits.size() == 4);
+        cfg.selection.tracksOutside = true;
+        down();
+        assert(send({E::MouseMove, outside, y}));
+        items[2].enabled = false;
+        assert(send({E::MouseUp, outside, y}) && commits.size() == 4);
+        down();
+        items.clear();
+        assert(send({E::MouseUp, outside, y}) && commits.size() == 4);
+    }
+
+    SidebarConfig cfg;
+    std::vector<SidebarItem> rows(6);
+    auto layout = layoutSidebar({0, 0, 150, 70}, rows, cfg, {.scroll=40});
+    assert(layout.dragTarget(-200, rows) == 1 && layout.dragTarget(200, rows) == 3);
+    assert(layout.dragTarget(layout.rows[1].bottom() + .5f, rows) == 1);
+    assert(layout.dragTarget(layout.rows[2].y - .5f, rows) == 2);
+    layout.viewport.h = 0;
+    assert(layout.dragTarget(10, rows) == -1);
+}
+
 int main() {
+    selectionDragTest();
     SidebarSplit split;
     split.config.side = SidebarConfig::Side::Right;
     Rect window{0,0,800,480};

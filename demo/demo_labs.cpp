@@ -358,18 +358,15 @@ void LiquidGlassDemoApp::handleControlsMouseDown(lg::Vec2 p) {
     }
 
     // Sidebar interactions
-    if (sidebarAnim_.value > 0.4f && cachedCtrlSidebar_.contains(p)) {
+    if (sidebarAnim_.value > 0.4f && cachedCtrlSidebar_.bounds.contains(p)) {
         if (cachedCtrlSidebarStyleSeg_.contains(p)) {
             sidebarFloating_ = (p.x >= cachedCtrlSidebarStyleSeg_.center().x);
             return;
         }
-        for (int i = 0; i < 5; ++i) {
-            if (cachedCtrlSidebarRows_[i].contains(p)) {
-                sidebarSelected_ = i;
-                sidebarSelPos_.target = (float)i;
-                sidebarDragging_ = true;
-                return;
-            }
+        if (sidebarDrag_.input({.type=lg::InputEvent::MouseDown, .x=p.x, .y=p.y}, cachedCtrlSidebar_,
+                               sidebarItems_, sidebarCfg_.selection)) {
+            sidebarSelPos_.target = float(sidebarDrag_.held());
+            return;
         }
     }
 
@@ -390,9 +387,7 @@ void LiquidGlassDemoApp::handleControlsMouseDown(lg::Vec2 p) {
 
     for (int i = 0; i < 3; ++i) {
         if (cachedCtrlSwitches_[i].inset(-6.0f).contains(p)) {
-            ctrlSwitches_[i].holding = true;
-            ctrlSwitches_[i].dragged = false;
-            ctrlSwitches_[i].downX = p.x;
+            ctrlSwitches_[i].begin(p.x);
             return;
         }
         if (cachedCtrlSliders_[i].inset(-8.0f, -14.0f).contains(p)) {
@@ -611,18 +606,10 @@ void LiquidGlassDemoApp::drawControlsScene(const lg::ElementContext& ctx, lg::Dr
     if (sbVis > 0.02f) {
         lg::Rect sbR = lg::drawSidebarSurface(ctx, out, tc, sbW, sbVis, sidebarFloating_,
                                               windowCfg_.cornerRadius, &sidebarCfg_);
-        cachedCtrlSidebar_ = sbR;
+        cachedCtrlSidebar_.bounds = cachedCtrlSidebar_.viewport = sbR;
+        cachedCtrlSidebar_.rows.resize(sidebarItems_.size());
         lg::Vec4 sbClip = sidebarFloating_ ? lg::Vec4{sbR.x, sbR.y, sbR.w, sbR.h}
                                            : lg::Vec4{0.0f, 0.0f, sbW * sbVis, vpH_};
-
-        struct Row { const char* ic; const char* name; };
-        static constexpr Row kRows[5] = {
-            {"sf:clock",                   "Overview"},
-            {"sf:slider.horizontal.3",     "Controls"},
-            {"sf:square.stack.3d.up",      "Materials"},
-            {"sf:bolt",                    "Animations"},
-            {"sf:rectangle.on.rectangle",  "Overlays"},
-        };
 
         float rowH    = sidebarFloating_ ? 30.0f : 28.0f;
         float rowStep = sidebarFloating_ ? 32.0f : 30.0f;
@@ -657,12 +644,13 @@ void LiquidGlassDemoApp::drawControlsScene(const lg::ElementContext& ctx, lg::Dr
             out.uiOverlayRects.push_back(lg::makeRectCmd(ctx, selR, rowRad, selFill, {}, 0.0f, {}, 0.0f, 0.0f, sbClip));
         }
 
-        for (int i = 0; i < 5; ++i) {
+        int preview = sidebarDrag_.preview();
+        for (int i = 0; i < int(sidebarItems_.size()); ++i) {
             lg::Rect rr = {sbR.x + rowPadX, rowTopFor((float)i), sbR.w - rowPadX * 2.0f, rowH};
-            cachedCtrlSidebarRows_[i] = rr;
-            bool sel = (sidebarSelected_ == i);
+            cachedCtrlSidebar_.rows[i] = rr;
+            bool sel = (preview >= 0 ? preview : sidebarSelected_) == i;
             bool hov = rr.contains(mouse_) && !sel;
-            bool match = containsCaseInsensitive(kRows[i].name, searchEdit_.text);
+            bool match = containsCaseInsensitive(sidebarItems_[i].label, searchEdit_.text);
             float dim = match ? 1.0f : 0.28f;
             if (hov) {
                 out.uiOverlayRects.push_back(lg::makeRectCmd(ctx, rr, rowRad,
@@ -676,8 +664,8 @@ void LiquidGlassDemoApp::drawControlsScene(const lg::ElementContext& ctx, lg::Dr
             if (!sel && !sidebarFloating_) txCol = tc.textSecondary;
             icCol.w *= dim;
             txCol.w *= dim;
-            lg::putTextCmd(ctx, out, kRows[i].ic, rr.x + 17.0f, rr.center().y, 13.5f, lg::FontWeight::Regular, icCol, 1, 2, sbClip);
-            lg::putTextCmd(ctx, out, kRows[i].name, rr.x + 34.0f, rr.center().y, 13.0f,
+            lg::putTextCmd(ctx, out, sidebarItems_[i].sfIcon, rr.x + 17.0f, rr.center().y, 13.5f, lg::FontWeight::Regular, icCol, 1, 2, sbClip);
+            lg::putTextCmd(ctx, out, sidebarItems_[i].label, rr.x + 34.0f, rr.center().y, 13.0f,
                            sel ? lg::FontWeight::Medium : lg::FontWeight::Regular, txCol, 0, 2, sbClip);
         }
 

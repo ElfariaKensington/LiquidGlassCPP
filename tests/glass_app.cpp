@@ -129,6 +129,21 @@ static void surfacesAndValues() {
     f.event(E::MouseUp, 330, 92);
     f.settle();
     assert(toggle.value() && f.out.glassOverlay.empty());
+    int changes = 0, releases = 0;
+    toggle.onChange = [&](bool on) { assert(!on); ++changes; };
+    toggle.onCommit = [&](bool on) { assert(!on); ++releases; };
+    f.event(E::MouseDown, 350, 92);
+    f.event(E::MouseMove, 316, 180); // Over the slider, still owned by the switch.
+    f.frame();
+    assert(!toggle.value() && !changes && !releases && !slider.state().pressed);
+    f.event(E::PointerLeave, -1, 180);
+    f.event(E::MouseUp, -1, 180);
+    f.settle();
+    assert(!toggle.value() && changes == 1 && releases == 1 && f.out.glassOverlay.empty());
+    f.event(E::MouseDown, 316, 92);
+    f.event(E::MouseUp, 316, 170); // No horizontal drag.
+    f.settle();
+    assert(!toggle.value() && changes == 1 && releases == 1);
     f.event(E::MouseDown, 65, 180);
     f.frame();
     f.event(E::MouseMove, 300, 180);
@@ -147,6 +162,13 @@ static void surfacesAndValues() {
     f.settle();
     assert(segments.value() == 1);
     detail::WindowAccess::updatePreferences(f.app, {.reduceMotion=true});
+    f.event(E::MouseDown, 225, 259);
+    f.event(E::MouseMove, 60, 200);
+    f.frame();
+    assert(segments.value() == 0 && segments.state().pressed);
+    f.event(E::MouseUp, 60, 200);
+    f.settle();
+    assert(segments.value() == 0 && !segments.state().pressed);
     f.event(E::MouseDown, 60, 92);
     f.event(E::MouseMove, 180, 92);
     f.frame();

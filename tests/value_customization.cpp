@@ -109,6 +109,37 @@ void switchTrackingTest() {
     }
 }
 
+void outsideTrackingTest() {
+    for (bool outside : {false, true}) {
+        for (bool continuous : {false, true}) {
+            Switch toggle;
+            toggle.frame = {0, 0, 46, 22};
+            toggle.tracksOutside = outside;
+            toggle.continuous = continuous;
+            std::vector<bool> changes, commits;
+            toggle.onChange = [&](bool v) { changes.push_back(v); };
+            toggle.onCommit = [&](bool v) { commits.push_back(v); };
+            check(toggle.input(mouse(E::MouseDown, 12)));
+            check(toggle.input(mouse(E::MouseMove, 36)) && toggle.value());
+            check(toggle.input(E::signal(E::PointerLeave)) && toggle.value());
+            check(toggle.input(mouse(E::MouseUp, 100)) && toggle.value() == outside);
+            check(commits.size() == size_t(outside) && (!outside || commits.front()));
+            if (outside) check(changes == std::vector<bool>{true});
+            else if (continuous) check(changes == std::vector<bool>{true, false});
+            else check(changes.empty());
+        }
+        Slider slider;
+        slider.frame = {0, 0, 100, 24};
+        slider.tracksOutside = outside;
+        int commits = 0;
+        slider.onCommit = [&](float) { ++commits; };
+        check(slider.input(mouse(E::MouseDown, 10)));
+        check(slider.input(mouse(E::MouseMove, 70)));
+        check(slider.input(mouse(E::MouseUp, 110)));
+        check(slider.value() == float(outside) && commits == int(outside));
+    }
+}
+
 void tabTrackingTest() {
     SegmentedControl s;
     s.frame = {0, 0, 300, 30};
@@ -126,11 +157,12 @@ void tabTrackingTest() {
         check(s.input(outside(E::MouseMove, 250)) && !commits);
     };
     drag();
-    check(s.input(outside(E::MouseUp, 250)) && !commits && s.value() == 0);
-    s.tracksOutside = true;
-    drag();
     check(s.value() == 2);
     check(s.input(E::signal(E::FocusLost)) && !commits && s.value() == 0);
+    s.tracksOutside = false;
+    drag();
+    check(s.input(outside(E::MouseUp, 250)) && !commits && s.value() == 0);
+    s.tracksOutside = true;
     s.setSegmentEnabled(1, false);
     drag();
     check(s.input(outside(E::MouseUp, 150)) && !commits && s.value() == 0);
@@ -141,6 +173,16 @@ void tabTrackingTest() {
     check(s.input(mouse(E::MouseDown, 250)));
     check(s.input(outside(E::MouseMove, -50)) && s.value() == 0);
     check(s.input(mouse(E::MouseUp, 50)) && commits == 2 && s.value() == 0);
+    s.setSegmentEnabled(1, true);
+    s.setSegmentWidth(0, 150);
+    s.setSegmentWidth(1, 150);
+    check(s.input(mouse(E::MouseDown, 50)) && s.input(outside(E::MouseMove, 350)));
+    check(s.input(outside(E::MouseUp, 350)) && commits == 3 && s.value() == 1);
+    for (auto mode : {SegmentedControl::TrackingMode::SelectAny, SegmentedControl::TrackingMode::Momentary}) {
+        s.trackingMode = mode;
+        check(s.input(mouse(E::MouseDown, 50)) && s.input(outside(E::MouseMove, 250)));
+        check(s.input(outside(E::MouseUp, 250)) && commits == 3 && !s.isSegmentSelected(1));
+    }
 }
 
 void segmentedTest() {
@@ -257,6 +299,7 @@ int main() {
     sliderTest();
     switchTest();
     switchTrackingTest();
+    outsideTrackingTest();
     tabTrackingTest();
     segmentedTest();
     verticalSliderTest();

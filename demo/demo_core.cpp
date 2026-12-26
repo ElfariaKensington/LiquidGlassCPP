@@ -33,6 +33,7 @@ lg::Vec4 jewelTintColor(int idx, bool darkMode) {
 }
 
 LiquidGlassDemoApp::LiquidGlassDemoApp() {
+    sidebarDrag_.onCommit = [this](int row) { sidebarSelected_ = row; };
     windowCfg_.title = "Liquid Glass";
     windowCfg_.defaultWidth = 1280.0f;
     windowCfg_.defaultHeight = 840.0f;
@@ -313,15 +314,15 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
             pressedLight_ = -1;
             if (mouseDown_) {
                 mouseDown_ = false;
-                segDragging_ = false;
-                segPos_.target = float(activeTab_);
-                handleMouseUp({-100, -100});
+                handleMouseUp({-100, -100}, true);
             }
             [[fallthrough]];
         case lg::InputEvent::PointerLeave:
             mouse_ = {-100, -100};
             break;
         case lg::InputEvent::Swipe:
+        case lg::InputEvent::SmartMagnify:
+        case lg::InputEvent::GestureContacts:
         case lg::InputEvent::Magnify:
         case lg::InputEvent::MiddleMouseDown:
         case lg::InputEvent::MiddleMouseUp:
@@ -371,9 +372,7 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
             lg::Rect segR = topSegmentedRect();
             if (segR.contains(p)) {
                 segDragging_ = true;
-                float sw = (segR.w - 8.0f) / 4.0f;
-                float norm = lg::clampf((p.x - (segR.x + 4.0f) - sw * 0.5f) / std::max(1.0f, sw), 0.0f, 3.0f);
-                segPos_.target = norm;
+                updateValueDrags(p);
                 return;
             }
 
@@ -415,13 +414,16 @@ void LiquidGlassDemoApp::onInput(const lg::InputEvent& ev) {
             break;
         }
         case lg::InputEvent::KeyDown:
+            if (mouseDown_ && ev.keyCode == lg::KeyCode::Escape) {
+                onInput(lg::InputEvent::signal(lg::InputEvent::Cancel));
+                return;
+            }
             handleKeyDown(ev);
             break;
     }
 }
 
 void LiquidGlassDemoApp::handleMouseMove(lg::Vec2 p) {
-    float vx = p.x - mouse_.x;
     prevMouse_ = mouse_;
     mouse_ = p;
 
@@ -434,12 +436,57 @@ void LiquidGlassDemoApp::handleMouseMove(lg::Vec2 p) {
         return;
     }
 
+    if (sidebarDrag_.held() >= 0) {
+        sidebarDrag_.input({.type=lg::InputEvent::MouseMove, .x=p.x, .y=p.y}, cachedCtrlSidebar_,
+                           sidebarItems_, sidebarCfg_.selection);
+        if (sidebarDrag_.dragging()) {
+            // Interpolate across the extra section gap in the floating sidebar.
+            const auto& rows = cachedCtrlSidebar_.rows;
+            float y = sidebarDrag_.centerY();
+            for (size_t i = 1; i < rows.size(); ++i) {
+                float lo = rows[i-1].center().y, hi = rows[i].center().y;
+                if (y > hi && i + 1 < rows.size()) continue;
+                sidebarSelPos_.target = float(i-1) + lg::clampf((y-lo) / (hi-lo), 0, 1);
+                break;
+            }
+        }
+        return;
+    }
+
+    updateValueDrags(p);
+    if (segDragging_) return;
+
+    if (morphCursorDragging_) {
+        morphDragTarget_ = p;
+    }
+
+    if (ctrlMenuOpen_) {
+        ctrlMenuHovered_ = -1;
+        if (cachedCtrlMenuRect_.contains(p)) {
+            float padM = 5.0f;
+            float rowH = (cachedCtrlMenuRect_.h - padM * 2.0f) / 5.0f;
+            int idx = (int)std::floor((p.y - cachedCtrlMenuRect_.y - padM) / std::max(1.0f, rowH));
+            if (idx >= 0 && idx < 5) ctrlMenuHovered_ = idx;
+        }
+    }
+
+    if (optDragSpec_ >= 0 && optDragSpec_ < 3 && cachedOptStage_.w > 1.0f) {
+        lg::Vec2 np = p - optGrabOff_;
+        float padX = 56.0f, padY = 46.0f;
+        np.x = lg::clampf(np.x, cachedOptStage_.x + padX, cachedOptStage_.right() - padX);
+        np.y = lg::clampf(np.y, cachedOptStage_.y + padY, cachedOptStage_.bottom() - padY);
+        optSpecPos_[optDragSpec_].setTarget(np);
+        optSpecRel_[optDragSpec_].x = (np.x - cachedOptStage_.x) / cachedOptStage_.w;
+        optSpecRel_[optDragSpec_].y = (np.y - cachedOptStage_.y) / cachedOptStage_.h;
+    }
+}
+
+void LiquidGlassDemoApp::updateValueDrags(lg::Vec2 p) {
     if (segDragging_) {
         lg::Rect segR = topSegmentedRect();
         float sw = (segR.w - 8.0f) / 4.0f;
         float pos = lg::clampf((p.x - (segR.x + 4.0f) - sw * 0.5f) / std::max(1.0f, sw), 0.0f, 3.0f);
         segPos_.target = pos;
-        (void)vx;
         return;
     }
 
@@ -479,57 +526,18 @@ void LiquidGlassDemoApp::handleMouseMove(lg::Vec2 p) {
     dragSwitch(gallerySpecSwitch_, cachedGallerySwitches_[0]);
     dragSwitch(galleryMotionSwitch_, cachedGallerySwitches_[1]);
     for (int i = 0; i < 3; ++i) dragSwitch(ctrlSwitches_[i], cachedCtrlSwitches_[i]);
-
-    if (morphCursorDragging_) {
-        morphDragTarget_ = p;
-    }
-
-    if (sidebarDragging_) {
-        float best = 0.0f;
-        float bestDist = 1e9f;
-        for (int i = 0; i < 5; ++i) {
-            float cy = cachedCtrlSidebarRows_[i].center().y;
-            float d = std::fabs(p.y - cy);
-            if (d < bestDist) { bestDist = d; best = (float)i; }
-        }
-        // Smooth fractional interpolation between adjacent row centers
-        int lo = std::clamp((int)best - 1, 0, 4);
-        int hi = std::clamp((int)best + 1, 0, 4);
-        float cBest = cachedCtrlSidebarRows_[(int)best].center().y;
-        float pos = best;
-        if (p.y < cBest && lo < (int)best) {
-            float cLo = cachedCtrlSidebarRows_[lo].center().y;
-            pos = lg::lerpf((float)lo, best, lg::clampf((p.y - cLo) / std::max(1.0f, cBest - cLo), 0.0f, 1.0f));
-        } else if (p.y > cBest && hi > (int)best) {
-            float cHi = cachedCtrlSidebarRows_[hi].center().y;
-            pos = lg::lerpf(best, (float)hi, lg::clampf((p.y - cBest) / std::max(1.0f, cHi - cBest), 0.0f, 1.0f));
-        }
-        sidebarSelPos_.target = pos;
-        sidebarSelected_ = std::clamp((int)std::round(pos), 0, 4);
-    }
-
-    if (ctrlMenuOpen_) {
-        ctrlMenuHovered_ = -1;
-        if (cachedCtrlMenuRect_.contains(p)) {
-            float padM = 5.0f;
-            float rowH = (cachedCtrlMenuRect_.h - padM * 2.0f) / 5.0f;
-            int idx = (int)std::floor((p.y - cachedCtrlMenuRect_.y - padM) / std::max(1.0f, rowH));
-            if (idx >= 0 && idx < 5) ctrlMenuHovered_ = idx;
-        }
-    }
-
-    if (optDragSpec_ >= 0 && optDragSpec_ < 3 && cachedOptStage_.w > 1.0f) {
-        lg::Vec2 np = p - optGrabOff_;
-        float padX = 56.0f, padY = 46.0f;
-        np.x = lg::clampf(np.x, cachedOptStage_.x + padX, cachedOptStage_.right() - padX);
-        np.y = lg::clampf(np.y, cachedOptStage_.y + padY, cachedOptStage_.bottom() - padY);
-        optSpecPos_[optDragSpec_].setTarget(np);
-        optSpecRel_[optDragSpec_].x = (np.x - cachedOptStage_.x) / cachedOptStage_.w;
-        optSpecRel_[optDragSpec_].y = (np.y - cachedOptStage_.y) / cachedOptStage_.h;
-    }
 }
 
-void LiquidGlassDemoApp::handleMouseUp(lg::Vec2 p) {
+void LiquidGlassDemoApp::handleMouseUp(lg::Vec2 p, bool cancelled) {
+    if (sidebarDrag_.held() >= 0) {
+        if (cancelled) sidebarDrag_.cancel();
+        else sidebarDrag_.input({.type=lg::InputEvent::MouseUp, .x=p.x, .y=p.y}, cachedCtrlSidebar_,
+                                sidebarItems_, sidebarCfg_.selection);
+        sidebarSelPos_.target = float(sidebarSelected_);
+        return;
+    }
+    // The release can contain a final movement that never arrived as a move event.
+    if (!cancelled) updateValueDrags(p);
     searchEdit_.handleMouseUp();
     ctrlTextEdit_.handleMouseUp();
     if (searchPressed_) {
@@ -548,8 +556,8 @@ void LiquidGlassDemoApp::handleMouseUp(lg::Vec2 p) {
     }
     if (segDragging_) {
         segDragging_ = false;
-        int snapped = std::clamp((int)std::round(segPos_.target), 0, 3);
-        selectTab(static_cast<DemoTab>(snapped));
+        if (cancelled) segPos_.target = float(activeTab_);
+        else selectTab(static_cast<DemoTab>(std::round(segPos_.target)));
     }
     if (pressedHeroCard_ >= 0) pressedHeroCard_ = -1;
     galleryMorphLinkPressed_ = false;
@@ -557,7 +565,8 @@ void LiquidGlassDemoApp::handleMouseUp(lg::Vec2 p) {
 
     auto releaseSwitch = [&](SwitchState& sw, const lg::Rect& r) {
         if (sw.holding) {
-            if (!sw.dragged && r.inset(-8.0f).contains(p)) sw.on = !sw.on;
+            if (cancelled) sw.on = sw.original;
+            else if (!sw.dragged && r.inset(-8.0f).contains(p)) sw.on = !sw.on;
             sw.holding = false;
             sw.dragged = false;
         }
@@ -576,10 +585,6 @@ void LiquidGlassDemoApp::handleMouseUp(lg::Vec2 p) {
     optFill_.dragging = optRadius_.dragging = optShadow_.dragging = optHdrShine_.dragging = false;
 
     morphCursorDragging_ = false;
-    if (sidebarDragging_) {
-        sidebarDragging_ = false;
-        sidebarSelPos_.target = (float)sidebarSelected_;
-    }
     if (ctrlMenuBtnPressed_) {
         ctrlMenuBtnPressed_ = false;
         if (cachedCtrlMenuBtn_.contains(p)) {
@@ -670,7 +675,7 @@ void LiquidGlassDemoApp::tick(float dt) {
     }
 
     // Single canonical drag liquid-gel wobble (0.72s / 0.38 damping) driven strictly by drag speed.
-    bool anyLensDrag = segDragging_ || sidebarDragging_ || (optDragSpec_ == 2) ||
+    bool anyLensDrag = segDragging_ || sidebarDrag_.held() >= 0 || (optDragSpec_ == 2) ||
                        gallerySpecSwitch_.holding || galleryMotionSwitch_.holding ||
                        galleryDispSlider_.dragging || audioScrub_.dragging ||
                        morphSmoothSlider_.dragging || morphSizeSlider_.dragging ||
@@ -735,7 +740,7 @@ void LiquidGlassDemoApp::tick(float dt) {
     sidebarStylePos_.target = sidebarFloating_ ? 1.0f : 0.0f;
     sidebarStylePos_.step(dt);
     sidebarSelPos_.step(dt);
-    lg::stepLensBubbleSpring(sidebarSelLens_, mouseDown_ && sidebarDragging_, dt);
+    lg::stepLensBubbleSpring(sidebarSelLens_, mouseDown_ && sidebarDrag_.held() >= 0, dt);
     for (auto& sw : ctrlSwitches_) sw.step(dt);
     for (auto& sl : ctrlSliders_) sl.step(dt);
     ctrlSegGlassPos_.target = (float)ctrlSegGlass_;

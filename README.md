@@ -33,6 +33,7 @@ Open `build/GlassStarter.app` on macOS, run `build/GlassStarter` on Linux or lau
 | Action with press, elastic drag and release | `app.button(label, frame, action)` |
 | Custom touch-responsive surface without activation | `app.add<lg::InteractiveGlass>(frame)` |
 | Animated value control | `app.add<lg::Slider>(frame)`, `Switch` or `SegmentedControl` |
+| Sidebar selection with a draggable bubble | [`lg::SidebarSelectionDrag`](CUSTOMIZATION.md#dragging-a-selection) alongside the host's `SidebarLayout` |
 | Static text, images or a passive panel | `app.layer(paint)` |
 
 Use `drawLabel` for custom button content and `effect.content` on an interactive surface. The low-level drawing primitives paint the state you provide. They have no event loop of their own.

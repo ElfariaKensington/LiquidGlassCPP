@@ -39,8 +39,84 @@ struct SidebarLayout {
     int hitTest(Vec2 p, const std::vector<SidebarItem>& items) const {
         if (viewport.h <= 0 || viewport.w <= 0 || !viewport.contains(p)) return -1;
         for (size_t i = 0; i < std::min(items.size(), rows.size()); ++i)
-            if (rows[i].h > 0 && rows[i].contains(p) && sidebarSelectable(items[i])) return int(i);
+            if (rows[i].w > 0 && rows[i].h > 0 && rows[i].contains(p) && sidebarSelectable(items[i])) return int(i);
         return -1;
+    }
+
+    // Only for a captured glide. The bubble stays on the vertical track even
+    // when the pointer leaves the sidebar. Keep ordinary hit tests strict.
+    int dragTarget(float centerY, const std::vector<SidebarItem>& items) const {
+        if (viewport.w <= 0 || viewport.h <= 0) return -1;
+        int nearest = -1;
+        float distance = 0;
+        for (size_t i = 0; i < std::min(items.size(), rows.size()); ++i) {
+            const auto& r = rows[i];
+            float top = std::max(r.y, viewport.y), bottom = std::min(r.bottom(), viewport.bottom());
+            if (items[i].hidden || bottom <= top || r.w <= 0 ||
+                r.right() <= viewport.x || r.x >= viewport.right()) continue;
+            // Bridge spacing and clamp at the ends, but never select through
+            // a disabled row, separator or section heading.
+            float d = std::abs(centerY - clampf(centerY, top, bottom));
+            if (d == 0) return sidebarSelectable(items[i]) ? int(i) : -1;
+            if (sidebarSelectable(items[i]) && (nearest < 0 || d < distance)) {
+                nearest = int(i);
+                distance = d;
+            }
+        }
+        return nearest;
+    }
+};
+
+// Retain one tracker per sidebar. The host owns selection and animation.
+class SidebarSelectionDrag {
+    int held_ = -1, preview_ = -1;
+    float downY_ = 0, grab_ = 0, centerY_ = 0;
+    bool dragging_ = false;
+
+  public:
+    std::function<void(int)> onCommit;
+    int held() const { return held_; }
+    int preview() const { return preview_; }
+    bool dragging() const { return dragging_; }
+    float centerY() const { return centerY_; }
+    void cancel() { held_ = preview_ = -1; dragging_ = false; }
+
+    bool input(const InputEvent& e, const SidebarLayout& layout, const std::vector<SidebarItem>& items,
+               const SidebarSelectionConfig& selection = {}) {
+        using E = InputEvent;
+        Vec2 p{e.x, e.y};
+        if (held_ < 0) {
+            if (e.type != E::MouseDown) return false;
+            held_ = preview_ = layout.hitTest(p, items);
+            if (held_ < 0) return false;
+            downY_ = p.y;
+            centerY_ = layout.rows[held_].center().y;
+            grab_ = downY_ - centerY_;
+            return true;
+        }
+        if (e.type == E::Cancel || e.type == E::FocusLost ||
+            (e.type == E::KeyDown && e.keyCode == KeyCode::Escape) ||
+            size_t(held_) >= std::min(items.size(), layout.rows.size()) || !sidebarSelectable(items[held_]) ||
+            (dragging_ && !selection.enableDragGlide)) {
+            cancel();
+            return true;
+        }
+        if (e.type == E::PointerLeave || e.type == E::MouseDown) return true;
+        if (e.type != E::MouseMove && e.type != E::MouseUp) return false;
+        if (e.type == E::MouseMove && selection.enableDragGlide && std::abs(p.y - downY_) >= 3)
+            dragging_ = true;
+        if (dragging_) {
+            centerY_ = p.y - grab_;
+            preview_ = selection.tracksOutside ? layout.dragTarget(centerY_, items) : layout.hitTest(p, items);
+        } else {
+            preview_ = layout.hitTest(p, items) == held_ ? held_ : -1;
+        }
+        if (e.type == E::MouseUp) {
+            int result = preview_;
+            cancel();
+            if (auto action = onCommit; result >= 0 && action) action(result);
+        }
+        return true;
     }
 };
 
@@ -262,8 +338,8 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
     sidebar_detail::render(item.customOverlay, c, r);
 }
 
-// Keep selection, tracking and animation in the host. Use the same item and
-// widget order for layout, hit testing and drawing.
+// The host supplies the selection and animation, optionally using
+// SidebarSelectionDrag for the preview. Keep layout and drawing order in sync.
 struct SidebarState {
     int selected = -1, pressed = -1, focused = -1;
     float lift = 0;

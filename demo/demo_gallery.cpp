@@ -37,9 +37,7 @@ void LiquidGlassDemoApp::handleGalleryMouseDown(lg::Vec2 p) {
     for (int i = 0; i < 2; ++i) {
         if (cachedGallerySwitches_[i].inset(-6.0f).contains(p)) {
             auto& sw = (i == 0) ? gallerySpecSwitch_ : galleryMotionSwitch_;
-            sw.holding = true;
-            sw.dragged = false;
-            sw.downX = p.x;
+            sw.begin(p.x);
             return;
         }
     }
