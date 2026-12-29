@@ -198,10 +198,7 @@ protected:
     void openOverflow(Rect anchor, bool above) {
         if (contextMenu.items.empty() || !visible(anchor)) return;
         float w = std::min(viewport_.x, std::max(100.f,menuWidth));
-        float height = 10 + contextMenu.items.size() * contextMenu.style.rowHeight.value_or(44.f);
-        Vec2 p{clampf(anchor.right()-w,0,std::max(0.f,viewport_.x-w)),
-               above ? std::max(0.f,anchor.y-height-6) : anchor.bottom()+6};
-        contextMenu.open(p, viewport_.x, viewport_.y, w);
+        contextMenu.presentFrom(anchor,viewport_.x,viewport_.y,w,true,above);
     }
     void paintSurface(const ElementContext& c, DrawList& out, Rect r, bool active,
                       GlassShape shape = {}, std::optional<Vec4> tint = {}) const {

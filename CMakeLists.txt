@@ -44,7 +44,7 @@ if(APPLE)
         "-framework ImageIO"
     )
     if(LG_IOS)
-        target_link_libraries(LiquidGlass PUBLIC "-framework UIKit" "-framework Foundation")
+        target_link_libraries(LiquidGlass PUBLIC "-framework UIKit" "-framework Foundation" "-framework Symbols")
     else()
         target_compile_options(LiquidGlass PRIVATE -mmacosx-version-min=14.0)
         target_link_libraries(LiquidGlass PUBLIC
@@ -82,7 +82,7 @@ endif()
 
 option(LG_BUILD_DEMO "Build the interactive demo for this platform" ON)
 option(LG_BUILD_STARTER "Build the event-driven application example" OFF)
-option(LG_BUILD_IOS_EXAMPLE "Build the iOS control gallery on desktop" ${LG_BUILD_STARTER})
+option(LG_BUILD_IOS_EXAMPLE "Build the iOS control gallery on desktop" OFF)
 
 if(LG_IOS)
     function(lg_ios_application target)
@@ -177,6 +177,10 @@ if(LG_BUILD_TESTS AND LG_IOS)
     add_library(ios_native OBJECT tests/ios_native.mm)
     target_compile_options(ios_native PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     target_link_libraries(ios_native PRIVATE LiquidGlass)
+    if(TARGET GlassPhone)
+        target_sources(GlassPhone PRIVATE $<TARGET_OBJECTS:ios_native>)
+        target_compile_definitions(GlassPhone PRIVATE LG_IOS_NATIVE_CHECK=1)
+    endif()
 elseif(LG_BUILD_TESTS)
     enable_testing()
     foreach(test IN ITEMS control_customization menu_customization tab_customization

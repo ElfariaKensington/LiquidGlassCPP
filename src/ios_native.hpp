@@ -6,6 +6,7 @@
 #import <TargetConditionals.h>
 #if TARGET_OS_IOS && !TARGET_OS_MACCATALYST
 #import <UIKit/UIKit.h>
+#import <Symbols/Symbols.h>
 #include "elements.hpp"
 
 namespace lg::ios::native {
@@ -63,6 +64,46 @@ inline UIAction* invoke(std::function<void()> callback) {
     if (!callback) return nil;
     return [UIAction actionWithHandler:^(UIAction*) { callback(); }];
 }
+// Use the last value reported during tracking. Momentary segments can already
+// be deselected by the time UIKit delivers touch-up. Hardware keyboard and
+// accessibility actions may deliver a value without any touch events.
+template<class Control, class Model, class Read>
+inline void bindValue(Control* control, const Model& model, Read read,
+                      std::function<void(decltype(model.value()))> action={}) {
+    using Value=decltype(model.value());
+    auto editing=model.onEditingChanged;
+    auto changed=model.onChange;
+    auto committed=model.onCommit;
+    if (!editing && !changed && !committed && !action) return;
+    __block bool tracking=false;
+    __block std::optional<Value> pending;
+    auto accept=[committed,action](Value value) {
+        if (committed) committed(value);
+        if (action) action(value);
+    };
+    [control addAction:[UIAction actionWithHandler:^(UIAction*) {
+        pending.reset();
+        tracking=true;
+        if (editing) editing(true);
+    }] forControlEvents:UIControlEventTouchDown];
+    [control addAction:[UIAction actionWithHandler:^(UIAction* event) {
+        auto value=read((Control*)event.sender);
+        bool inTouch=tracking;
+        if (inTouch) pending=value;
+        if (changed) changed(value);
+        if (!inTouch) accept(value);
+    }] forControlEvents:UIControlEventValueChanged];
+    [control addAction:[UIAction actionWithHandler:^(UIAction*) {
+        if (!std::exchange(tracking,false)) return;
+        auto value=std::exchange(pending,std::nullopt);
+        if (value) accept(*value);
+        if (editing) editing(false);
+    }] forControlEvents:UIControlEventTouchUpInside|UIControlEventTouchUpOutside];
+    [control addAction:[UIAction actionWithHandler:^(UIAction*) {
+        pending.reset();
+        if (std::exchange(tracking,false) && editing) editing(false);
+    }] forControlEvents:UIControlEventTouchCancel];
+}
 } // namespace impl
 
 inline UIGlassEffect* glassEffect(const Glass& material = {}) {
@@ -96,6 +137,23 @@ inline UIBackgroundExtensionView* backgroundExtensionView(UIView* content, bool 
     return view;
 }
 
+inline UISymbolContentTransition* symbolContentTransition(SymbolContentTransition mode) {
+    using Mode=SymbolContentTransition;
+    NSSymbolContentTransition* transition=nil;
+    switch (mode) {
+        case Mode::None: return nil;
+        case Mode::Automatic: transition=[NSSymbolAutomaticContentTransition transition]; break;
+        case Mode::Replace: transition=[NSSymbolReplaceContentTransition transition]; break;
+        case Mode::DownUp: transition=[NSSymbolReplaceContentTransition replaceDownUpTransition]; break;
+        case Mode::UpUp: transition=[NSSymbolReplaceContentTransition replaceUpUpTransition]; break;
+        case Mode::OffUp: transition=[NSSymbolReplaceContentTransition replaceOffUpTransition]; break;
+        case Mode::MagicReplace:
+            transition=[NSSymbolReplaceContentTransition magicTransitionWithFallback:
+                        [NSSymbolReplaceContentTransition transition]];
+            break;
+    }
+    return [UISymbolContentTransition transitionWithContentTransition:transition];
+}
 inline UIButtonConfiguration* buttonConfiguration(const ButtonConfiguration& c) {
     using C=ButtonConfiguration;
     UIButtonConfiguration* result;
@@ -127,6 +185,7 @@ inline UIButtonConfiguration* buttonConfiguration(const ButtonConfiguration& c) 
     if (!c.title.empty()) result.title=impl::string(c.title);
     if (!c.subtitle.empty()) result.subtitle=impl::string(c.subtitle);
     result.image=impl::image(c.image);
+    result.symbolContentTransition=symbolContentTransition(c.symbolContentTransition);
     if (c.symbolSize>0 || c.symbolWeight) {
         static constexpr UIImageSymbolWeight weights[]={UIImageSymbolWeightRegular,UIImageSymbolWeightMedium,
                                                         UIImageSymbolWeightSemibold,UIImageSymbolWeightBold};
@@ -167,7 +226,9 @@ inline UIButtonConfiguration* buttonConfiguration(const ButtonConfiguration& c) 
     return result;
 }
 inline UIButton* button(const ButtonConfiguration& config, std::function<void()> onClick = {}) {
-    auto control=[UIButton buttonWithConfiguration:buttonConfiguration(config) primaryAction:impl::invoke(std::move(onClick))];
+    auto control=[UIButton buttonWithConfiguration:buttonConfiguration(config) primaryAction:nil];
+    if (onClick)
+        [control addAction:impl::invoke(std::move(onClick)) forControlEvents:UIControlEventPrimaryActionTriggered];
     control.showsMenuAsPrimaryAction=config.showsMenuAsPrimaryAction;
     if (config.direction==LayoutDirection::RightToLeft)
         control.semanticContentAttribute=UISemanticContentAttributeForceRightToLeft;
@@ -203,10 +264,7 @@ inline UISlider* slider(const Slider& model) {
         result.trackConfiguration=configuration;
     }
     result.value=model.value();
-    if (auto changed=model.onChange)
-        [result addAction:[UIAction actionWithHandler:^(UIAction* action) {
-            changed(((UISlider*)action.sender).value);
-        }] forControlEvents:UIControlEventValueChanged];
+    impl::bindValue(result,model,[](UISlider* control) { return control.value; });
     return result;
 }
 inline UISwitch* toggle(const Switch& model) {
@@ -218,10 +276,7 @@ inline UISwitch* toggle(const Switch& model) {
     result.offImage=impl::image(model.offImage);
     if (model.config.onTrackColor) result.onTintColor=impl::color(*model.config.onTrackColor);
     if (model.config.knobColor) result.thumbTintColor=impl::color(*model.config.knobColor);
-    if (auto changed=model.onChange)
-        [result addAction:[UIAction actionWithHandler:^(UIAction* action) {
-            changed(((UISwitch*)action.sender).isOn);
-        }] forControlEvents:UIControlEventValueChanged];
+    impl::bindValue(result,model,[](UISwitch* control) { return bool(control.isOn); });
     return result;
 }
 inline UISegmentedControl* segmentedControl(const SegmentedControl& model) {
@@ -244,13 +299,10 @@ inline UISegmentedControl* segmentedControl(const SegmentedControl& model) {
     }
     if (!result.isMomentary) result.selectedSegmentIndex=model.value();
     if (model.config.activeColor) result.selectedSegmentTintColor=impl::color(*model.config.activeColor);
-    auto changed=model.onChange;
-    [result addAction:[UIAction actionWithHandler:^(UIAction* action) {
-        auto i=((UISegmentedControl*)action.sender).selectedSegmentIndex;
-        if (i<0 || size_t(i)>=actions.size()) return;
-        if (changed) changed(int(i));
-        if (actions[i]) actions[i]();
-    }] forControlEvents:UIControlEventValueChanged];
+    impl::bindValue(result,model,[](UISegmentedControl* control) { return int(control.selectedSegmentIndex); },
+        [actions=std::move(actions)](int i) {
+            if (i>=0 && size_t(i)<actions.size() && actions[i]) actions[i]();
+        });
     return result;
 }
 // The returned progress object retains a delegate for the supplied hooks.
@@ -281,10 +333,7 @@ inline UIPageControl* pageControl(const PageControl& model) {
         if (model.progress->isRunning() && [result.progress isKindOfClass:UIPageControlTimerProgress.class])
             [(UIPageControlTimerProgress*)result.progress resumeTimer];
     }
-    if (auto changed=model.onChange)
-        [result addAction:[UIAction actionWithHandler:^(UIAction* action) {
-            changed(int(((UIPageControl*)action.sender).currentPage));
-        }] forControlEvents:UIControlEventValueChanged];
+    impl::bindValue(result,model,[](UIPageControl* control) { return int(control.currentPage); });
     return result;
 }
 
@@ -338,11 +387,117 @@ inline UIMenu* menu(const std::vector<ContextMenu::Item>& items, NSString* title
     else flush();
     return [UIMenu menuWithTitle:title image:image identifier:nil options:0 children:children];
 }
-inline UIContextMenuConfiguration* contextMenu(const Menu& model) {
-    auto root=menu(model.items);
-    auto config=[UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil
-        actionProvider:^UIMenu*(NSArray<UIMenuElement*>*) { return root; }];
+inline UIContextMenuConfigurationElementOrder elementOrder(MenuOrder order) {
+    return order==MenuOrder::Fixed ? UIContextMenuConfigurationElementOrderFixed :
+           order==MenuOrder::Priority ? UIContextMenuConfigurationElementOrderPriority :
+                                        UIContextMenuConfigurationElementOrderAutomatic;
+}
+inline UIMenu* menu(const Menu& model) {
+    auto items=model.items;
+    auto prepare=model.prepare;
+    auto validate=model.validate;
+    auto order=model.preferredElementSize;
+    auto lines=model.maximumNumberOfTitleLines;
+    auto title=impl::string(model.title);
+    auto image=impl::image(model.image);
+    NSString* identifier=model.identifier.empty() ? nil : impl::string(model.identifier);
+    UIMenuOptions options=UIMenuOptions(0);
+    if (model.displayInline) options|=UIMenuOptionsDisplayInline;
+    if (model.destructive) options|=UIMenuOptionsDestructive;
+    if (model.displayAsPalette) options|=UIMenuOptionsDisplayAsPalette;
+    if (model.style.selectionMode==Menu::SelectionMode::SelectOne) options|=UIMenuOptionsSingleSelection;
+    if (prepare) prepare(items);
+    if (validate) {
+        auto check=[&](auto& self,auto& rows) -> void {
+            for (auto& row : rows) {
+                if (!row.isSeparator() && !row.isSectionHeader) row.enabled=validate(row);
+                self(self,row.children);
+            }
+        };
+        check(check,items);
+    }
+    auto content=menu(items);
+    auto root=[UIMenu menuWithTitle:title image:image identifier:identifier options:options children:content.children];
+    switch (order) {
+        case MenuElementSize::Automatic: root.preferredElementSize=UIMenuElementSizeAutomatic; break;
+        case MenuElementSize::Small: root.preferredElementSize=UIMenuElementSizeSmall; break;
+        case MenuElementSize::Medium: root.preferredElementSize=UIMenuElementSizeMedium; break;
+        case MenuElementSize::Large: root.preferredElementSize=UIMenuElementSizeLarge; break;
+    }
+    if (lines) {
+        auto prefs=[UIMenuDisplayPreferences new];
+        prefs.maximumNumberOfTitleLines=std::max(1,*lines);
+        root.displayPreferences=prefs;
+    }
+    return root;
+}
+// Copy the C++ state and callbacks, never the address of the source button.
+inline UIButton* button(const Button& model) {
+    using Value=Button::Value;
+    using Behavior=Button::Behavior;
+    auto base=model.baseConfiguration();
+    auto result=button(base);
+    result.frame=impl::frame(model.bounds());
+    result.enabled=model.state().enabled;
+    result.selected=model.state().selected;
+    switch (model.role) {
+        case ButtonRole::Normal: result.role=UIButtonRoleNormal; break;
+        case ButtonRole::Primary: case ButtonRole::Confirm: result.role=UIButtonRolePrimary; break;
+        case ButtonRole::Cancel: case ButtonRole::Close: result.role=UIButtonRoleCancel; break;
+        case ButtonRole::Destructive: result.role=UIButtonRoleDestructive; break;
+    }
+    result.preferredMenuElementOrder=elementOrder(model.menu.preferredMenuElementOrder);
+    if (auto update=model.configurationUpdateHandler) {
+        result.configurationUpdateHandler=^(UIButton* control) {
+            ControlState state{.selected=bool(control.isSelected),.hovered=bool(control.isHovered),
+                               .pressed=bool(control.isHighlighted || control.isHeld),
+                               .focused=bool(control.isFocused),.enabled=bool(control.isEnabled)};
+            auto config=base.updated(state);
+            update(config,state);
+            control.configuration=buttonConfiguration(config);
+            control.showsMenuAsPrimaryAction=config.showsMenuAsPrimaryAction;
+        };
+        [result setNeedsUpdateConfiguration];
+    }
+    auto behavior=model.behavior;
+    auto click=model.config.onClick;
+    auto changed=model.onChange;
+    bool allowsMixed=model.allowsMixedState;
+    __block bool mixed=model.value()==Value::Mixed;
+    if (click || behavior!=Behavior::Momentary)
+        [result addAction:[UIAction actionWithHandler:^(UIAction* event) {
+            UIButton* sender=(UIButton*)event.sender;
+            Value previous=mixed ? Value::Mixed : sender.isSelected ? Value::On : Value::Off;
+            Value next=previous;
+            if (behavior==Behavior::Radio) next=Value::On;
+            else if (behavior==Behavior::Toggle)
+                next=previous==Value::On ? Value::Off :
+                     previous==Value::Off && allowsMixed ? Value::Mixed : Value::On;
+            if (next!=previous) {
+                mixed=next==Value::Mixed;
+                sender.selected=next==Value::On;
+                if (changed) changed(next);
+            }
+            if (click) click();
+        }] forControlEvents:UIControlEventPrimaryActionTriggered];
+    if (!model.menu.items.empty() || model.menu.prepare) result.menu=menu(model.menu);
+    return result;
+}
+inline UIContextMenuConfiguration* contextMenu(const Menu& model,UIContextMenuContentPreviewProvider preview=nil) {
+    NSString* identifier=model.identifier.empty() ? nil : impl::string(model.identifier);
+    // Keep an independent provider so prepare/validate see current data on
+    // every presentation. Nothing retains the calling C++ control.
+    auto snapshot=model;
+    auto config=[UIContextMenuConfiguration configurationWithIdentifier:identifier previewProvider:preview
+        actionProvider:^UIMenu*(NSArray<UIMenuElement*>*) { return menu(snapshot); }];
     config.allowsTypeSelect=model.style.allowsTypeSelect;
+    config.preferredMenuElementOrder=elementOrder(model.preferredMenuElementOrder);
+    if (model.badgeCount) config.badgeCount=*model.badgeCount;
+    if (!model.secondaryItemIdentifiers.empty()) {
+        NSMutableSet<id<NSCopying>>* ids=[NSMutableSet set];
+        for (auto& id : model.secondaryItemIdentifiers) [ids addObject:impl::string(id)];
+        config.secondaryItemIdentifiers=ids;
+    }
     return config;
 }
 inline UIBarButtonItemBadge* badge(const Badge& source) {
@@ -653,7 +808,9 @@ inline void configure(UISheetPresentationController* controller, const Sheet& mo
     NSMutableArray<UISheetPresentationControllerDetent*>* detents=[NSMutableArray array];
     NSString* selected=nil;
     NSString* undimmed=nil;
-    for (auto& source : model.detents()) {
+    auto host=controller.containerView ?: controller.presentingViewController.viewIfLoaded;
+    float height=host ? float(CGRectGetHeight(host.bounds)-host.safeAreaInsets.top-host.safeAreaInsets.bottom) : 0;
+    for (auto& source : model.orderedDetents(height)) {
         auto value=detent(source,model.safeArea);
         if (source.identifier==id) selected=value.identifier;
         if (source.identifier==model.largestUndimmedDetentIdentifier) undimmed=value.identifier;

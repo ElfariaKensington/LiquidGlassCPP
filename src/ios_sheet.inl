@@ -1,6 +1,7 @@
 // Included by elements.hpp. A sheet's frame is its presentation area. The
 // visible surface and grabber move inside it. All input is in window points.
 #pragma once
+#include <limits>
 namespace lg::ios {
 
 enum class PresentationStyle { Sheet, Popover, FullScreenCover };
@@ -221,6 +222,7 @@ public:
             if (d.identifier.empty() || !d.resolver || !ids.emplace(d.identifier,true).second) return false;
         float from=displayedHeight();
         detents_=std::move(values);
+        if (selected_ && !ids.contains(*selected_)) selected_.reset();
         endTracking(false);
         animateHeight(from,animated && presented_);
         return true;
@@ -234,7 +236,31 @@ public:
         std::stable_sort(result.begin(),result.end(),[](auto& a,auto& b){ return a.height<b.height; });
         return result;
     }
-    std::string selectedDetentIdentifier() const { return active().identifier; }
+    // UIKit needs all detents, including the ones inactive in compact height.
+    // Order against the regular height so that switching traits can re-enable
+    // medium without replacing the controller's detents. Resolve each only once.
+    std::vector<Detent> orderedDetents(float maxDetentValue=0) const {
+        float limit=maxDetentValue>0 ? maxDetentValue : maximum();
+        Detent::Context context{limit,false,safeArea};
+        std::vector<std::pair<float,size_t>> order;
+        for (size_t i=0;i<detents_.size();++i) {
+            const auto& d=detents_[i];
+            float height=limit>0 ? d.resolvedValue(context).value_or(limit) : 0;
+            // Without a viewport preserve the caller's custom order. A large
+            // system detent always goes last, including ties at the maximum.
+            if (d.identifier=="large") height=std::numeric_limits<float>::max();
+            order.emplace_back(height,i);
+        }
+        std::sort(order.begin(),order.end());
+        std::vector<Detent> result;
+        result.reserve(order.size());
+        for (auto entry : order) result.push_back(detents_[entry.second]);
+        return result;
+    }
+    std::string selectedDetentIdentifier() const {
+        if (!internal::visible(area())) return selected_.value_or("");
+        return active().identifier;
+    }
     bool setSelectedDetentIdentifier(const std::string& id, bool animated = false) {
         if (!internal::visible(area())) {
             for (auto& d : detents_) if (d.identifier==id) { selected_=id; return true; }

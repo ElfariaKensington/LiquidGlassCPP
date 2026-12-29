@@ -3,12 +3,26 @@
 #pragma once
 namespace lg::ios {
 
+enum class MenuOrder { Automatic, Priority, Fixed };
+enum class MenuElementSize { Automatic, Small, Medium, Large };
+
 class Menu : public ContextMenu {
 public:
     // The frame is the trigger, not the presented panel. Standalone menus
     // are inert until presented, then own keyboard and outside-click routing.
     Rect frame{};
     float preferredWidth=264;
+    MenuOrder preferredMenuElementOrder=MenuOrder::Automatic;
+    MenuElementSize preferredElementSize=MenuElementSize::Automatic;
+    std::string identifier, title, image;
+    std::vector<std::string> secondaryItemIdentifiers;
+    std::optional<int> badgeCount, maximumNumberOfTitleLines;
+    bool displayInline=false, destructive=false, displayAsPalette=false;
+    bool presentFrom(Rect trigger,float vpW,float vpH,float width,bool trailing=false,
+                     bool preferAbove=false,float gap=6) {
+        return openAttached(trigger,vpW,vpH,width,trailing,preferAbove,
+                            preferredMenuElementOrder==MenuOrder::Priority,gap);
+    }
     bool isModal() const { return isOpen(); }
     ControlState state() const { return {.enabled=isOpen()}; }
     using ContextMenu::input;
@@ -19,9 +33,9 @@ public:
     }
     void present(const ElementContext& c, bool popover=false) {
         auto width=std::min(c.vpW, std::max(1.f,preferredWidth));
-        if (width<=0 || c.vpH<=0 || items.empty()) return;
+        if (width<=0 || c.vpH<=0 || (items.empty() && !prepare)) return;
         if (popover) openPopover({frame.center().x,frame.bottom()},c.vpW,c.vpH,width);
-        else openPullDown({frame.x,frame.bottom()},c.vpW,c.vpH,width);
+        else presentFrom(frame,c.vpW,c.vpH,width,false,false,0);
     }
     Menu() {
         style.allowsTypeSelect = true;
@@ -33,6 +47,9 @@ public:
         glassStyle.cornerRadius = 24;
     }
 };
+
+enum class ButtonRole { Normal, Primary, Cancel, Destructive, Confirm, Close };
+enum class SymbolContentTransition { None, Automatic, Replace, DownUp, UpUp, OffUp, MagicReplace };
 
 struct ButtonConfiguration {
     enum class Size { Mini, Small, Medium, Large, ExtraLarge };
@@ -60,6 +77,7 @@ struct ButtonConfiguration {
     float imagePadding = 6, titlePadding = 2, imageReservation = 0;
     float symbolSize = 0, cornerRadius = 12, fontScale = 1;
     std::optional<FontWeight> symbolWeight;
+    SymbolContentTransition symbolContentTransition = SymbolContentTransition::None;
     std::optional<Insets> contentInsets;
     std::optional<Vec4> baseForegroundColor, baseBackgroundColor;
     LineBreakMode titleLineBreakMode = LineBreakMode::TruncateTail;
@@ -157,8 +175,24 @@ class Button : public GlassButton {
     mutable Vec2 viewport_{};
     bool hasMenu() const { return !menu.items.empty() || menu.prepare; }
     bool primaryMenu() const { return configuration.showsMenuAsPrimaryAction && hasMenu(); }
-    float phase_ = 0;
+    float phase_ = 0, symbolPhase_ = 1;
+    std::string symbol_, previousSymbol_;
     bool reduced_ = false;
+    void stepSymbol(const ButtonConfiguration& cfg,float seconds) {
+        auto mode=cfg.symbolContentTransition;
+        if (mode==SymbolContentTransition::None || reduced_ || cfg.drawImage || cfg.showsActivityIndicator) {
+            symbol_=cfg.image;
+            symbolPhase_=1;
+            previousSymbol_.clear();
+            return;
+        }
+        if (symbol_!=cfg.image) {
+            previousSymbol_=std::exchange(symbol_,cfg.image);
+            symbolPhase_=previousSymbol_.empty() || symbol_.empty() ? 1.f : 0.f;
+        }
+        symbolPhase_=std::min(1.f,symbolPhase_+std::max(0.f,seconds)/.26f);
+        if (symbolPhase_>=1) previousSymbol_.clear();
+    }
     void label(const ButtonConfiguration& cfg, const ElementContext& c, DrawList& out, Rect r,
                ControlState state, Renderer* renderer) const {
         using A = ButtonConfiguration::TitleAlignment;
@@ -228,8 +262,24 @@ class Button : public GlassButton {
                 progress.drawTrack = [](const auto&, auto&, Rect, ControlState) {};
                 progress.draw(c, out);
             } else if (cfg.drawImage) cfg.drawImage(c, out, imageBox, state);
-            else putTextCmd(c, out, cfg.image, icon.x, icon.y, symbol, cfg.symbolWeight.value_or(title.weight),
-                            color(cfg.imageColorTransformer), 1, tier, internal::clip(r));
+            else {
+                auto ink=color(cfg.imageColorTransformer);
+                auto paint=[&](const std::string& name,float scale,float opacity) {
+                    if (opacity<=.001f || name.empty()) return;
+                    putTextCmd(c,out,name,icon.x,icon.y,symbol*scale,cfg.symbolWeight.value_or(title.weight),
+                               internal::opacity(ink,opacity),1,tier,internal::clip(r));
+                };
+                using Mode=SymbolContentTransition;
+                auto mode=cfg.symbolContentTransition;
+                if (cfg.image==symbol_ && symbolPhase_<1 && mode!=Mode::None && !c.reducedMotion) {
+                    float t=symbolPhase_*symbolPhase_*(3-2*symbolPhase_);
+                    // The portable backend draws a whole symbol. UIKit can
+                    // additionally match shared layers for Magic Replace.
+                    if (mode!=Mode::OffUp)
+                        paint(previousSymbol_,mode==Mode::UpUp?1+t*.28f:1-t*.43f,1-t);
+                    paint(symbol_,.57f+.43f*t,t);
+                } else paint(cfg.image,1,1);
+            }
         }
         auto alignment = cfg.titleAlignment;
         if (alignment == A::Automatic) alignment = hasImage && !vertical ? A::Leading : A::Center;
@@ -253,6 +303,7 @@ class Button : public GlassButton {
 public:
     using Configuration = ButtonConfiguration;
     Configuration configuration;
+    ButtonRole role = ButtonRole::Normal;
     std::function<void(Configuration&, ControlState)> configurationUpdateHandler;
     Menu menu;
     float menuWidth = 248;
@@ -270,12 +321,7 @@ public:
         if (!state().enabled || !hasMenu() || !internal::visible(r) || viewport_.x<=0 || viewport_.y<=0)
             return false;
         float width=std::min(viewport_.x,std::max(1.f,menuWidth));
-        float height=10+menu.items.size()*menu.style.rowHeight.value_or(44.f);
-        bool above=viewport_.y-r.bottom() < height+6 && r.y > viewport_.y-r.bottom();
-        float x=configuration.direction==LayoutDirection::RightToLeft ? r.right()-width : r.x;
-        menu.open({clampf(x,0,viewport_.x-width),above?std::max(0.f,r.y-height-6):r.bottom()+6},
-                  viewport_.x,viewport_.y,width);
-        return true;
+        return menu.presentFrom(r,viewport_.x,viewport_.y,width,configuration.direction==LayoutDirection::RightToLeft);
     }
     void blur() { GlassButton::blur(); menu.closeImmediately(); }
     void setEnabled(bool value) {
@@ -300,11 +346,24 @@ public:
         if (e.type==InputEvent::ContextMenu && bounds().contains({e.x,e.y})) return showMenu();
         return routePress(e,[this] { return performClick(); });
     }
-    Configuration updatedConfiguration() const {
-        auto cfg = configuration.updated(state());
+    Configuration baseConfiguration() const {
+        auto cfg = configuration;
         if (cfg.title.empty()) cfg.title=config.label;
         if (cfg.image.empty()) cfg.image=config.icon;
+        if (cfg.title.empty() && cfg.image.empty() && !cfg.attributedTitle && !cfg.drawImage) {
+            if (role==ButtonRole::Close) cfg.image="sf:xmark";
+            else if (role==ButtonRole::Confirm) cfg.image="sf:checkmark";
+        }
         if (!cfg.baseForegroundColor && config.labelColor) cfg.baseForegroundColor=config.labelColor;
+        return cfg;
+    }
+    Configuration updatedConfiguration() const {
+        auto cfg = baseConfiguration().updated(state());
+        if (role==ButtonRole::Destructive) {
+            if (cfg.prominent && !cfg.baseBackgroundColor && !cfg.material.tintColor)
+                cfg.baseBackgroundColor=Vec4::hex(0xd62721);
+            if (!cfg.prominent && !cfg.baseForegroundColor) cfg.baseForegroundColor=Vec4::hex(0xd62721);
+        }
         if (configurationUpdateHandler) configurationUpdateHandler(cfg, state());
         return cfg;
     }
@@ -314,10 +373,13 @@ public:
             phase_ = std::fmod(phase_ + std::max(0.f,seconds), 1.f);
         if (menu.needsAnimation()) menu.tick(seconds);
         stepPress(seconds,reducedMotion,continuous && !primaryMenu());
+        if (configurationUpdateHandler || configuration.symbolContentTransition!=SymbolContentTransition::None ||
+            !symbol_.empty()) stepSymbol(updatedConfiguration(),seconds);
     }
     bool needsAnimation() const {
         if (menu.needsAnimation() || needsPressAnimation(continuous && !primaryMenu())) return true;
         if (reduced_) return false;
+        if (symbolPhase_<1) return true;
         return configurationUpdateHandler ? updatedConfiguration().showsActivityIndicator :
                                             configuration.showsActivityIndicator;
     }

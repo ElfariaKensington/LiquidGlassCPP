@@ -558,10 +558,16 @@ public:
 };
 } // namespace horizons
 
+#if defined(LG_IOS_NATIVE_CHECK)
+namespace lg::ios { void runChecksOnActivation(); }
+#endif
+
 int main(int argc,char** argv) {
     horizons::Gallery app;
 #if !defined(__APPLE__) || !TARGET_OS_IOS
     if (argc==3 && std::string(argv[1])=="--capture") return app.capture(argv[2]);
+#elif defined(LG_IOS_NATIVE_CHECK)
+    if (argc==2 && std::string(argv[1])=="--native-check") lg::ios::runChecksOnActivation();
 #endif
     return lg::runPlatformApp(app);
 }

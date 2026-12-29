@@ -142,6 +142,34 @@ static void buttons() {
     assert(source.prominent && primary.configuration.prominent && !plain.configuration.prominent);
     assert(plain.configuration.material==style.material && plain.configuration.title=="Read");
     assert(plain.performClick() && activated==1);
+    plain.config.icon="sf:heart";
+    plain.setSelected(true);
+    assert(plain.baseConfiguration().image=="sf:heart" && !plain.baseConfiguration().prominent);
+    assert(plain.updatedConfiguration().prominent && plain.configuration.image.empty());
+    ios::Button rotating;
+    rotating.frame={10,10,52,52};
+    rotating.role=ios::ButtonRole::Close;
+    rotating.configuration.symbolContentTransition=ios::SymbolContentTransition::DownUp;
+    rotating.tick(.016f);
+    assert(rotating.updatedConfiguration().image=="sf:xmark" && !rotating.needsAnimation());
+    rotating.role=ios::ButtonRole::Confirm;
+    rotating.tick(.13f);
+    out.clear();
+    rotating.draw(c,out);
+    assert(rotating.needsAnimation() && out.texts.size()==2);
+    assert(out.texts[0].text=="sf:xmark" && out.texts[1].text=="sf:checkmark");
+    assert(out.texts[0].color.w>0 && out.texts[0].color.w<1);
+    rotating.tick(.14f);
+    out.clear();
+    rotating.draw(c,out);
+    assert(!rotating.needsAnimation() && out.texts.size()==1 && out.texts[0].text=="sf:checkmark");
+    rotating.configuration.image="sf:heart";
+    rotating.tick(.016f,true);
+    assert(!rotating.needsAnimation());
+    rotating.role=ios::ButtonRole::Destructive;
+    assert(rotating.updatedConfiguration().baseForegroundColor.has_value());
+    rotating.configuration.prominent=true;
+    assert(rotating.updatedConfiguration().baseBackgroundColor.has_value());
     bool busy=true;
     primary.configurationUpdateHandler=[&](auto& cfg,auto) { cfg.showsActivityIndicator=busy; };
     primary.tick(.03f);
@@ -223,6 +251,22 @@ static void primaryMenu() {
     assert(button.input(pointer(E::ContextMenu,44,104)) && button.isModal());
     button.setEnabled(false);
     assert(!button.isModal() && !button.showMenu());
+    button.setEnabled(true);
+    button.frame.y=650;
+    button.menu.items.front().height=62;
+    button.menu.addItem("Skip",2).hidden=true;
+    button.menu.addItem("Last",3);
+    button.menu.preferredMenuElementOrder=ios::MenuOrder::Priority;
+    assert(button.showMenu());
+    assert(button.menu.presentedItemCount()==2 && button.menu.presentedItem(0)->id==3);
+    assert(button.menu.bounds().bottom()==644 && button.menu.presentedItemRect(1).h==62);
+    assert(button.menu.items.front().label=="Select");
+    button.menu.closeImmediately();
+    button.menu.preferredMenuElementOrder=ios::MenuOrder::Fixed;
+    assert(button.showMenu() && button.menu.presentedItem(0)->label=="Select");
+    button.menu.closeImmediately();
+    button.menu.prepare=[](auto& rows) { rows.clear(); };
+    assert(!button.showMenu() && !button.isModal());
 }
 
 static void values() {

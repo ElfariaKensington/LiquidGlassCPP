@@ -14,6 +14,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
                 .linkedFramework("UIKit", .when(platforms: [.iOS])),
+                .linkedFramework("Symbols", .when(platforms: [.iOS])),
                 .linkedFramework("Foundation"), .linkedFramework("CoreGraphics"),
                 .linkedFramework("Metal"), .linkedFramework("QuartzCore"),
                 .linkedFramework("CoreText"), .linkedFramework("ImageIO"), .linkedFramework("UniformTypeIdentifiers")

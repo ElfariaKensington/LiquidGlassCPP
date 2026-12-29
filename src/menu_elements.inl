@@ -277,6 +277,44 @@ class ContextMenu {
     }
 
   public:
+    // Measure the validated rows before choosing an edge. A priority menu
+    // above its trigger puts the first command next to the press. The order
+    // change belongs to this snapshot, never to the persistent model.
+    bool openAttached(Rect trigger, float vpW, float vpH, float width, bool trailing=false,
+                      bool preferAbove=false, bool priority=false, float gap=6) {
+        float x=trailing ? trigger.right()-width : trigger.x;
+        if (!begin({x,trigger.bottom()+gap},items,vpW,vpH,false,width)) return false;
+        auto& root=panels_.front();
+        auto& r=root.frame;
+        float top=std::max(0.f,trigger.y-gap), bottom=std::max(0.f,vpH-trigger.bottom()-gap);
+        bool above=preferAbove ? (top>=r.h || top>bottom) : (bottom<r.h && top>bottom);
+        if (above && priority) {
+            auto& rows=root.items;
+            std::reverse(rows.begin(),rows.end());
+            // Keep each heading in front of the commands it describes.
+            auto first=rows.begin();
+            for (auto it=rows.begin();it!=rows.end();++it) {
+                if (it->isSeparator()) first=it+1;
+                else if (it->isSectionHeader) {
+                    std::rotate(first,it,it+1);
+                    first=it+1;
+                }
+            }
+            root.checked=-1;
+            for (size_t i=0;i<rows.size();++i)
+                if (rows[i].checked || rows[i].mixed || !rows[i].offSymbol.empty()) root.checked=int(i);
+            layout(root);
+        }
+        // In extremely short windows allow overlap instead of making every
+        // row unreachable. Normal layouts keep the gap between button and menu.
+        float room=above ? top : bottom;
+        r.h=std::min(r.h,std::max(std::min(vpH,54.f),room));
+        r.y=clampf(above ? top-r.h : trigger.bottom()+gap,0,vpH-r.h);
+        if (above && priority) root.scroll=std::max(0.f,contentHeight(root)-r.h);
+        didShow();
+        return true;
+    }
+
     // Preserve the button attachment even when a long list needs scrolling.
     void openPullDown(Vec2 anchor, std::vector<Item> items, float vpW, float vpH, float width) {
         if (!begin(anchor, std::move(items), vpW, vpH, false, width)) return;

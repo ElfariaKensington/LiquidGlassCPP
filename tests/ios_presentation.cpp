@@ -17,6 +17,15 @@ static void tap(auto& control,Rect r) {
 static void sheetGeometry() {
     using D=ios::PresentationDetent;
     ios::Sheet sheet;
+    assert(sheet.setDetents({D::large(),D::medium(),D::height(160,"peek")}));
+    assert(sheet.setSelectedDetentIdentifier("peek"));
+    assert(sheet.selectedDetentIdentifier()=="peek");
+    auto order=sheet.orderedDetents(780);
+    assert(order.size()==3 && order[0].identifier=="peek" && order[1].identifier=="medium" &&
+           order[2].identifier=="large");
+    assert(sheet.detents()[0].identifier=="large");
+    assert(sheet.setDetents({D::large(),D::medium()}));
+    assert(sheet.selectedDetentIdentifier().empty() && sheet.orderedDetents().front().identifier=="medium");
     sheet.frame={0,0,390,844};
     sheet.safeArea={54,0,34,0};
     float customHeight=400;
@@ -26,6 +35,9 @@ static void sheetGeometry() {
     assert(sheet.present(false));
     assert(!sheet.present(false) && sheet.isOpen() && sheet.isModal());
     assert(sheet.selectedDetentIdentifier()=="small");
+    order=sheet.orderedDetents();
+    assert(order.size()==5 && order[0].identifier=="small" && order[1].identifier=="medium" &&
+           order[2].identifier=="custom" && order[3].identifier=="wide" && order[4].identifier=="large");
     assert(sheet.bounds()==Rect(10,620,370,180));
     sheet.largestUndimmedDetentIdentifier="small";
     assert(sheet.allowsBackgroundInteraction() && !sheet.contains({30,72}));
