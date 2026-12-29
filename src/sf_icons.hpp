@@ -257,6 +257,42 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
                          sdSeg(x,y,-.34f,-.14f,.06f,-.14f,.05f),
                          sdSeg(x,y,-.14f,-.34f,-.14f,.06f,.05f)});
     }
+    if (name == "globe.americas" || name == "globe.americas.fill") {
+        float disk=sdCircle(x,y,0,0,.76f);
+        // An original simplified coastline, clipped to the globe's horizon.
+        float coast=std::min({sdSeg(x,y,-.55f,-.58f,-.24f,-.27f,.25f),
+                              sdSeg(x,y,-.36f,-.61f,.06f,-.53f,.19f),
+                              sdSeg(x,y,-.19f,-.26f,-.08f,-.06f,.11f),
+                              sdSeg(x,y,-.1f,-.04f,.09f,.08f,.062f),
+                              sdSeg(x,y,.10f,.15f,.31f,.23f,.16f),
+                              sdSeg(x,y,.28f,.27f,.12f,.52f,.095f),
+                              sdSeg(x,y,.12f,.5f,.14f,.63f,.056f),
+                              sdCircle(x,y,.37f,-.65f,.14f)});
+        return name=="globe.americas.fill" ? std::max(disk,-coast) :
+               std::min(std::fabs(disk)-.065f,std::max(disk,coast));
+    }
+    if (name == "map") {
+        if (x<0) y=-y;
+        return std::min({sdSeg(std::fabs(x),y,.26f,-.665f,.26f,.445f,.059f),
+                         sdSeg(std::fabs(x),y,.77f,-.445f,.77f,.665f,.064f),
+                         sdSeg(std::fabs(x),y,.26f,-.665f,.77f,-.445f,.061f),
+                         sdSeg(std::fabs(x),y,.26f,.445f,.77f,.665f,.061f),
+                         sdSeg(std::fabs(x),y,0,-.555f,.26f,-.665f,.058f),
+                         sdSeg(std::fabs(x),y,0,.555f,.26f,.445f,.058f)});
+    }
+    if (name == "mappin.circle.fill") {
+        float pin=std::min(sdCircle(x,y,0,-.22f,.211f),sdSeg(x,y,0,.1f,0,.43f,.064f));
+        return std::max(sdCircle(x,y,0,0,.76f),-pin);
+    }
+    if (name == "list.bullet") {
+        float row=std::fabs(y)>.22f ? std::fabs(y)-.45f : y;
+        return std::min(sdCircle(x,row,-.65f,0,.10f),sdSeg(x,row,-.28f,0,.72f,0,.073f));
+    }
+    if (name == "bookmark" || name == "bookmark.fill") {
+        float page=sdBox(x,y,0,0,.51f,.72f,.09f);
+        float join=std::max(page,.82f*(y-.352f-.70f*std::fabs(x)));
+        return name=="bookmark.fill" ? join : std::fabs(join)-.071f;
+    }
     if (name == "globe") {
         float outer=std::fabs(sdCircle(x,y,0,0,.74f))-.055f;
         float longitude=std::fabs(sdCircle(x*2,y,0,0,.74f))-.069f;
@@ -276,6 +312,8 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float l3    = sdSeg(x, y, -0.58f,  0.26f, -0.42f,  0.26f, stroke * 0.65f);
         return std::min({frame, div, l1, l2, l3});
     }
+    if (name == "sun.min")
+        return .84f*evalSymbolSDF("sun.max",x/.84f,y/.84f);
     if (name == "sun.max.fill" || name == "sun.max") {
         float core = (name == "sun.max.fill")
             ? sdCircle(x, y, 0.0f, 0.0f, 0.36f)
@@ -324,6 +362,18 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         float t2 = sdTri(x, y, -0.12f, 0.78f, 0.48f, -0.06f, -0.10f, -0.06f);
         float shape = std::min(t1, t2);
         return (name == "bolt") ? (std::fabs(shape) - stroke * 0.85f) : shape;
+    }
+    if (name == "heart") {
+        // Sample one symmetric cubic lobe from the notch to the bottom tip.
+        float u=std::fabs(x), px=0, py=-.35f, d=2;
+        for (int i=1;i<=20;++i) {
+            float t=i/20.f, s=1-t;
+            float qx=3*s*t*(s*.50f+t*1.21f);
+            float qy=-.35f*s*s*s+3*s*t*(-.99f*s-.17f*t)+.68f*t*t*t;
+            d=std::min(d,sdSeg(u,y,px,py,qx,qy,.074f));
+            px=qx; py=qy;
+        }
+        return d;
     }
     if (name == "heart.fill") {
         float ax = std::fabs(x);
@@ -530,6 +580,14 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
     if (name == "ellipsis") {
         return std::min({sdCircle(x,y,-.48f,0,.105f), sdCircle(x,y,0,0,.105f),
                          sdCircle(x,y,.48f,0,.105f)});
+    }
+    if (name == "arrow.right") return evalSymbolSDF("arrow.down",y,x);
+    if (name == "arrow.right.circle") return evalSymbolSDF("arrow.down.circle",y,x);
+    if (name == "arrow.down.right.and.arrow.up.left") {
+        if (x+y>0) { x=-x; y=-y; }
+        return std::min({sdSeg(x,y,-.67f,-.67f,-.16f,-.16f,.079f),
+                         sdSeg(x,y,-.60f,-.16f,-.16f,-.16f,.079f),
+                         sdSeg(x,y,-.16f,-.60f,-.16f,-.16f,.079f)});
     }
     if (name == "arrow.down") {
         return std::min({sdSeg(x,y,0,-.68f,0,.68f,stroke),

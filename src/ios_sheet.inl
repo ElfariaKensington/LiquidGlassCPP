@@ -259,7 +259,8 @@ public:
     bool isRendered() const { return presented_ || reveal_.running(); }
     bool isModal() const { return presented_ && state_.enabled && !allowsBackgroundInteraction(); }
     ControlState state() const { return state_; }
-    void focus() { state_.focused=presented_ && state_.enabled; }
+    bool canBecomeFocused() const { return presented_ && state_.enabled; }
+    void focus() { state_.focused=canBecomeFocused(); }
     void blur() { state_.focused=false; endTracking(true); }
     void setEnabled(bool enabled) { state_.enabled=enabled; if (!enabled) blur(); }
     bool present(bool animated = true) {
@@ -417,8 +418,16 @@ public:
         detail::PaintRange mark(out);
         const auto surfaces=out.glassOverlay.size();
         if (background) background(c,out,r,state_);
-        else glassEffect(c,out,r,active().material,GlassShape::rect(fullCover() ? 0 : preferredCornerRadius),
-                         {},state_,true,glassStyle);
+        else {
+            auto surface=active().material;
+            auto style=glassStyle;
+            // Keep text readable when an anchored popover crosses a bright backdrop.
+            if (effectiveStyle()==PresentationStyle::Popover && surface.style==Glass::Style::Regular &&
+                !surface.tintColor && !style.fillColor)
+                style.fillColor=c.darkMode ? Vec4::hex(0x1d1d23,.64f) : Vec4::hex(0xf9f9ff,.55f);
+            glassEffect(c,out,r,surface,GlassShape::rect(fullCover() ? 0 : preferredCornerRadius),
+                        {},state_,true,style);
+        }
         auto grab=grabberRect();
         if (internal::visible(grab)) {
             float w=std::min(36.f,grab.w*.35f);

@@ -260,7 +260,9 @@ static void preferenceSymbols() {
         "arrow.uturn.backward","speaker.slash.fill","speaker.wave.2.fill","link","doc.on.doc",
         "printer","return","chevron.backward","ellipsis","laptopcomputer","square.stack.fill",
         "square.stack","star.fill","rectangle.stack","photo","arrow.down","eye.slash.fill",
-        "exclamationmark.shield.fill","exclamationmark.triangle.fill","shield.slash.fill"};
+        "exclamationmark.shield.fill","exclamationmark.triangle.fill","shield.slash.fill",
+        "heart","globe.americas","globe.americas.fill","map","mappin.circle.fill","arrow.right",
+        "arrow.right.circle","arrow.down.right.and.arrow.up.left","bookmark","bookmark.fill","sun.min","list.bullet"};
     for (auto symbol : symbols) {
         sficons::rasterizeSymbol(symbol,19,2,alpha,w,h);
         assert(alpha!=generic && *std::max_element(alpha.begin(),alpha.end())>180);

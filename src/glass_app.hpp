@@ -128,7 +128,9 @@ private:
             return r.contains(p);
         }
         bool focusable() const override {
-            return requires(T& t) { t.focus(); t.blur(); } && item.state().enabled;
+            if constexpr (!requires(T& t) { t.focus(); t.blur(); }) return false;
+            if constexpr (requires { item.canBecomeFocused(); }) return item.canBecomeFocused();
+            return item.state().enabled;
         }
         void focus(bool on) override {
             if constexpr (requires { item.focus(); item.blur(); }) {
@@ -314,7 +316,12 @@ private:
             if (capture_ && capture_ != p) cancel(E::signal(E::Cancel));
             if (e.type == E::MouseMove || e.type == E::MouseDown || e.type == E::MouseUp)
                 ctx_.mouse = {e.x, e.y};
-            if (e.type == E::MouseDown) { ctx_.pointerDown = true; capture_ = p; }
+            if (e.type == E::KeyDown) ctx_.showButtonFocusRings = true;
+            if (e.type == E::MouseDown) {
+                ctx_.showButtonFocusRings = false;
+                ctx_.pointerDown = true;
+                capture_ = p;
+            }
             if (e.type == E::MouseUp || e.type == E::Cancel ||
                 (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) {
                 ctx_.pointerDown = false;

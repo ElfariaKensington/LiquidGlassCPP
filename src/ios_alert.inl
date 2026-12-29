@@ -18,10 +18,11 @@ class Alert : public lg::AlertPresenter {
         GlassStyleOverride style;
         style.fillColor=fill;
         detail::PaintRange mark(out);
+        s.focused &= c.showButtonFocusRings;
         glassEffect(c,out,r,Glass::regular().interactive(),GlassShape::capsule(),{},s,true,style);
         putTextCmd(c,out,item.title,r.center().x,r.center().y,17,
                    prominent?FontWeight::Semibold:FontWeight::Medium,ink,1,2,internal::clip(r.inset(6,0)));
-        mark.apply(out,s.enabled?1.f:.42f,r);
+        mark.apply(out,s.enabled?1.f:.42f,std::nullopt);
     }
 
 public:

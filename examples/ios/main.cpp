@@ -28,6 +28,8 @@ class Gallery final : public GlassApp {
     ios::NavigationBar& nav = add<ios::NavigationBar>();
     ios::TabBar& tabs = add<ios::TabBar>();
     ios::Sheet& sheet = add<ios::Sheet>();
+    ios::Popover& palette = add<ios::Popover>();
+    ios::Alert& resetAlert = add<ios::Alert>();
 
     // Drive the same actions for touch and accessibility. Present only the
     // topmost modal's content, and keep IDs stable through geometry changes.
@@ -47,6 +49,19 @@ class Gallery final : public GlassApp {
             }
         };
         const auto& spot=places[place];
+        if (resetAlert.isModal()) {
+            nodes.push_back({.identifier="confirm",.role="header",.label="Reset adjustments?",
+                             .frame=resetAlert.bounds()});
+            button("reset","Reset",resetAlert.actionFrame(1),[this,tap]{ tap(resetAlert.actionFrame(1)); });
+            button("cancel","Cancel",resetAlert.actionFrame(2),[this,tap]{ tap(resetAlert.actionFrame(2)); });
+            return nodes;
+        }
+        if (palette.isModal()) {
+            nodes.push_back({.identifier="colors",.role="header",.label=std::string(spot.name)+" colors",
+                             .frame=palette.bounds()});
+            button("close","Dismiss colors",palette.bounds(),[this]{ palette.dismiss(); invalidate(palette); });
+            return nodes;
+        }
         if (sheet.isModal()) {
             auto box=sheet.contentRect();
             nodes.push_back({.identifier="location",.role="header",.label=spot.name,
@@ -166,6 +181,30 @@ class Gallery final : public GlassApp {
         sheet.present();
         invalidate(sheet);
     }
+    void showPalette() {
+        auto plan=nav.layout();
+        if (auto slot=plan.find("menu")) palette.sourceView=slot->frame;
+        else palette.sourceView=plan.more;
+        palette.present();
+        invalidate(palette);
+    }
+    void resetAdjustments() {
+        AlertOptions options;
+        options.headline="Reset adjustments?";
+        options.informativeText="Restore the original colors, brightness and labels for all places.";
+        options.actions={{1,"Reset",AlertActionRole::Default},{2,"Cancel",AlertActionRole::Cancel}};
+        resetAlert.present(std::move(options),[this](AlertResult result) {
+            if (result.kind!=AlertResultKind::Action || result.actionID!=1) return;
+            tones.setValue(0);
+            light.setValue(.74f);
+            labels.setOn(true,true);
+            invalidate(tones);
+            invalidate(light);
+            invalidate(labels);
+            invalidate(art);
+        });
+        invalidate(resetAlert);
+    }
     void updateFavorite() {
         auto item = *nav.find("favorite");
         item.image=saved[place] ? "sf:heart.fill" : "sf:heart";
@@ -256,6 +295,12 @@ class Gallery final : public GlassApp {
         tones.frame={light.frame.x,y-97,controls,36};
         sheet.frame={0,0,width,height};
         sheet.safeArea=s;
+        palette.frame=sheet.frame;
+        palette.safeArea=s;
+        palette.direction=direction;
+        if (palette.isOpen()) showPalette();
+        resetAlert.appearance.safeArea=s;
+        resetAlert.appearance.rightToLeft=rightToLeft;
         showTab(tabs.value());
     }
 public:
@@ -273,6 +318,7 @@ public:
         nav.setItems({
             {.id="menu",.image="sf:ellipsis",.placement=ios::ToolbarItemPlacement::Leading,
              .menu={{.label="Place details",.symbol="sf:info.circle",.action=[this]{ details(); }},
+                    {.label="Color palette",.symbol="sf:paintbrush.fill",.action=[this]{ showPalette(); }},
                     {.label="Minimize tabs",.symbol="sf:arrow.down.right.and.arrow.up.left",.action=[this]{
                         tabs.minimization.setMinimized(!tabs.minimization.minimized());
                         invalidate(tabs);
@@ -280,6 +326,9 @@ public:
                     {.label="Switch appearance",.symbol="sf:circle.lefthalf.filled",.action=[this]{
                         followsSystemAppearance=false;
                         setDarkMode(!context().darkMode);
+                    }},
+                    {.label="Reset adjustments",.symbol="sf:arrow.uturn.backward",.action=[this]{
+                        resetAdjustments();
                     }}}},
             {.id="favorite",.image="sf:heart",.action=[this] {
                 saved[place]=!saved[place];
@@ -348,6 +397,23 @@ public:
         tabs.foregroundColor=white;
         tabs.onChange=[this](auto id){ showTab(id); };
         tabs.onSearch=[this] { requestFocus(search); };
+        palette.preferredContentSize={276,180};
+        palette.compactAdaptation=ios::PresentationAdaptation::Popover;
+        palette.arrowEdge=ios::Edge::Top;
+        palette.content=[this](auto& c,auto& out,Rect r,auto) {
+            const auto& spot=places[place];
+            auto ink=themeFor(c).textPrimary;
+            putTextCmd(c,out,spot.name,r.x+20,r.y+28,19,FontWeight::Bold,ink,0,2);
+            putTextCmd(c,out,"Color palette",r.x+20,r.y+52,14,FontWeight::Medium,ink,0,2);
+            for (int i=0;i<6;++i) {
+                unsigned rgb=spot.palette[i];
+                float x=r.x+20+(i%2)*(r.w/2-9), y=r.y+80+(i/2)*34;
+                out.uiOverlayRects.push_back(makeRectCmd(c,{x,y-11,23,23},7,Vec4::hex(rgb)));
+                char hex[9];
+                std::snprintf(hex,sizeof(hex),"#%06X",rgb&0xffffff);
+                putTextCmd(c,out,hex,x+31,y,13,FontWeight::Semibold,ink,0,2);
+            }
+        };
         sheet.setDetents({ios::PresentationDetent::height(226,"summary"),ios::PresentationDetent::medium()});
         sheet.prefersEdgeAttachedInCompactHeight=true;
         sheet.background=[this](auto& c, auto& out, Rect r, auto state) {
@@ -446,9 +512,17 @@ public:
             if (!snap("dark")) return 10;
             tap(nav.layout().find("menu")->frame);
             if (!nav.isModal() || !snap("menu")) return 11;
-            onInput(InputEvent::signal(InputEvent::Cancel));
-            nav.contextMenu.closeImmediately();
+            tap(nav.contextMenu.presentedItemRect(1));
+            if (!palette.isOpen() || !snap("popover")) return 22;
+            tap({8,610,4,4});
+            if (palette.isOpen()) return 23;
             setDarkMode(false);
+            tap(nav.layout().find("menu")->frame);
+            if (!nav.isModal()) return 24;
+            tap(nav.contextMenu.presentedItemRect(4));
+            if (!resetAlert.isOpen() || !snap("alert")) return 25;
+            tap(resetAlert.actionFrame(2));
+            if (resetAlert.isOpen()) return 26;
             selectPlace(2);
             auto resize=[&](int w,int h,Insets insets) {
                 renderer.resize(w*2,h*2,2);
@@ -464,6 +538,11 @@ public:
             if (!snap("safe-area")) return 14;
             resize(1024,768,{24,0,20,0});
             if (!snap("sidebar")) return 15;
+            palette.arrowEdge=ios::Edge::Leading;
+            showPalette();
+            if (!snap("popover-side")) return 27;
+            palette.dismiss(false);
+            invalidate(palette);
             tap(tabs.layout().sidebarBottomBar);
             if (place!=1) return 16;
             if (!snap("sidebar-next") || !node("sidebar.next").onActivate) return 19;

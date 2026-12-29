@@ -212,6 +212,7 @@ public:
         Base::setValue(page);
         if (progress && value() != previous) progress->reset(value());
     }
+    bool canBecomeFocused() const { return state_.enabled && numberOfPages>1; }
     int currentPage() const { return value(); }
     void setCurrentPage(int page) { setValue(page); }
     InteractionState interactionState() const { return interaction_; }

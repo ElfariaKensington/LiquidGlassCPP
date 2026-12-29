@@ -497,7 +497,7 @@ public:
         Rect drawViewport = drawFrame.inset(pad);
         maxScroll_=std::max(0.f,natural-drawViewport.h);scroll_=clampf(scroll_,0,maxScroll_);
         auto theme=themeFor(ctx);Vec4 clip{drawViewport.x,drawViewport.y,drawViewport.w,drawViewport.h};
-        Rect ringBounds=drawViewport.inset(-std::min(3.f,pad));
+        Rect ringBounds=drawViewport.inset(-std::min(appearance.touchLayout?4.5f:3.f,pad));
         Vec4 controlClip{ringBounds.x,ringBounds.y,ringBounds.w,ringBounds.h};
         DrawList::ScopedOverlayGroup alertScope(out, DrawList::OverlayLayer::Alert);
         if (appearance.dimOpacity>0) {
@@ -565,7 +565,7 @@ public:
             if(state.pressed)bg=destructive?lerp4(bg,Vec4::hex(0),.14f):primary?theme.accentBlueClicked:theme.borderedClicked;
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
             if (appearance.drawAction) {
-                paintClipped(out,drawViewport,[&]{appearance.drawAction(ctx,out,r,state,action,primary);});
+                paintClipped(out,ringBounds,[&]{appearance.drawAction(ctx,out,r,state,action,primary);});
                 continue;
             }
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);

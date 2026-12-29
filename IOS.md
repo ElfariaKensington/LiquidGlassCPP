@@ -1,6 +1,6 @@
 # iOS and iPadOS 27
 
-[GlassPhone](examples/ios/main.cpp) is an interactive C++20 gallery with a phone tab bar, an iPad sidebar, a search tab, navigation menus, live adjustments and a sheet. The landscape artwork is generated locally. It works offline.
+[GlassPhone](examples/ios/main.cpp) is an interactive C++20 gallery with a phone tab bar, an iPad sidebar, a search tab, navigation menus, live adjustments, a details sheet, a color palette popover and a reset alert. The landscape artwork is generated locally. It works offline.
 
 There are two ways to use the controls.
 
@@ -31,7 +31,7 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/GlassPhone
 ```
 
-The capture command exercises taps, drag feedback, keyboard search, overflow, safe areas, compact layouts and tablet sidebars. It renders to PNG with the desktop backend. Use an actual iOS device or simulator to check UIKit event delivery, the software keyboard, system materials and VoiceOver. For multi-configuration generators the executable is usually under `Release`.
+The capture command exercises taps, drag feedback, keyboard search, menus, alerts, anchored popovers, safe areas, compact layouts and tablet sidebars. It renders to PNG with the desktop backend. Use an actual iOS device or simulator to check UIKit event delivery, the software keyboard, system materials and VoiceOver. For multi-configuration generators the executable is usually under `Release`.
 
 ## First control
 

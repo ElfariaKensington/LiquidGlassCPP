@@ -259,7 +259,8 @@ public:
     bool hidden = false;
     bool isModal() const { return contextMenu.isOpen(); }
     ControlState state() const { return state_; }
-    void focus() { state_.focused = state_.enabled; }
+    bool canBecomeFocused() const { return !hidden && state_.enabled; }
+    void focus() { state_.focused = canBecomeFocused(); }
     void blur() {
         state_.focused = false;
         cancelTracking();

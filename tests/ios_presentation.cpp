@@ -231,6 +231,18 @@ static void dialogs() {
     auto save=alert.actionFrame(1),cancel=alert.actionFrame(2);
     assert(save.w==cancel.w && save.h>=44 && save.x>cancel.x);
     assert(out.glassOverlay.size()>=3);
+    // Pointer focus omits the ring. A hardware key can show it in the padding
+    // around the glass action, outside its resting bounds.
+    DrawList actions;
+    auto c=app.context();
+    ControlState focused;
+    focused.focused=true;
+    c.showButtonFocusRings=false;
+    alert.appearance.drawAction(c,actions,save,focused,options.actions[0],true);
+    assert(actions.glassOverlay.back().focusAmount==0);
+    c.showButtonFocusRings=true;
+    alert.appearance.drawAction(c,actions,save,focused,options.actions[0],true);
+    assert(actions.glassOverlay.back().focusAmount>0 && actions.glassOverlay.back().clipRect.z==0);
     auto key=E::signal(E::KeyDown);
     key.keyCode=KeyCode::Return;
     app.onInput(key);
@@ -326,6 +338,22 @@ static void host() {
     assert(tabs.value()=="b");
     frame();
     assert(app.stats().lastRebuilt==0);
+    auto& pages=app.add<ios::PageControl>({20,220,150,44});
+    pages.numberOfPages=1;
+    pages.hidesForSinglePage=true;
+    assert(!app.requestFocus(sheet) && !app.requestFocus(pages));
+    tabs.setHidden(true);
+    app.invalidate(tabs);
+    assert(!app.requestFocus(tabs));
+    assert(app.requestFocus(search));
+    auto tab=E::signal(E::KeyDown);
+    tab.keyCode=KeyCode::Tab;
+    app.onInput(tab);
+    assert(button.state().focused);
+    tabs.setHidden(false);
+    app.invalidate(tabs);
+    pages.numberOfPages=3;
+    assert(app.requestFocus(pages));
     auto& secure=app.add<SecureTextField>({20,170,300,44});
     frame();
     click(secure.frame.center());
