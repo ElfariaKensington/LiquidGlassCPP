@@ -53,6 +53,12 @@ struct AlertAppearance {
     float dimOpacity = .28f;
     GlassStyleOverride surface;
     std::optional<Vec4> headlineColor, messageColor, iconColor, destructiveColor;
+    enum class Placement { Center, Bottom, Anchored };
+    Placement placement = Placement::Center;
+    Rect anchor{};
+    Insets safeArea{};
+    bool touchLayout = false, rightToLeft = false;
+    std::function<void(const ElementContext&,DrawList&,Rect,ControlState,const AlertAction&,bool)> drawAction;
 };
 
 // A retained, in-window alert. Route its input before the host content, and
@@ -66,6 +72,9 @@ class AlertPresenter {
     TextField field_;
     bool suppressionChecked_ = false, promptCaptured_ = false, pendingFocus_ = false;
     int focused_ = none, pressed_ = none;
+    bool touchScrolling_ = false, canScroll_ = false;
+    Vec2 touchStart_{};
+    float scrollAtPress_ = 0;
     Rect frame_{}, viewport_{}, promptRect_{}, suppressionRect_{}, accessoryRect_{};
     std::vector<Rect> buttons_;
     float scroll_ = 0, maxScroll_ = 0;
@@ -150,6 +159,7 @@ class AlertPresenter {
             closingSuppressionAnim_ = suppressionAnim_;
         }
         session_.reset();
+        touchScrolling_ = canScroll_ = false;
         field_.blur(); field_.setValue({});
         field_.frame = {}; frame_ = {}; viewport_ = {};
         options_ = {};
@@ -243,6 +253,12 @@ public:
         return false;
     }
     Rect frame() const { return frame_; }
+    const TextEditState* promptEditor() const {
+        return isOpen() && options_.prompt && focused_==promptTarget &&
+               (pendingFocus_ || field_.state().focused) ? &field_.editor : nullptr;
+    }
+    bool isSecureEntry() const { return options_.prompt && options_.prompt->secure; }
+    Rect promptFrame() const { return promptRect_; }
     Vec2 dragOffset() const { return drag_.offset(); }
     Vec2 dragStretch() const { return drag_.stretch(); }
     void tick(float seconds, bool reducedMotion = false) {
@@ -301,6 +317,7 @@ public:
         using E = InputEvent;
         if (event.type==E::FocusLost || event.type==E::Cancel) {
             pressed_=none; promptCaptured_=false;
+            touchScrolling_=canScroll_=false;
             drag_.cancel();
             if (options_.prompt) field_.input(event,seconds);
             if (auto handler=options_.accessory.input) handler(event,accessoryRect_);
@@ -350,12 +367,26 @@ public:
                 handled = handler(event,accessoryRect_);
                 if (session.expired()) return true;
             }
-            if (interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
+            touchScrolling_ = false;
+            canScroll_ = appearance.touchLayout && maxScroll_>0 && !handled && frame_.contains(point);
+            touchStart_ = point;
+            scrollAtPress_ = scroll_;
+            if (!canScroll_ && interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
                 drag_.onPointerDown(point, elasticMotion);
             }
             return true;
         }
         if (event.type==E::MouseMove || event.type==E::MouseUp) {
+            if (canScroll_) {
+                float dy=point.y-touchStart_.y;
+                touchScrolling_|=std::abs(dy)>5;
+                if (event.type==E::MouseUp) canScroll_=false;
+                if (touchScrolling_) {
+                    pressed_=none;
+                    scroll_=clampf(scrollAtPress_-dy,0,maxScroll_);
+                    return true;
+                }
+            }
             if (drag_.captured) {
                 drag_.onPointerMove(point, elasticMotion);
                 if (event.type==E::MouseUp) drag_.onPointerUp();
@@ -379,7 +410,8 @@ public:
         return true;
     }
 
-    void draw(const ElementContext& ctx, DrawList& out, Renderer& renderer) {
+    void draw(const ElementContext& ctx, DrawList& out, Renderer& renderer,
+              std::optional<float> editorTime={}) {
         const float dt = (prevDrawTime_ >= 0.f && ctx.time >= prevDrawTime_)
             ? std::min(0.1f, ctx.time - prevDrawTime_) : 0.f;
         prevDrawTime_ = ctx.time;
@@ -391,13 +423,13 @@ public:
         if (isOpen()) {
             if (openedAt_ < 0.f) openedAt_ = ctx.time;
             constexpr float openDuration = 0.22f;
-            float u = clampf((ctx.time - openedAt_) / openDuration, 0.f, 1.f);
+            float u = ctx.reducedMotion ? 1.f : clampf((ctx.time - openedAt_) / openDuration, 0.f, 1.f);
             float inv = 1.f - u;
             p = 1.f - inv * inv * inv;
             lastP_ = p;
         } else {
             constexpr float closeDuration = 0.20f;
-            float u = clampf((ctx.time - closedAt_) / closeDuration, 0.f, 1.f);
+            float u = ctx.reducedMotion ? 1.f : clampf((ctx.time - closedAt_) / closeDuration, 0.f, 1.f);
             if (u >= 1.f) {
                 closing_ = false;
                 lastP_ = 0.f;
@@ -413,11 +445,16 @@ public:
         const bool live = isOpen();
         const AlertOptions& opts = live ? options_ : closingOptions_;
         const bool suppChecked = live ? suppressionChecked_ : closingSuppression_;
-        float margin=std::max(0.f,appearance.margin), width=std::min(appearance.width,std::max(0.f,ctx.vpW-2*margin));
+        const auto& safe=appearance.safeArea;
+        const bool touch=appearance.touchLayout;
+        const bool rtl=appearance.rightToLeft;
+        const float left=rtl?safe.trailing:safe.leading;
+        const float availableW=ctx.vpW-safe.leading-safe.trailing, availableH=ctx.vpH-safe.top-safe.bottom;
+        float margin=std::max(0.f,appearance.margin), width=std::min(appearance.width,std::max(0.f,availableW-2*margin));
         float pad=clampf(appearance.padding,0,width*.25f), contentWidth=width-2*pad;
-        if (contentWidth<=0 || ctx.vpH<=2*margin) { frame_ = {}; viewport_ = {}; return; }
+        if (contentWidth<=0 || availableH<=2*margin) { frame_ = {}; viewport_ = {}; return; }
         float gap=std::max(0.f,appearance.gap), iconSize=std::min(appearance.iconSize,contentWidth*.2f);
-        float headingWidth=std::max(1.f,contentWidth-iconSize-gap);
+        float headingWidth=std::max(1.f,contentWidth-iconSize-(iconSize>0?gap:0));
         auto headline=wrap(renderer,opts.headline,appearance.headlineSize,FontWeight::Semibold,headingWidth);
         auto message=wrap(renderer,opts.informativeText,appearance.messageSize,FontWeight::Regular,contentWidth);
         auto suppression=opts.suppression?wrap(renderer,opts.suppression->title,appearance.messageSize,FontWeight::Regular,std::max(1.f,contentWidth-25)):std::vector<std::string>{};
@@ -429,17 +466,33 @@ public:
         float buttonHeight=std::max(20.f,appearance.buttonHeight), total=0;
         std::vector<float> widths;
         for (const auto& action:opts.actions) {
-            float w=std::min(contentWidth,std::max(76.f,renderer.measureTextWidth(action.title,13,FontWeight::Medium)+26));
+            float w=std::min(contentWidth,std::max(76.f,renderer.measureTextWidth(action.title,touch?17:13,FontWeight::Medium)+26));
             total+=w+ (widths.empty()?0:8);widths.push_back(w);
         }
-        bool stacked=total>contentWidth;
+        bool stacked=total>contentWidth || (touch && (widths.size()>2 ||
+                     appearance.placement!=AlertAppearance::Placement::Center));
+        if (touch && !stacked && !widths.empty()) {
+            float equal=(contentWidth-(widths.size()-1)*8)/widths.size();
+            if (*std::max_element(widths.begin(),widths.end())>equal) stacked=true;
+            else std::fill(widths.begin(),widths.end(),equal);
+        }
+        float promptHeight=touch?44.f:30.f;
         float actionsHeight=stacked?float(widths.size())*buttonHeight+float(widths.size()-1)*6:buttonHeight;
-        float natural=headingHeight+(messageHeight?gap+messageHeight:0)+(opts.prompt?gap+30:0)+
+        float natural=headingHeight+(messageHeight?gap+messageHeight:0)+(opts.prompt?gap+promptHeight:0)+
             (accessoryHeight?gap+accessoryHeight:0)+(suppressionHeight?gap+suppressionHeight:0)+gap+actionsHeight;
-        float height=std::min(natural+2*pad,ctx.vpH-2*margin);
+        float height=std::min(natural+2*pad,availableH-2*margin);
         if (height<=2*pad) { frame_ = {}; viewport_ = {}; return; }
-        const float targetY = std::round((ctx.vpH - height) * .5f);
-        Rect drawFrame{std::round((ctx.vpW - width) * .5f), std::round(targetY - 18.f * (1.f - p)), width, height};
+        float targetX=left+(availableW-width)*.5f, targetY=safe.top+(availableH-height)*.5f;
+        bool bottom=appearance.placement==AlertAppearance::Placement::Bottom;
+        if (bottom) targetY=safe.top+availableH-margin-height;
+        if (appearance.placement==AlertAppearance::Placement::Anchored) {
+            auto a=appearance.anchor;
+            targetX=clampf(a.center().x-width/2,left+margin,left+availableW-margin-width);
+            float below=a.bottom()+8;
+            float y=below+height<=safe.top+availableH-margin ? below : a.y-height-8;
+            targetY=clampf(y,safe.top+margin,safe.top+availableH-margin-height);
+        }
+        Rect drawFrame{std::round(targetX),std::round(std::round(targetY)+(bottom?36.f:-18.f)*(1.f-p)),width,height};
         if (live) { frame_ = drawFrame; viewport_ = frame_.inset(pad); }
         Rect drawViewport = drawFrame.inset(pad);
         maxScroll_=std::max(0.f,natural-drawViewport.h);scroll_=clampf(scroll_,0,maxScroll_);
@@ -456,23 +509,26 @@ public:
         float x=drawViewport.x,y=drawViewport.y-scroll_;
         std::string symbol=opts.icon.empty()?(opts.severity==AlertSeverity::Informational?"sf:info.circle":"sf:exclamationmark.triangle"):opts.icon;
         Vec4 iconColor=appearance.iconColor.value_or(opts.severity==AlertSeverity::Critical?Vec4::hex(0xe34f43):opts.severity==AlertSeverity::Warning?Vec4::hex(0xd38f17):theme.accentBlue);
-        if (opts.iconImage) {
+        if (iconSize>0 && opts.iconImage) {
             ImageStyle style; style.layer=ImageLayer::Overlay; style.clipRect=clip;
             out.drawImage(opts.iconImage,{x,y,iconSize,iconSize},style);
-        } else putTextCmd(ctx,out,symbol,x+iconSize*.5f,y+iconSize*.5f,iconSize,FontWeight::Regular,iconColor,1,2,clip);
+        } else if (iconSize>0) putTextCmd(ctx,out,symbol,x+iconSize*.5f,y+iconSize*.5f,iconSize,FontWeight::Regular,iconColor,1,2,clip);
+        const bool centerText=touch && iconSize<=0;
         for(size_t i=0;i<headline.size();++i)
-            putTextCmd(ctx,out,headline[i],x+iconSize+gap,y+(float(i)+.5f)*headingLine,appearance.headlineSize,FontWeight::Semibold,appearance.headlineColor.value_or(theme.textPrimary),0,2,clip);
+            putTextCmd(ctx,out,headline[i],centerText?drawViewport.center().x:x+iconSize+gap,y+(float(i)+.5f)*headingLine,appearance.headlineSize,FontWeight::Semibold,appearance.headlineColor.value_or(theme.textPrimary),centerText?1:0,2,clip);
         y+=headingHeight;
-        if(messageHeight){ y+=gap;for(const auto& line:message){putTextCmd(ctx,out,line,x,y+messageLine*.5f,appearance.messageSize,FontWeight::Regular,appearance.messageColor.value_or(theme.textPrimary),0,2,clip);y+=messageLine;} }
+        if(messageHeight){ y+=gap;for(const auto& line:message){putTextCmd(ctx,out,line,centerText?drawViewport.center().x:x,y+messageLine*.5f,appearance.messageSize,FontWeight::Regular,appearance.messageColor.value_or(theme.textPrimary),centerText?1:0,2,clip);y+=messageLine;} }
         if (live) promptRect_=suppressionRect_=accessoryRect_={};
         if(opts.prompt){
-            y+=gap; Rect pr{x,y,contentWidth,30};
+            y+=gap; Rect pr{x,y,contentWidth,promptHeight};
             if (live) {
                 promptRect_ = pr; field_.frame = promptRect_;
-                if(pendingFocus_){field_.focus();if(opts.prompt->selectOnOpen)field_.editor.selectAll(ctx.time);pendingFocus_=false;}
-                if(intersects(promptRect_,drawViewport))paintClipped(out,drawViewport,[&]{field_.draw(ctx,out,renderer);});
+                auto editorContext=ctx;
+                editorContext.time=editorTime.value_or(ctx.time);
+                if(pendingFocus_){field_.focus();if(opts.prompt->selectOnOpen)field_.editor.selectAll(editorContext.time);pendingFocus_=false;}
+                if(intersects(promptRect_,drawViewport))paintClipped(out,drawViewport,[&]{field_.draw(editorContext,out,renderer);});
             }
-            y+=30;
+            y+=promptHeight;
         }
         if(accessoryHeight && live){
             y+=gap;accessoryRect_={x,y,contentWidth,accessoryHeight};
@@ -498,7 +554,9 @@ public:
         y+=gap; if (live) buttons_.clear(); float right=drawViewport.right();
         for(size_t i=0;i<widths.size();++i){
             Rect r=stacked?Rect{x,y+float(i)*(buttonHeight+6),contentWidth,buttonHeight}:Rect{right-widths[i],y,widths[i],buttonHeight};
-            if(!stacked)right=r.x-8; if (live) buttons_.push_back(r);
+            if(!stacked)right=r.x-8;
+            if(rtl) r.x=drawViewport.right()-(r.right()-drawViewport.x);
+            if(live) buttons_.push_back(r);
             if(!intersects(r,drawViewport))continue;
             const auto& action=opts.actions[i];ControlState state;
             state.enabled=action.enabled;state.hovered=live && ctx.windowActive&&r.contains(ctx.mouse);state.pressed=live && pressed_==int(i)&&state.hovered;state.focused=live && ctx.windowActive&&focused_==int(i);
@@ -506,6 +564,10 @@ public:
             Vec4 bg=destructive?appearance.destructiveColor.value_or(Vec4::hex(0xd9483e)):primary?theme.accentBlue:theme.borderedIdle;
             if(state.pressed)bg=destructive?lerp4(bg,Vec4::hex(0),.14f):primary?theme.accentBlueClicked:theme.borderedClicked;
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
+            if (appearance.drawAction) {
+                paintClipped(out,drawViewport,[&]{appearance.drawAction(ctx,out,r,state,action,primary);});
+                continue;
+            }
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);
         }
         detail::finishOverlaySurface(out, surfaceStart, drawFrame.center(),

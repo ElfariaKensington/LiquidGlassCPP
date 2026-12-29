@@ -5,6 +5,9 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 namespace lg {
 
@@ -83,6 +86,13 @@ private:
         virtual bool focusable() const { return false; }
         virtual void focus(bool) {}
         virtual bool send(const Event&) { return false; }
+        virtual bool modal() const { return false; }
+        virtual bool editing() const { return false; }
+        virtual bool acceptsPointerFocus() const { return true; }
+        virtual bool hasText() const { return false; }
+        virtual bool secure() const { return false; }
+        virtual bool canEndEditing() { return true; }
+        virtual double delay() const { return -1; }
         virtual bool shortcut(const Event&) { return false; }
         virtual bool step(float, bool) { return false; }
         virtual void quickPress(bool) {}
@@ -96,43 +106,124 @@ private:
     };
     template<class T> struct Control final : Part {
         T item;
+        const ElementContext* context = nullptr;
+        std::optional<Clock::time_point> caretDeadline;
+        float editorTime = 0;
+        Clock::time_point editorClock = Clock::now();
+        void syncClock() {
+            if constexpr (requires { item.editor; } || requires { item.promptEditor(); }) {
+                auto now = Clock::now();
+                editorTime += std::chrono::duration<float>(now - editorClock).count();
+                editorClock = now;
+            }
+        }
         const void* key() const override { return &item; }
         bool hit(Vec2 p) const override {
             Rect r = item.bounds();
-            return item.state().enabled && r.w > 0 && r.h > 0 &&
-                   (item.hitTest ? item.hitTest(r, p) : r.contains(p));
+            if (!item.state().enabled) return false;
+            if constexpr (requires { item.contains(p); }) return item.contains(p);
+            if (r.w <= 0 || r.h <= 0) return false;
+            if constexpr (requires { item.hitTest; })
+                if (item.hitTest) return item.hitTest(r, p);
+            return r.contains(p);
         }
         bool focusable() const override {
-            return !std::is_same_v<T, InteractiveGlass> && item.state().enabled;
+            return requires(T& t) { t.focus(); t.blur(); } && item.state().enabled;
         }
         void focus(bool on) override {
-            if constexpr (!std::is_same_v<T, InteractiveGlass>) {
+            if constexpr (requires { item.focus(); item.blur(); }) {
                 if (on) item.focus(); else item.blur();
             }
         }
-        bool send(const Event& e) override { return item.input(e); }
+        bool modal() const override {
+            if constexpr (requires { item.isModal(); }) return item.isModal();
+            return false;
+        }
+        bool acceptsPointerFocus() const override {
+            // Fields resolve focus against the editor and its own accessory slots.
+            return !requires { item.editor; };
+        }
+        bool editing() const override {
+            if constexpr (requires { item.promptEditor(); }) return item.promptEditor()!=nullptr;
+            if constexpr (requires { item.editor.canEdit(); })
+                return item.state().focused && item.editor.canEdit();
+            return false;
+        }
+        bool hasText() const override {
+            if constexpr (requires { item.promptEditor(); })
+                return item.promptEditor() && !item.promptEditor()->text.empty();
+            if constexpr (requires { item.editor.text.empty(); }) return !item.editor.text.empty();
+            return false;
+        }
+        bool secure() const override {
+            if constexpr (requires { item.isSecureEntry(); }) return item.isSecureEntry();
+            return false;
+        }
+        bool canEndEditing() override {
+            if constexpr (requires { item.endEditing(); }) return item.endEditing();
+            return true;
+        }
+        double delay() const override {
+            if (!caretDeadline) return -1;
+            return std::max(0., std::chrono::duration<double>(*caretDeadline - Clock::now()).count());
+        }
+        bool send(const Event& e) override {
+            if constexpr (requires { item.input(e, *context); }) return item.input(e, *context);
+            else if constexpr (requires { item.input(e, editorTime); }) {
+                syncClock();
+                return item.input(e, editorTime);
+            } else return item.input(e);
+        }
         bool shortcut(const Event& e) override {
-            if constexpr (std::is_same_v<T, GlassButton>) return item.performKeyEquivalent(e);
+            if constexpr (requires { item.performKeyEquivalent(e); }) return item.performKeyEquivalent(e);
             return false;
         }
         void quickPress(bool reduced) override {
             // A complete click can land between two display callbacks.
             // Give its return spring one step of contact, without key repeat.
-            if constexpr (std::is_same_v<T, GlassButton>) {
+            if constexpr (requires { item.quickPress(reduced); }) item.quickPress(reduced);
+            else if constexpr (std::is_base_of_v<GlassButton, T>) {
                 if (!item.continuous) item.tick(1.f/60, reduced);
             } else if constexpr (std::is_same_v<T, InteractiveGlass>) item.tick(1.f/60, reduced);
         }
         bool step(float dt, bool reduced) override {
-            item.tick(dt, reduced);
-            return item.needsAnimation();
+            if constexpr (requires { item.tick(dt, reduced); }) item.tick(dt, reduced);
+            else if constexpr (requires { item.tick(dt); }) item.tick(dt);
+            bool more = false;
+            if constexpr (requires { item.needsAnimation(); }) more = item.needsAnimation();
+            if constexpr (requires { item.searchPending(); }) more |= item.searchPending();
+            return more;
         }
-        void paint(const ElementContext& c, DrawList& list, Renderer&) override { item.draw(c, list); }
+        void paint(const ElementContext& c, DrawList& list, Renderer& renderer) override {
+            if constexpr (requires { item.draw(c, list, &renderer); }) item.draw(c, list, &renderer);
+            else if constexpr (requires { item.draw(c, list, renderer); }) {
+                syncClock();
+                auto local = c;
+                local.time = editorTime;
+                const TextEditState* editor=nullptr;
+                if constexpr (requires { item.promptEditor(); }) {
+                    item.draw(c,list,renderer,editorTime);
+                    editor=item.promptEditor();
+                } else {
+                    item.draw(local, list, renderer);
+                    if constexpr (requires { item.editor.lastEditTime; }) editor=&item.editor;
+                }
+                caretDeadline.reset();
+                if (editor && editing() && !editor->hasSelection()) {
+                    float phase = std::fmod(std::max(0.f,editorTime-editor->lastEditTime),1.f);
+                    float remaining = (phase < .55f ? .55f : 1.f) - phase;
+                    caretDeadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                        std::chrono::duration<float>(remaining));
+                }
+            } else item.draw(c, list);
+        }
     };
 
     std::shared_ptr<Wake> wake_ = std::make_shared<Wake>();
     std::vector<std::unique_ptr<Part>> parts_;
     Part *hover_ = nullptr, *capture_ = nullptr, *focus_ = nullptr;
     bool unstepped_ = false, dirty_ = true, running_ = false, needsStep_ = true;
+    bool accessibilityDirty_ = true;
     int light_ = -1, heldLight_ = -1;
     std::function<void(int)> windowAction_;
     std::optional<Clock::time_point> deadline_;
@@ -144,8 +235,18 @@ private:
         return backdrop == BackdropStyle::TahoeMesh || backdrop == BackdropStyle::SunsetPhoto;
     }
     void mark(Part* part = nullptr) {
+        accessibilityDirty_ = true;
         if (part) { part->dirty = true; needsStep_ = true; }
         if (!std::exchange(dirty_, true)) wake_->notify();
+    }
+    Part* modal() const {
+        for (auto it = parts_.rbegin(); it != parts_.rend(); ++it)
+            if ((*it)->visible && (*it)->modal()) return it->get();
+        return nullptr;
+    }
+    Part* inputOwner() const {
+        if (auto* p=modal()) return p;
+        return focus_;
     }
     Part* hit(Vec2 p) const {
         for (auto it = parts_.rbegin(); it != parts_.rend(); ++it) if ((*it)->visible && (*it)->hit(p)) return it->get();
@@ -156,12 +257,17 @@ private:
         const auto& c = window.trafficLights;
         return hitTestTrafficLights(p, c.offsetX, c.offsetY, &c);
     }
-    void focus(Part* part) {
+    bool focus(Part* part, bool forced = false, bool pointer = false) {
         if (part && !part->focusable()) part = nullptr;
-        if (part == focus_) return;
-        if (focus_) { focus_->focus(false); mark(focus_); }
+        if (part == focus_) return true;
+        if (focus_) {
+            if (!forced && !focus_->canEndEditing()) return false;
+            focus_->focus(false);
+            mark(focus_);
+        }
         focus_ = part;
-        if (part) { part->focus(true); mark(part); }
+        if (part) { if (!pointer || part->acceptsPointerFocus()) part->focus(true); mark(part); }
+        return true;
     }
     void advanceFocus(bool reverse) {
         size_t n = parts_.size(), i = reverse ? 0 : n;
@@ -194,9 +300,29 @@ private:
         using E = InputEvent;
         if (e.type == E::FocusLost || e.type == E::FocusGained) {
             ctx_.windowActive = e.type == E::FocusGained;
-            if (!ctx_.windowActive) { cancel(e); focus(nullptr); }
+            if (!ctx_.windowActive) {
+                if (auto* p = modal(); p && p != capture_ && p != hover_) { p->send(e); mark(p); }
+                cancel(e);
+                focus(nullptr, true);
+            } else if (auto* p=modal()) p->send(e);
             invalidate();
             return false;
+        }
+        // A presented menu or modal sheet owns outside clicks and keyboard
+        // input too. Do not let a dismissal release activate a control below.
+        if (auto* p = modal()) {
+            if (capture_ && capture_ != p) cancel(E::signal(E::Cancel));
+            if (e.type == E::MouseMove || e.type == E::MouseDown || e.type == E::MouseUp)
+                ctx_.mouse = {e.x, e.y};
+            if (e.type == E::MouseDown) { ctx_.pointerDown = true; capture_ = p; }
+            if (e.type == E::MouseUp || e.type == E::Cancel ||
+                (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) {
+                ctx_.pointerDown = false;
+                capture_ = nullptr;
+            }
+            p->send(e);
+            mark(p);
+            return true;
         }
         if (e.type == E::Cancel || (e.type == E::KeyDown && e.keyCode == KeyCode::Escape &&
                                    (capture_ || heldLight_ >= 0))) {
@@ -220,6 +346,10 @@ private:
             if (focus_ && focus_->send(e)) { mark(focus_); return true; }
             return false;
         }
+        if (e.type == E::Scroll || e.type == E::ContextMenu) {
+            if (auto* part = hit({e.x, e.y}); part && part->send(e)) { mark(part); return true; }
+            return false;
+        }
         if (e.type != E::MouseDown && e.type != E::MouseMove && e.type != E::MouseUp &&
             e.type != E::PointerLeave) return false;
         ++stats_.pointerEvents;
@@ -233,7 +363,7 @@ private:
         if (e.type == E::MouseDown) {
             ctx_.pointerDown = true;
             ctx_.showButtonFocusRings = false;
-            focus(next);
+            if (!focus(next,false,true)) { ctx_.pointerDown = false; return true; }
             if (light >= 0) { heldLight_ = light; mark(); return true; }
             if (!next) return false;
             mark(next);
@@ -271,16 +401,25 @@ private:
 
 public:
     WindowConfig window;
+    Insets safeArea{};
+    bool rightToLeft = false;
+    bool followsSystemAppearance = true;
     BackdropStyle backdrop = BackdropStyle::PureSurface;
     DragStretchStyle defaultDragStretchStyle = DragStretchStyle::Liquid;
     AsyncImages images;
     std::function<void(float, float)> layout;
     std::function<void(const InputEvent&)> unhandled;
+    // Resolve semantic labels, actions and final frames after input/layout or
+    // animation. Leave unset to manage accessibilityNodes() directly.
+    std::function<std::vector<AccessibilityNode>()> accessibility;
 
     explicit GlassApp(size_t imageBudget = 32u*1024*1024) : images(imageBudget) {
         window.title = "Liquid Glass";
         ctx_.showButtonFocusRings = false;
-#ifdef __APPLE__
+#if defined(__APPLE__) && TARGET_OS_IOS
+        window.titlebarHeight = 0;
+        window.trafficLights.visible = window.showsApplicationMenuBar = false;
+#elif defined(__APPLE__)
         window.macOSNativeWindowButtons = true;
 #endif
         images.setWake(wakeCallback());
@@ -293,11 +432,10 @@ public:
         if (dark != ctx_.darkMode) { ctx_.darkMode = dark; invalidate(); }
     }
     template<class T> T& add(Rect frame = {}) {
-        static_assert(std::is_same_v<T, GlassButton> || std::is_same_v<T, InteractiveGlass> ||
-                      std::is_same_v<T, Switch> || std::is_same_v<T, Slider> ||
-                      std::is_same_v<T, SegmentedControl>,
-                      "GlassApp::add supports GlassButton, InteractiveGlass, Switch, Slider and SegmentedControl");
+        static_assert(requires(T& t, const T& ct) { t.frame = frame; ct.state().enabled; ct.bounds(); },
+                      "GlassApp controls require frame, bounds() and state()");
         auto part = std::make_unique<Control<T>>();
+        part->context = &ctx_;
         auto& item = part->item;
         item.frame = frame;
         if constexpr (requires { item.dragStretchStyle; }) item.dragStretchStyle = defaultDragStretchStyle;
@@ -322,13 +460,18 @@ public:
     }
     // Recycle controls for scrolling or conditional content. Hiding a part
     // drops its retained commands, ends any gesture and stops its springs.
+    template<class T> bool isVisible(const T& item) const {
+        for (auto& entry : parts_) if (entry->key() == &item) return entry->visible;
+        return false;
+    }
     template<class T> void setVisible(const T& item, bool visible) {
         for (auto& entry : parts_) if (entry->key() == &item) {
             Part* p = entry.get();
             if (std::exchange(p->visible, visible) == visible) return;
             if (!visible) {
                 if (capture_ == p || hover_ == p) cancel(Event::signal(Event::Cancel));
-                if (focus_ == p) focus(nullptr);
+                else if (p->modal()) p->send(Event::signal(Event::Cancel));
+                if (focus_ == p) focus(nullptr, true);
                 p->running = false;
                 p->commands = {};
             }
@@ -336,6 +479,17 @@ public:
             return;
         }
     }
+    // Programmatic focus follows the same validation rules as Tab navigation.
+    template<class T> bool requestFocus(const T& item) {
+        for (auto& entry : parts_) if (entry->key() == &item) {
+            auto* p = entry.get();
+            if (!p->visible || !p->focusable() || (modal() && modal() != p)) return false;
+            if (focus_ == p) { p->focus(true); mark(p); return true; }
+            return focus(p);
+        }
+        return false;
+    }
+    bool clearFocus() { return focus(nullptr); }
     // Direct model/style edits outside event dispatch need a dependency.
     template<class T> void invalidate(const T& item) {
         for (auto& part : parts_) if (part->key() == &item) { mark(part.get()); return; }
@@ -369,8 +523,22 @@ public:
     }
     double frameDelay() const override {
         if (dirty_ || needsStep_ || running_ || animation_ || animatedCanvas() || wake_->pending.load()) return 0;
-        if (!deadline_) return -1;
-        return std::max(0., std::chrono::duration<double>(*deadline_ - Clock::now()).count());
+        double result = deadline_ ? std::max(0., std::chrono::duration<double>(*deadline_ - Clock::now()).count()) : -1;
+        if (auto* owner=inputOwner()) {
+            double caret = owner->delay();
+            if (caret >= 0 && (result < 0 || caret < result)) result = caret;
+        }
+        return result;
+    }
+    bool wantsTextInput() const override { auto* p=inputOwner(); return p && p->editing(); }
+    bool secureTextInput() const override { auto* p=inputOwner(); return p && p->editing() && p->secure(); }
+    bool hasTextInput() const override { auto* p=inputOwner(); return p && p->editing() && p->hasText(); }
+    void onSafeAreaChanged(Insets insets, bool rtl) override {
+        safeArea = insets;
+        rightToLeft = rtl;
+    }
+    void onInterfaceStyleChanged(bool dark) override {
+        if (followsSystemAppearance) setDarkMode(dark);
     }
     const WindowConfig& windowConfig() const override { return window; }
     void setViewport(float w, float h) override {
@@ -399,11 +567,13 @@ public:
             deadline_.reset();
             if (auto cb = std::exchange(timer_, {})) cb();
         }
+        if (auto* p=inputOwner(); p && p->delay() == 0) mark(p);
         dt = std::clamp(dt, .0001f, .1f);
         ctx_.time += dt;
         if (auto step = std::exchange(animation_, {})) {
             if (step(dt) && !animation_) animation_ = std::move(step);
         }
+        bool wasRunning = running_;
         running_ = unstepped_ = needsStep_ = false;
         for (size_t i = 0; i < parts_.size(); ++i) {
             auto& p = *parts_[i];
@@ -413,6 +583,7 @@ public:
             p.dirty = true;
             running_ |= p.running;
         }
+        if (wasRunning && !running_) accessibilityDirty_ = true;
     }
     void buildDrawList(DrawList& out, Renderer& renderer) override {
         auto start = Clock::now();
@@ -435,6 +606,8 @@ public:
             } else ++stats_.componentReuses;
             if (part.visible) detail::appendCommands(out, part.commands);
         }
+        if (accessibility && std::exchange(accessibilityDirty_,false))
+            setAccessibilityNodes(accessibility());
         const auto& c = window.trafficLights;
         if (!window.macOSNativeWindowButtons && c.visible)
             drawTrafficLights(ctx_, out, c.offsetX, c.offsetY, light_ >= 0, &c,

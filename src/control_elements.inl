@@ -513,23 +513,29 @@ class GlassButton {
     bool performKeyEquivalent(const InputEvent& e) {
         return !captured_ && keyEquivalent.matches(e) && performClick();
     }
-    bool needsAnimation() const {
-        return interaction_.moving() || (continuous && state_.pressed && repeatInterval > 0);
+    bool needsAnimation() const { return needsPressAnimation(continuous); }
+    void tick(float seconds, bool reducedMotion = false) { stepPress(seconds, reducedMotion, continuous); }
+    bool input(const InputEvent& e) { return routePress(e,[this] { return performClick(); }); }
+
+  protected:
+    bool needsPressAnimation(bool repeat) const {
+        return interaction_.moving() || (repeat && state_.pressed && repeatInterval > 0);
     }
+    bool matchesShortcut(const InputEvent& e) const { return !captured_ && keyEquivalent.matches(e); }
     // Coalesce missed repeats into one per tick. The callback may remove this button.
-    void tick(float seconds, bool reducedMotion = false) {
+    void stepPress(float seconds, bool reducedMotion, bool repeat) {
         interaction_.hovered = state_.hovered;
         interaction_.pressed = state_.pressed;
         interaction_.captured = captured_;
         interaction_.stepControl(seconds, state_.enabled, reducedMotion, dragStretchStyle, !nativeGlassCapsule);
-        if (!continuous || !state_.pressed || seconds <= 0 || repeatInterval <= 0) return;
+        if (!repeat || !state_.pressed || seconds <= 0 || repeatInterval <= 0) return;
         untilRepeat_ -= seconds;
         if (untilRepeat_ > 0) return;
         untilRepeat_ = repeatInterval - std::fmod(-untilRepeat_, repeatInterval);
         repeated_ = true;
         performClick();
     }
-    bool input(const InputEvent& e) {
+    template<class Activate> bool routePress(const InputEvent& e, Activate activate) {
         if (!state_.enabled) return false;
         auto inside = [&] {
             auto r = bounds();
@@ -564,19 +570,20 @@ class GlassButton {
             captured_ = state_.pressed = false;
             state_.hovered = in;
             interaction_.onPointerUp({e.x, e.y}, in, hitTest ? Rect{} : bounds());
-            if (state_.hovered && !repeated_) performClick();
+            if (state_.hovered && !repeated_) activate();
             return true;
         }
         case InputEvent::KeyDown:
             if (e.keyCode == KeyCode::Escape && captured_) { cancel(); return true; }
-            if (performKeyEquivalent(e)) return true;
+            if (matchesShortcut(e)) return activate();
             return state_.focused && !captured_ && !e.cmd && !e.ctrl && !e.alt &&
                    (e.ch == ' ' || e.keyCode == KeyCode::Return || e.keyCode == KeyCode::KeypadEnter) &&
-                   performClick();
+                   activate();
         default: return false;
         }
     }
 
+  public:
     void draw(const ElementContext& ctx, DrawList& out, Vec4 clip = {}) const {
         auto r = bounds();
         if (transparent || r.w <= 0 || r.h <= 0) return;

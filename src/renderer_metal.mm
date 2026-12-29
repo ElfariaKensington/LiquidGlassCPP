@@ -1,6 +1,11 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_IOS
+#import <UIKit/UIKit.h>
+#else
 #import <Cocoa/Cocoa.h>
+#endif
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -19,6 +24,24 @@
 #include <cstring>
 
 namespace lg {
+
+#if TARGET_OS_IOS
+using PlatformFont = UIFont;
+using PlatformColor = UIColor;
+using PlatformWeight = UIFontWeight;
+static const auto PlatformWeightRegular = UIFontWeightRegular;
+static const auto PlatformWeightMedium = UIFontWeightMedium;
+static const auto PlatformWeightSemibold = UIFontWeightSemibold;
+static const auto PlatformWeightBold = UIFontWeightBold;
+#else
+using PlatformFont = NSFont;
+using PlatformColor = NSColor;
+using PlatformWeight = NSFontWeight;
+static const auto PlatformWeightRegular = NSFontWeightRegular;
+static const auto PlatformWeightMedium = NSFontWeightMedium;
+static const auto PlatformWeightSemibold = NSFontWeightSemibold;
+static const auto PlatformWeightBold = NSFontWeightBold;
+#endif
 
 Image loadImage(std::span<const uint8_t> encoded) {
     if (encoded.empty() || encoded.size() > 128u*1024*1024) return {};
@@ -176,7 +199,7 @@ struct SharedTextAtlas {
 
 struct ImageTexture { id<MTLTexture> value = nil; };
 
-static NSFont* bundledFont(const EmbeddedFonts& fonts, float size, uint8_t weight) {
+static PlatformFont* bundledFont(const EmbeddedFonts& fonts, float size, uint8_t weight) {
     auto descriptorFrom = [](std::span<const unsigned char> data) {
         auto bytes = CFDataCreateWithBytesNoCopy(nullptr, data.data(), CFIndex(data.size()), kCFAllocatorNull);
         if (!bytes) return static_cast<CTFontDescriptorRef>(nullptr);
@@ -189,7 +212,7 @@ static NSFont* bundledFont(const EmbeddedFonts& fonts, float size, uint8_t weigh
     CTFontDescriptorRef symbols = descriptorFrom(fonts.symbols);
     NSDictionary* attributes = symbols ? @{(__bridge NSString*)kCTFontCascadeListAttribute: @[(__bridge id)symbols]} : @{};
     CTFontDescriptorRef descriptor = CTFontDescriptorCreateCopyWithAttributes(primary, (__bridge CFDictionaryRef)attributes);
-    NSFont* result = CFBridgingRelease(CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
+    PlatformFont* result = CFBridgingRelease(CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
     CFRelease(descriptor);
     if (symbols) CFRelease(symbols);
     CFRelease(primary);
@@ -212,7 +235,7 @@ struct SharedMetalState {
     id<MTLRenderPipelineState> pipeColorText = nil;
     id<MTLRenderPipelineState> pipeText = nil;
     std::unordered_map<int, std::shared_ptr<SharedTextAtlas>> textAtlases;
-    std::unordered_map<uint64_t, NSFont*> fontCache;
+    std::unordered_map<uint64_t, PlatformFont*> fontCache;
     detail::ImageCache<ImageTexture> imageCache;
     bool initialized = false;
 
@@ -223,14 +246,14 @@ struct SharedMetalState {
         return atlas;
     }
 
-    NSFont* fontFor(int size10, uint8_t weight, NSFontWeight nsWeight) {
+    PlatformFont* fontFor(int size10, uint8_t weight, PlatformWeight nsWeight) {
         uint64_t key = (uint64_t(uint32_t(size10)) << 8) | uint64_t(weight);
         auto it = fontCache.find(key);
         if (it != fontCache.end()) return it->second;
-        NSFont* f = nil;
+        PlatformFont* f = nil;
         if (const auto* fonts = embeddedFonts(); fonts && weight < fonts->weights.size())
             f = bundledFont(*fonts, float(size10) * 0.1f, weight);
-        if (!f) f = [NSFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
+        if (!f) f = [PlatformFont systemFontOfSize:float(size10) * 0.1f weight:nsWeight];
         if (f) fontCache.emplace(key, f);
         return f;
     }
@@ -329,13 +352,13 @@ struct MetalRenderer::Impl {
         sceneBlur = {};
     }
 
-    static NSFontWeight fontWeight(FontWeight weight) {
-        NSFontWeight nsWeight = NSFontWeightRegular;
+    static PlatformWeight fontWeight(FontWeight weight) {
+        PlatformWeight nsWeight = PlatformWeightRegular;
         switch (weight) {
-            case FontWeight::Regular:  nsWeight = NSFontWeightRegular;  break;
-            case FontWeight::Medium:   nsWeight = NSFontWeightMedium;   break;
-            case FontWeight::Semibold: nsWeight = NSFontWeightSemibold; break;
-            case FontWeight::Bold:     nsWeight = NSFontWeightBold;     break;
+            case FontWeight::Regular:  nsWeight = PlatformWeightRegular;  break;
+            case FontWeight::Medium:   nsWeight = PlatformWeightMedium;   break;
+            case FontWeight::Semibold: nsWeight = PlatformWeightSemibold; break;
+            case FontWeight::Bold:     nsWeight = PlatformWeightBold;     break;
         }
         return nsWeight;
     }
@@ -343,16 +366,16 @@ struct MetalRenderer::Impl {
     CTLineRef createLine(const std::string& text, int size10, FontWeight weight,
                          uint8_t toolbarCoverage, float rasterScale) {
         const auto nsWeight = fontWeight(weight);
-        NSFont* font = sharedMetalState().fontFor(size10, (uint8_t)weight, nsWeight);
+        PlatformFont* font = sharedMetalState().fontFor(size10, (uint8_t)weight, nsWeight);
         NSString* str = [NSString stringWithUTF8String:text.c_str()];
         if (!str) str = @"";
         NSDictionary* attrs = @{
             NSFontAttributeName: font,
-            NSForegroundColorAttributeName: [NSColor whiteColor]
+            NSForegroundColorAttributeName: [PlatformColor whiteColor]
         };
         // Strengthen the ink without changing glyph advances or truncation.
         if (toolbarCoverage && rasterScale >= 1.5f && weight == FontWeight::Regular) {
-            attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [NSColor whiteColor],
+            attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [PlatformColor whiteColor],
                        NSStrokeWidthAttributeName: @(toolbarCoverage == 2 ? -1.30 : -0.94) };
         }
         NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
@@ -382,12 +405,20 @@ struct MetalRenderer::Impl {
             if (text.rfind("lg:", 0) == 0) {
                 sficons::rasterizeSymbol(text.substr(3), sizePt, rasterScale, alpha, wPx, hPx);
             } else {
-                const auto nsWeight = fontWeight(weight);
                 NSString* symName = [NSString stringWithUTF8String:text.c_str() + 3];
+#if TARGET_OS_IOS
+                UIImageSymbolWeight symbolWeight = weight == FontWeight::Bold ? UIImageSymbolWeightBold :
+                    weight == FontWeight::Semibold ? UIImageSymbolWeightSemibold :
+                    weight == FontWeight::Medium ? UIImageSymbolWeightMedium : UIImageSymbolWeightRegular;
+                auto cfg = [UIImageSymbolConfiguration configurationWithPointSize:sizePt weight:symbolWeight];
+                UIImage* img = [UIImage systemImageNamed:symName withConfiguration:cfg];
+#else
+                const auto nsWeight = fontWeight(weight);
                 NSImageSymbolConfiguration* cfg = [NSImageSymbolConfiguration configurationWithPointSize:sizePt weight:nsWeight];
                 NSImage* img = [[NSImage imageWithSystemSymbolName:symName accessibilityDescription:nil] imageWithSymbolConfiguration:cfg];
+#endif
                 if (img) {
-                    NSSize sz = img.size;
+                    CGSize sz = img.size;
                     float padPt = 2.0f;
                     wPx = std::max(2, (int)std::ceil((sz.width + padPt * 2.0) * rasterScale));
                     hPx = std::max(2, (int)std::ceil((sz.height + padPt * 2.0) * rasterScale));
@@ -396,10 +427,18 @@ struct MetalRenderer::Impl {
                     CGContextRef ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx * 4, cs,
                                                              (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
                     CGContextScaleCTM(ctx, rasterScale, rasterScale);
+#if TARGET_OS_IOS
+                    CGContextTranslateCTM(ctx,0,CGFloat(hPx)/rasterScale);
+                    CGContextScaleCTM(ctx,1,-1);
+                    UIGraphicsPushContext(ctx);
+                    [img drawInRect:CGRectMake(padPt,padPt,sz.width,sz.height)];
+                    UIGraphicsPopContext();
+#else
                     NSGraphicsContext* prev = [NSGraphicsContext currentContext];
                     [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO]];
                     [img drawInRect:NSMakeRect(padPt, padPt, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
                     [NSGraphicsContext setCurrentContext:prev];
+#endif
                     CGContextRelease(ctx);
                     CGColorSpaceRelease(cs);
 
@@ -954,7 +993,9 @@ bool MetalRenderer::init(void* caMetalLayer, float scaleFactor) {
         CGColorSpaceRelease(extCS);
     }
     impl_->layer.maximumDrawableCount = 3;
+#if TARGET_OS_OSX
     impl_->layer.displaySyncEnabled = YES;
+#endif
     impl_->layer.framebufferOnly = NO; // allows clean readback for metrology captures
     impl_->scale = scaleFactor > 0.0f ? scaleFactor : 2.0f;
     impl_->textMetrics.clear();

@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "27.0" CACHE STRING "iOS deployment target")
+endif()
 project(LiquidGlassCPP LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -9,7 +12,12 @@ if(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
-    set(LG_PLATFORM_SOURCES src/renderer_metal.mm src/platform_macos.mm)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(LG_IOS TRUE)
+        set(LG_PLATFORM_SOURCES src/renderer_metal.mm src/platform_ios.mm src/ios_native.mm)
+    else()
+        set(LG_PLATFORM_SOURCES src/renderer_metal.mm src/platform_macos.mm)
+    endif()
     set(LG_SHADER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders.metal")
 elseif(WIN32)
     set(LG_PLATFORM_SOURCES src/renderer_d3d11.cpp src/platform_win32.cpp)
@@ -26,20 +34,23 @@ target_compile_features(LiquidGlass PUBLIC cxx_std_20)
 target_include_directories(LiquidGlass PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 if(APPLE)
-    target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -mmacosx-version-min=14.0)
+    target_compile_options(LiquidGlass PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -fobjc-arc)
     target_link_libraries(LiquidGlass PUBLIC
-        "-framework Cocoa"
         "-framework Metal"
         "-framework QuartzCore"
         "-framework CoreText"
         "-framework CoreGraphics"
         "-framework UniformTypeIdentifiers"
         "-framework ImageIO"
-        "-framework UserNotifications"
-        "-framework LocalAuthentication"
-        "-framework LocalAuthenticationEmbeddedUI"
-        "-framework OpenDirectory"
     )
+    if(LG_IOS)
+        target_link_libraries(LiquidGlass PUBLIC "-framework UIKit" "-framework Foundation")
+    else()
+        target_compile_options(LiquidGlass PRIVATE -mmacosx-version-min=14.0)
+        target_link_libraries(LiquidGlass PUBLIC
+            "-framework Cocoa" "-framework UserNotifications" "-framework LocalAuthentication"
+            "-framework LocalAuthenticationEmbeddedUI" "-framework OpenDirectory")
+    endif()
 elseif(WIN32)
     if(MSVC)
         target_compile_options(LiquidGlass PRIVATE /W3 /utf-8 /EHsc)
@@ -69,9 +80,41 @@ elseif(UNIX)
     target_link_libraries(LiquidGlass PUBLIC PNG::PNG OpenGL::GL OpenGL::GLX ${X11_LIBRARIES} ${FREETYPE_LIBRARIES} ${FONTCONFIG_LIBRARIES} PkgConfig::GIO pthread dl)
 endif()
 
-option(LG_BUILD_DEMO "Build the interactive LiquidGlassDemo application" ON)
+option(LG_BUILD_DEMO "Build the interactive demo for this platform" ON)
+option(LG_BUILD_STARTER "Build the event-driven application example" OFF)
+option(LG_BUILD_IOS_EXAMPLE "Build the iOS control gallery on desktop" ${LG_BUILD_STARTER})
 
-if(LG_BUILD_DEMO)
+if(LG_IOS)
+    function(lg_ios_application target)
+        set_target_properties(${target} PROPERTIES
+            MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/examples/ios/Info.plist"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "org.liquidglasscpp.${target}"
+            XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "org.liquidglasscpp.${target}"
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2")
+        # The renderer reads Metal source at startup. Package it as data.
+        set_source_files_properties("${LG_SHADER_FILE}" PROPERTIES
+            MACOSX_PACKAGE_LOCATION Resources XCODE_EXPLICIT_FILE_TYPE text)
+        target_sources(${target} PRIVATE "${LG_SHADER_FILE}")
+    endfunction()
+endif()
+
+if((LG_IOS AND LG_BUILD_DEMO) OR LG_BUILD_IOS_EXAMPLE)
+    add_executable(GlassPhone examples/ios/main.cpp)
+    target_link_libraries(GlassPhone PRIVATE LiquidGlass)
+    if(LG_IOS)
+        lg_ios_application(GlassPhone)
+    else()
+        if(MSVC)
+            target_compile_options(GlassPhone PRIVATE /utf-8)
+        endif()
+        add_custom_command(TARGET GlassPhone POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:GlassPhone>/")
+    endif()
+endif()
+
+if(LG_BUILD_DEMO AND NOT LG_IOS)
     add_executable(LiquidGlassDemo
         demo/main.cpp
         demo/demo_core.cpp
@@ -102,11 +145,12 @@ if(LG_BUILD_DEMO)
     )
 endif()
 
-option(LG_BUILD_STARTER "Build the event-driven application example" OFF)
 if(LG_BUILD_STARTER)
     add_executable(GlassStarter examples/starter.cpp)
     target_link_libraries(GlassStarter PRIVATE LiquidGlass)
-    if(APPLE)
+    if(LG_IOS)
+        lg_ios_application(GlassStarter)
+    elseif(APPLE)
         set_target_properties(GlassStarter PROPERTIES
             MACOSX_BUNDLE TRUE
             MACOSX_BUNDLE_BUNDLE_NAME "GlassStarter"
@@ -129,14 +173,18 @@ if(LG_BUILD_STARTER)
 endif()
 
 option(LG_BUILD_TESTS "Build customization and interaction tests" OFF)
-if(LG_BUILD_TESTS)
+if(LG_BUILD_TESTS AND LG_IOS)
+    add_library(ios_native OBJECT tests/ios_native.mm)
+    target_compile_options(ios_native PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+    target_link_libraries(ios_native PRIVATE LiquidGlass)
+elseif(LG_BUILD_TESTS)
     enable_testing()
     foreach(test IN ITEMS control_customization menu_customization tab_customization
                           field_customization sidebar_customization value_customization layout_customization
                           view_customization selection_customization toolbar_model
                           popup_button text_area scroll_view images presentation platform_services
                           date_picker table_outline menu_bar_view render_plan async_images text_metrics glass_app
-                          behind_window_rim)
+                          behind_window_rim ios_controls ios_bars ios_presentation)
         add_executable(${test} tests/${test}.cpp)
         target_link_libraries(${test} PRIVATE LiquidGlass)
         if(MSVC)
@@ -146,4 +194,9 @@ if(LG_BUILD_TESTS)
         endif()
         add_test(NAME ${test} COMMAND ${test})
     endforeach()
+    find_package(Python3 3.9 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME reference_index COMMAND "${Python3_EXECUTABLE}" -B
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference_index.py")
+    endif()
 endif()

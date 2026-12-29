@@ -142,6 +142,7 @@ struct ProgressTrack {
     bool indeterminate = false, displayedWhenStopped = true, animating = false;
     float period = 1.2f, phase = 0, bandFraction = .3f;
     float controlSize = 20;
+    bool overlay = false;
     void sizeToFit() {
         float size = std::max(0.f, controlSize);
         if (style == Style::Spinning) frame.w = frame.h = size;
@@ -164,7 +165,8 @@ struct ProgressTrack {
         auto paint = [&](Rect r, const ControlPainter& painter, Vec4 color) {
             if (painter) return painter(ctx, out, r, state);
             if (!state.enabled) color.w *= .42f;
-            out.uiMainRects.push_back(makeRectCmd(ctx, r, resolveCornerRadius(radius,std::min(r.w,r.h)),color));
+            (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
+                makeRectCmd(ctx,r,resolveCornerRadius(radius,std::min(r.w,r.h)),color));
         };
         auto track = trackColor.value_or(theme.borderedIdle);
         auto active = fillColor.value_or(theme.accentBlue);

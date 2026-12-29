@@ -84,7 +84,7 @@ namespace KeyCode {
     inline constexpr uint32_t UpArrow       = 126;
 } // namespace KeyCode
 
-// Native OS clipboard helpers (macOS NSPasteboard / Windows Win32 / Linux X11).
+// Native OS clipboard helpers.
 std::string getClipboardText();
 void setClipboardText(const std::string& text);
 
@@ -785,6 +785,13 @@ public:
     bool prefersReducedMotion() const { return preferences_.reduceMotion.value_or(false); }
     float displayHeadroom() const { return displayHeadroom_; }
     Vec4 behindWindowTint() const { return behindWindowTint_; }
+    // Hosts with a software keyboard can follow the focused text editor.
+    virtual bool wantsTextInput() const { return false; }
+    virtual bool secureTextInput() const { return false; }
+    virtual bool hasTextInput() const { return wantsTextInput(); }
+    // Called before setViewport when the device, safe area or layout direction changes.
+    virtual void onSafeAreaChanged(Insets, bool /*rightToLeft*/) {}
+    virtual void onInterfaceStyleChanged(bool /*dark*/) {}
     virtual void onDisplayHeadroomChanged(float) {}
     virtual void onBehindWindowTintChanged(Vec4) {}
     virtual void onSystemPreferencesChanged(const SystemPreferences&) {}

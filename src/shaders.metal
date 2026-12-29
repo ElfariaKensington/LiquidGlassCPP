@@ -160,9 +160,12 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
         float2 local = pt - float2(s.cx, s.cy);
         float di;
         if (s.radius < -0.5) {
-            // Upward (-1) or downward (-2) Popover Beak primitive seamlessly merged via smin.
-            if (s.radius < -1.5) local.y = -local.y;
-            di = sdUpArrow(local, s.hx * s.scale, s.hy * s.scale);
+            // Popover tips use physical up/down/left/right (-1 through -4).
+            bool sideways = s.radius < -2.5;
+            if (sideways) local = local.yx;
+            if (s.radius < (sideways ? -3.5 : -1.5)) local.y = -local.y;
+            di = sdUpArrow(local, (sideways ? s.hy : s.hx) * s.scale,
+                                  (sideways ? s.hx : s.hy) * s.scale);
         } else {
             float sx = max(0.5, s.scale * s.stretchX);
             float sy = max(0.5, s.scale * s.stretchY);
@@ -491,6 +494,24 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         return glassStraightOut(float4(track.rgb, track.a * coverage * (1.0 - cmd.transparency)));
     }
 
+    // Reflect each axis independently, including corners wider than the source.
+    if (cmd.toolbarSurface == 6u && cmd.shapeCount == 2u) {
+        float2 outer = abs(pt - float2(cmd.shapes[0].cx, cmd.shapes[0].cy)) - float2(cmd.shapes[0].hx, cmd.shapes[0].hy);
+        float2 center = float2(cmd.shapes[1].cx, cmd.shapes[1].cy);
+        float2 extent = max(float2(cmd.shapes[1].hx, cmd.shapes[1].hy), float2(0.001, 0.001));
+        float2 inner = abs(pt - center) - extent;
+        if (max(outer.x, outer.y) > 0.0 || max(inner.x, inner.y) <= 0.0) discard_fragment();
+        float2 tile = (pt - center + extent) / (4.0 * extent);
+        float2 folded = center + extent * (1.0 - 4.0 * abs(fract(tile) - 0.5));
+        float2 uv = sourceUV + (folded - pt) / viewport;
+        float4 sample = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, cmd.blurMix);
+        float keep = 1.0 - cmd.transparency;
+        GlassFragOut result;
+        result.color = sample * keep;
+        result.erase = float4(0.0, 0.0, 0.0, sample.a * keep);
+        return result;
+    }
+
     if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
         float xMin = cmd.shapes[0].cx - cmd.shapes[0].hx;
         float xMax = cmd.shapes[0].cx + cmd.shapes[0].hx;
@@ -502,6 +523,11 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         if (edgeH > 0.5) {
             float solidEnd = max(yTop, yBot - edgeH);
             float u = clamp((pt.y - solidEnd) / max(1.0, yBot - solidEnd), 0.0, 1.0);
+            // Physical bottom, left or right scroll-edge fade. Keep the
+            // existing top toolbar's lens and coverage exactly as before.
+            if (cmd.toolbarSurface == 3u) u = clamp(1.0 - (pt.y - yTop) / edgeH, 0.0, 1.0);
+            if (cmd.toolbarSurface == 4u) u = clamp(1.0 - (xMax - pt.x) / edgeH, 0.0, 1.0);
+            if (cmd.toolbarSurface == 5u) u = clamp(1.0 - (pt.x - xMin) / edgeH, 0.0, 1.0);
             topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
         }
         if (topFade < 0.002) discard_fragment();

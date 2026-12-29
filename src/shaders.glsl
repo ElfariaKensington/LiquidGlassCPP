@@ -231,9 +231,11 @@ float evalGlassGroupSDF(vec2 pt) {
         vec2 p = pt - ph.xy;
         float di;
         if (rs.x < -0.5) {
-            float hw = ph.z * sx;
-            float hh = ph.w * sy;
-            vec2 q = vec2(abs(p.x), rs.x < -1.5 ? -p.y : p.y);
+            bool sideways = rs.x < -2.5;
+            float hw = sideways ? ph.w * sy : ph.z * sx;
+            float hh = sideways ? ph.z * sx : ph.w * sy;
+            vec2 q = sideways ? vec2(abs(p.y), rs.x < -3.5 ? -p.x : p.x)
+                               : vec2(abs(p.x), rs.x < -1.5 ? -p.y : p.y);
             vec2 a = vec2(0.0, -hh * 0.5);
             vec2 b = vec2(hw, hh * 0.5);
             vec2 e = b - a;
@@ -352,6 +354,20 @@ void main() {
         return;
     }
 
+    // Reflect each axis independently, including corners wider than the source.
+    if (cmd.toolbarSurface == 6u && cmd.shapeCount == 2u) {
+        vec2 outer = abs(pt - cmd.shapes[0].posHalf.xy) - cmd.shapes[0].posHalf.zw;
+        vec2 center = cmd.shapes[1].posHalf.xy;
+        vec2 extent = max(cmd.shapes[1].posHalf.zw, vec2(0.001, 0.001));
+        vec2 inner = abs(pt - center) - extent;
+        if (max(outer.x, outer.y) > 0.0 || max(inner.x, inner.y) <= 0.0) discard;
+        vec2 tile = (pt - center + extent) / (4.0 * extent);
+        vec2 folded = center + extent * (1.0 - 4.0 * abs(fract(tile) - 0.5));
+        vec2 uv = folded / viewport;
+        fragColor = vec4(sampleDualBlur(vec2(uv.x, 1.0 - uv.y), cmd.blurMix), 1.0 - cmd.transparency);
+        return;
+    }
+
     if (cmd.refractionHeight < 0.5 && cmd.shapeCount == 1u) {
         float xMin = cmd.shapes[0].posHalf.x - cmd.shapes[0].posHalf.z;
         float xMax = cmd.shapes[0].posHalf.x + cmd.shapes[0].posHalf.z;
@@ -363,6 +379,11 @@ void main() {
         if (edgeH > 0.5) {
             float solidEnd = max(yTop, yBot - edgeH);
             float u = clamp((pt.y - solidEnd) / max(1.0, yBot - solidEnd), 0.0, 1.0);
+            // Physical bottom, left or right scroll-edge fade. Keep the
+            // existing top toolbar's lens and coverage exactly as before.
+            if (cmd.toolbarSurface == 3u) u = clamp(1.0 - (pt.y - yTop) / edgeH, 0.0, 1.0);
+            if (cmd.toolbarSurface == 4u) u = clamp(1.0 - (xMax - pt.x) / edgeH, 0.0, 1.0);
+            if (cmd.toolbarSurface == 5u) u = clamp(1.0 - (pt.x - xMin) / edgeH, 0.0, 1.0);
             topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
         }
         if (topFade < 0.002) discard;

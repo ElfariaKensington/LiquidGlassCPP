@@ -1,6 +1,10 @@
 # LiquidGlassCPP
 
-A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, and native frameless window chrome across **macOS**, **Windows**, and **Linux**.
+A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, native frameless window chrome on **macOS**, **Windows** and **Linux**, and a UIKit + Metal host for **iOS and iPadOS 27**.
+
+## iOS 27 and iPadOS 27
+
+Use [the iOS guide](IOS.md) and [GlassPhone](examples/ios/main.cpp) for the mobile controls. The same C++ models work on desktop. Include `glass_app.hpp` for `lg::ios` controls, or `ios_native.hpp` in Objective-C++ for UIKit objects. The guide covers the Swift API index, iOS 27.1 vertical bars and 27.2 navigation title alignment.
 
 ## Start an application
 
@@ -44,13 +48,14 @@ Interactive glass lifts and stretches with its content by default. Set `button.d
 
 | Platform | Architectures | GPU Backend | Typography & Icons | Window Chrome |
 | --- | --- | --- | --- | --- |
+| **iOS / iPadOS 27+** | `arm64` devices and simulators | Metal + `CAMetalLayer` | CoreText + UIKit symbols | Safe areas, scenes, touch, software keyboard and accessibility |
 | **macOS 14+** | `arm64`, `x86_64`, `universal` | Metal (`RGBA16Float` Extended sRGB / EDR) | CoreText + SF Symbols | Frameless full-size content view + traffic lights |
 | **Windows 10/11** | `x64`, `arm64` | Direct3D 11 (`R16G16B16A16_FLOAT` + scRGB HDR) | DirectWrite + analytic vector SF icons | Frameless rounded DWM window + traffic lights |
 | **Linux** | `x86_64`, `arm64` | OpenGL 3.3 Core (`GL_RGBA16F`) | FreeType + Fontconfig + analytic vector SF icons | Frameless X11 window + traffic lights |
 
 ## Idle rendering
 
-GlassApp skips settled application work before constructing another frame. The macOS host pauses the display link. The Windows and Linux hosts keep pumping platform services and can skip settled app draws. Legacy `PlatformApp` subclasses keep their existing continuous tick contract.
+GlassApp skips settled application work before constructing another frame. The macOS and iOS hosts pause the display link. The Windows and Linux hosts keep pumping platform services and can skip settled app draws. Legacy `PlatformApp` subclasses keep their existing continuous tick contract.
 
 The macOS and Windows window hosts reuse a presented frame when the draw commands and image revisions match. Updates through a shared image, resize, display changes, popup composition, immediate submissions and diagnostic captures still redraw. Custom hosts can use `renderer.renderIfChanged(list)` on these backends and call `renderer.invalidateFrame()` when a drawable needs repainting. The regular `render` and `renderImmediate` calls always submit.
 
@@ -142,6 +147,15 @@ See [images and live frames](CUSTOMIZATION.md#images-and-live-frames) for PNG de
 Use the matching shader file with the rebuilt library. Windows links `windowscodecs` and `ole32`. Linux requires libpng 1.6. CMake enables XInput gestures when Xi development headers and the XInput 2.4 API are available.
 
 ## Building
+
+### iOS (Xcode 27.2 and CMake)
+
+```sh
+cmake -S . -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0
+cmake --build build-ios --config Release --target GlassPhone -- -sdk iphonesimulator
+```
+
+Open the generated project to choose a device and signing team. To run the same gallery on a desktop backend, build with `-DLG_BUILD_IOS_EXAMPLE=ON` and launch `GlassPhone`. See [the complete instructions](IOS.md#building).
 
 ### macOS (`build.sh` or CMake)
 

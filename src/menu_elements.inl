@@ -26,6 +26,8 @@ class ContextMenu {
         float indentWidth = 12, subtitleSize = 11;
         std::optional<Vec4> subtitleColor, badgeColor;
         float maximumHeight = 0; // Zero uses the available viewport.
+        bool allowsTypeSelect = false;
+        float typeSelectInterval = .75f;
     } style;
 
     // Matches the active panel's InputEvent::ch and exact modifiers.
@@ -93,6 +95,13 @@ class ContextMenu {
         std::string onSymbol = "sf:checkmark", offSymbol{}, mixedSymbol = "−";
         // Return true to consume input. A consumed press captures through release or cancellation.
         std::function<bool(const InputEvent &, Rect)> onInput{};
+
+        bool destructive = false, keepsMenuPresented = false;
+        std::function<void(bool)> highlightStateUpdateHandler{};
+        std::string selectedImage{}, discoverabilityTitle{};
+        const std::string& displayedImage() const {
+            return checked && !selectedImage.empty() ? selectedImage : symbol;
+        }
 
         bool isSeparator() const { return label.empty() && !customContent; }
 
@@ -310,6 +319,9 @@ class ContextMenu {
     }
     bool anchored() const { return isOpen() && panels_.front().anchored; }
     bool isAnimatingClose() const { return closingPanel_.has_value(); }
+    bool needsAnimation() const {
+        return isAnimatingClose() || (anchored() && active_.animates && !shown_) || typeRemaining_ > 0;
+    }
 
     void close() {
         epoch_.key.reset();
@@ -358,8 +370,79 @@ class ContextMenu {
         return b;
     }
 
+    // Public read-only geometry of the front panel, including submenus.
+    // Useful for accessibility. Do not retain row pointers across menu edits.
+    size_t presentedItemCount() const { return isOpen() ? panels_.back().items.size() : 0; }
+    const Item* presentedItem(size_t index) const {
+        return index<presentedItemCount() ? &panels_.back().items[index] : nullptr;
+    }
+    Rect presentedItemRect(size_t index) const {
+        if (index>=presentedItemCount()) return {};
+        const auto& panel=panels_.back();
+        auto rect=rowRect(panel,int(index));
+        auto bottom=std::min(rect.bottom(),panel.frame.bottom());
+        rect.y=std::max(rect.y,panel.frame.y);
+        rect.h=std::max(0.f,bottom-rect.y);
+        return rect;
+    }
+    int activatePresentedItem(size_t index) {
+        if (index>=presentedItemCount()) return 0;
+        return activate(int(panels_.size())-1,int(index));
+    }
+
     int input(const InputEvent &ev) {
         if (!isOpen()) return 0;
+        auto lifetime = watch();
+        int result = routeInput(ev);
+        if (!lifetime.expired()) publishHighlight();
+        return result;
+    }
+
+  private:
+    std::function<void(bool)> highlightedHandler_;
+    std::vector<int> highlightedPath_;
+    std::string typePrefix_;
+    float typeRemaining_ = 0;
+    void publishHighlight() {
+        auto row = highlightedItem();
+        if (!highlightedHandler_ && (!row || !row->highlightStateUpdateHandler)) return;
+        std::vector<int> path;
+        for (auto& panel : panels_) path.push_back(panel.selected);
+        if (path == highlightedPath_) return;
+        highlightedPath_ = std::move(path);
+        auto previous = std::exchange(highlightedHandler_, row ? row->highlightStateUpdateHandler : nullptr);
+        auto current = highlightedHandler_;
+        auto lifetime = watch();
+        if (previous) previous(false);
+        if (!lifetime.expired() && current) current(true);
+    }
+    void typeSelect(const InputEvent& ev) {
+        if (ev.cmd || ev.alt || ev.ctrl || !active_.allowsTypeSelect || !isOpen()) return;
+        std::string addition = ev.text;
+        if (addition.empty() && ev.ch >= ' ') addition.push_back(ev.ch);
+        if (addition.empty() || (unsigned char)addition.front() < 32) return;
+        auto& panel = panels_.back();
+        auto match = [&](const std::string& prefix) {
+            for (int i = 0; i < int(panel.items.size()); ++i) {
+                auto& item = panel.items[i];
+                if (selectable(item) && item.label.size() >= prefix.size() &&
+                    std::equal(prefix.begin(), prefix.end(), item.label.begin(), [](unsigned char a, unsigned char b) {
+                        return std::tolower(a) == std::tolower(b);
+                    })) {
+                    selectRow(panel,i,1);
+                    return true;
+                }
+            }
+            return false;
+        };
+        typePrefix_ += addition;
+        if (!match(typePrefix_)) {
+            typePrefix_ = std::move(addition);
+            if (!match(typePrefix_)) typePrefix_.clear();
+        }
+        typeRemaining_ = std::max(.01f,active_.typeSelectInterval);
+    }
+    int routeInput(const InputEvent &ev) {
         if (dispatchRowInput(ev)) return 0;
         switch (ev.type) {
         case InputEvent::FocusLost:
@@ -386,6 +469,7 @@ class ContextMenu {
                         return activate(int(panels_.size()) - 1, i);
                 if (auto item = shortcutMatch(panels_.front().items, ev)) return send(*item, active_.selectionMode);
             }
+            typeSelect(ev);
             return keyInput(ev.keyCode);
         case InputEvent::MouseMove:
             if ((Vec2{ev.x, ev.y} - pressOrigin_).lenSq() > 16.0f) moved_ = true;
@@ -460,8 +544,10 @@ class ContextMenu {
         }
     }
 
+  public:
     void tick(float dt) {
         if (dt <= 0.0f) return;
+        if (typeRemaining_ > 0 && (typeRemaining_ -= dt) <= 0) typePrefix_.clear();
         if (closingPanel_) {
             if (!closingStyle_.revealCurve) {
                 stepPopoverSpring(closingPanel_->reveal, false, dt);
@@ -576,8 +662,8 @@ class ContextMenu {
                     labelX = iconOrigin + 36;
                 } else if (image && item.reserveIcon) {
                     labelX = iconOrigin + 35;
-                } else if (image && !item.symbol.empty()) {
-                    putTextCmd(ctx, out, item.symbol, iconOrigin + (item.prominent ? 23.5f : 22.f), row.center().y,
+                } else if (image && !item.displayedImage().empty()) {
+                    putTextCmd(ctx, out, item.displayedImage(), iconOrigin + (item.prominent ? 23.5f : 22.f), row.center().y,
                                item.symbolSize, FontWeight::Regular, color, 1, 2,
                                {left, top, right - left, bottom - top});
                     labelX = iconOrigin + (item.prominent ? 38.f : 35.f);
@@ -650,7 +736,7 @@ class ContextMenu {
         }
         auto color = theme.textPrimary;
         if (anchored) color.w = std::min(color.w, .88f);
-        return item.textColor.value_or(active_.textColor.value_or(color));
+        return item.textColor.value_or(item.destructive ? Vec4::hex(0xff3b30) : active_.textColor.value_or(color));
     }
 
     void drawTitle(const ElementContext &ctx, DrawList &out, Renderer *renderer, const Item &item, float x,
@@ -794,12 +880,12 @@ class ContextMenu {
             }
             float origin = r.x + indent(item) * xf.scale;
             bool image = item.imageVisible.value_or(st.showsImages) &&
-                         (item.artwork || item.reserveIcon || !item.symbol.empty());
+                         (item.artwork || item.reserveIcon || !item.displayedImage().empty());
             if (image && item.artwork) {
                 float x = row.x + indent(item) + (st.showsStateColumn && panel.checked >= 0 ? 14 : 0);
                 if (!drawArtwork(ctx, out, item, {x + 4.5f, row.center().y - 8, 16, 16}, rowClip, xf)) return;
-            } else if (image && !item.symbol.empty())
-                label(item.symbol, origin + 12.5f * xf.scale, item.symbolSize, fg, 1, rowClip);
+            } else if (image && !item.displayedImage().empty())
+                label(item.displayedImage(), origin + 12.5f * xf.scale, item.symbolSize, fg, 1, rowClip);
             float start = origin + (image ? 26 : 9) * xf.scale;
             float end = r.right() - (!item.children.empty() ? 20 : 9) * xf.scale;
             if (!item.children.empty())
@@ -861,9 +947,14 @@ class ContextMenu {
             closingPanel_.reset();
         }
         panels_.clear();
+        auto unhighlight = std::exchange(highlightedHandler_, {});
+        highlightedPath_.clear();
+        typePrefix_.clear();
+        typeRemaining_ = 0;
         shown_ = pressed_ = initialRelease_ = moved_ = false;
         auto cancel = std::exchange(capture_, {});
         auto callback = onClose;
+        if (unhighlight) unhighlight(false);
         if (cancel) cancel(InputEvent::signal(InputEvent::Cancel), capturedRow_);
         if (open && callback) callback();
     }
@@ -942,17 +1033,20 @@ class ContextMenu {
         // persist the user's choice across snapshots, including nested menus.
         if (mode != SelectionMode::Manual && !item.selectionGroup.empty() && item.id > 0) {
             const bool next = mode == SelectionMode::SelectOne || !item.checked || item.mixed;
-            visit(items, [&](Item &candidate) {
+            auto update = [&](Item &candidate) {
                 if (candidate.selectionGroup != item.selectionGroup || candidate.id <= 0) return;
                 if (candidate.id != item.id && mode == SelectionMode::SelectAny) return;
                 candidate.mixed = false;
                 candidate.checked = candidate.id == item.id && next;
-            });
+            };
+            visit(items, update);
+            if (item.keepsMenuPresented)
+                for (auto& panel : panels_) visit(panel.items, update);
         }
         int id = item.id;
         auto callback = item.action;
         if (!callback && id <= 0) return 0;
-        close();
+        if (!item.keepsMenuPresented) close();
         if (callback) callback();
         return callback ? 0 : id;
     }

@@ -87,7 +87,7 @@ struct alignas(16) GlassCmdGPU {
     float hoverRimBias; // 0..1, suppress broad hover lighting while preserving the rim
     uint32_t menuSurface = 0; // Context menu material has a narrow contact line and broad shadow.
     float tabContact = 0; // Nonzero for the selected tab. Controls the narrow outer contour.
-    uint32_t toolbarSurface = 0;
+    uint32_t toolbarSurface = 0; // 1–2 toolbar, 3–5 bottom/left/right fade, 6 mirrored extension
     float transparency = 0; // Final coverage reduction, including material, lens and shadow.
     // Linear SDR-relative exposure and the display's actual linear headroom.
     // Resting sheen is opt-in via exposure > 1.0; strength scales the fine rim.

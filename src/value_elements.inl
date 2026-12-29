@@ -10,6 +10,7 @@ template<class D, class T, class Config> class ValueControl {
     const D& control() const { return static_cast<const D&>(*this); }
     T current_{}, original_{};
     Animated<float> position_{0};
+    bool animatingAssignment_ = false;
     Spring1D lift_;
     LiquidGelWobble gel_;
 
@@ -22,18 +23,21 @@ template<class D, class T, class Config> class ValueControl {
     bool commits() const { return true; }
 
   private:
-    void update(T next, Edit edit) {
+    void update(T next, Edit edit, std::optional<bool> explicitMotion = {}) {
         auto old = value();
         current_ = control().normalize(next);
         float target = float(current_);
         if (edit == Edit::Drag) target = control().dragPosition(target);
-        bool animate = edit == Edit::Assign || edit == Edit::Key || edit == Edit::End;
-        if (animated && animate && (current_ != old ||
-            (edit == Edit::End && position_.value() != target)))
+        bool animate = explicitMotion.value_or(animated) &&
+                       (edit == Edit::Assign || edit == Edit::Key || edit == Edit::End);
+        if (!animate) {
+            position_.snap(target);
+            animatingAssignment_ = false;
+        } else if (current_ != old || (edit == Edit::End && position_.value() != target)) {
             position_.animateTo(target, transition.value_or(Playback{
                 config.spring.response, Animation::spring(1, config.spring.damping)}));
-        else if (!animate || !animated)
-            position_.snap(target);
+            animatingAssignment_ = !animated && position_.running();
+        }
         if (edit == Edit::Assign) return;
         // Copy everything before dispatch. A callback may remove the control.
         auto result = current_;
@@ -43,9 +47,13 @@ template<class D, class T, class Config> class ValueControl {
         bool commit = edit == Edit::Key || (edit == Edit::End && control().commits());
         bool notify = continuous || edit == Edit::Key ? result != old : commit && result != original_;
         control().settle(edit, result, notify, commit);
+        std::function<void()> action;
+        if constexpr (requires { control().segmentAction(result); })
+            if (commit) action = control().segmentAction(result);
         if (edit == Edit::Begin && editing) editing(true);
         if (notify && changed) changed(result);
         if (commit && committed) committed(result);
+        if (action) action();
         if ((edit == Edit::End || edit == Edit::Cancel) && editing) editing(false);
     }
     void cancel() {
@@ -57,7 +65,7 @@ template<class D, class T, class Config> class ValueControl {
     ControlState state_;
     float pointerX_ = 0, downX_ = 0;
     float position() const {
-        return state_.pressed || (animated && position_.running()) ? position_.value() : float(value());
+        return state_.pressed || ((animated || animatingAssignment_) && position_.running()) ? position_.value() : float(value());
     }
     Rect scaled(Rect r) const {
         float scale = state_.pressed ? config.spring.pressScale : state_.hovered ? config.spring.hoverScale : 1;
@@ -125,6 +133,10 @@ template<class D, class T, class Config> class ValueControl {
         if (state_.pressed && control().normalize(v) != value()) original_ = control().normalize(v);
         update(v, Edit::Assign);
     }
+    void setValue(T v, bool animate) {
+        if (state_.pressed && control().normalize(v) != value()) original_ = control().normalize(v);
+        update(v, Edit::Assign, animate);
+    }
     ControlState state() const {
         auto s = state_;
         s.selected = control().selected();
@@ -137,7 +149,7 @@ template<class D, class T, class Config> class ValueControl {
         if (!enabled) blur();
     }
     bool needsAnimation() const {
-        if (!animated) return false;
+        if (!animated) return animatingAssignment_ && position_.running();
         // Once the lens has retracted its invisible gel need not keep
         // waking the window. The next gesture starts with a fresh tracker.
         return position_.running() || lift_.moving() || lift_.target != float(state_.pressed) ||
@@ -145,8 +157,10 @@ template<class D, class T, class Config> class ValueControl {
     }
     void tick(float seconds, bool reducedMotion = false) {
         if (seconds <= 0) return;
-        if (animated && !reducedMotion) {
+        if ((animated || animatingAssignment_) && !reducedMotion) {
             position_.tick(seconds);
+            if (!position_.running()) animatingAssignment_ = false;
+            if (!animated) return;
             // A quick switch click can begin and end between frames.
             // Keep the standard lens spring active during the thumb travel.
             bool lifting = state_.pressed;
@@ -155,6 +169,7 @@ template<class D, class T, class Config> class ValueControl {
             stepLensBubbleSpring(lift_, lifting, seconds);
             gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
         } else {
+            animatingAssignment_ = false;
             if (!state_.pressed) position_.snap(float(value()));
             lift_.snap(state_.pressed);
             gel_.reset();
@@ -212,28 +227,46 @@ inline int arrowDirection(uint32_t key) {
 class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
     friend class detail::ValueControl<Slider, float, SliderConfig>;
     float low_ = 0, high_ = 1, step_ = 0, grab_ = 0;
-    bool accepts(float) const { return high_ > low_; }
+    bool accepts(float) const { return enabledHigh() > enabledLow(); }
     bool acceptsAlt() const { return altIncrement > 0; }
     bool selected() const { return false; }
-    float normalize(float x) const {
-        if (snapToTicks && ticks > 0) return closestTickValue(x);
-        if (x <= low_) return low_;
-        if (x >= high_) return high_;
-        if (step_ > 0) x = low_ + std::round((x - low_) / step_) * step_;
-        return clampf(x, low_, high_);
+    float enabledLow() const {
+        return trackConfiguration && trackConfiguration->enabledRange ?
+            clampf(trackConfiguration->enabledRange->first, low_, high_) : low_;
     }
-    float length() const { return vertical ? frame.h : frame.w; }
-    float axis(const InputEvent& e) const { return vertical ? frame.bottom() - e.y : e.x - frame.x; }
-    float half() const { return clampf(config.thumbWidth / 2, 0, length() / 2); }
+    float enabledHigh() const {
+        return trackConfiguration && trackConfiguration->enabledRange ?
+            clampf(trackConfiguration->enabledRange->second, enabledLow(), high_) : high_;
+    }
+    bool snaps() const {
+        return trackConfiguration ? trackConfiguration->allowsTickValuesOnly : snapToTicks;
+    }
+    float normalize(float x) const {
+        if (snaps() && tickCount() > 0) return closestTickValue(x);
+        if (x <= enabledLow()) return enabledLow();
+        if (x >= enabledHigh()) return enabledHigh();
+        if (step_ > 0) x = low_ + std::round((x - low_) / step_) * step_;
+        return clampf(x, enabledLow(), enabledHigh());
+    }
+    float imageSpace(bool minimum) const {
+        const auto& image = minimum ? minimumValueImage : maximumValueImage;
+        return image.empty() ? 0.f : std::min(std::max(0.f, imageSize + imagePadding),
+                                             std::max(0.f, vertical ? frame.h : frame.w) * .4f);
+    }
+    float length() const { return (vertical ? frame.h : frame.w) - imageSpace(true) - imageSpace(false); }
+    float axis(const InputEvent& e) const {
+        return (vertical ? frame.bottom() - e.y : rightToLeft ? frame.right() - e.x : e.x - frame.x) - imageSpace(true);
+    }
+    float half() const {
+        return sliderStyle == Style::Thumbless ? 0 : clampf(config.thumbWidth / 2, 0, length() / 2);
+    }
     float center(float v) const {
         float t = high_ > low_ ? clampf((v - low_) / (high_ - low_), 0, 1) : 0;
         return lerpf(half(), length() - half(), t);
     }
-    float screen(float offset) const { return vertical ? frame.bottom() - offset : frame.x + offset; }
-    Rect trackRect() const {
-        Rect r = bounds();
-        float h = std::max(0.f, config.trackHeight);
-        return vertical ? Rect{r.center().x - h / 2, r.y, h, r.h} : Rect{r.x, r.center().y - h / 2, r.w, h};
+    float screen(float offset) const {
+        offset += imageSpace(true);
+        return vertical ? frame.bottom() - offset : rightToLeft ? frame.right() - offset : frame.x + offset;
     }
     float pointer(const InputEvent& e, float original) {
         if (e.type == InputEvent::MouseDown) {
@@ -249,14 +282,73 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         if (e.keyCode == KeyCode::End) return high_;
         int dir = detail::arrowDirection(e.keyCode);
         if (!dir) return {};
+        if (!vertical && rightToLeft && (e.keyCode == KeyCode::LeftArrow || e.keyCode == KeyCode::RightArrow))
+            dir = -dir;
         if (e.alt) return value() + dir * altIncrement;
-        if (snapToTicks && ticks > 1) return value() + dir * (high_ - low_) / (ticks - 1);
+        if (snaps() && trackConfiguration && tickCount()) {
+            float v = value(), next = v;
+            for (const auto& tick : trackConfiguration->ticks) {
+                if (tick.position < enabledLow() || tick.position > enabledHigh()) continue;
+                if ((tick.position - v)*dir > 0 && (next == v || (tick.position - next)*dir < 0))
+                    next = tick.position;
+            }
+            return next;
+        }
+        if (!trackConfiguration && snapToTicks && ticks > 1) return value() + dir * (high_ - low_) / (ticks - 1);
         if (step_ > 0 && dir < 0 && value() == high_)
             return low_ + (std::ceil((high_ - low_) / step_) - 1) * step_;
         return value() + dir * (step_ > 0 ? step_ : (high_ - low_) / 100);
     }
 
   public:
+    enum class Style { Default, Thumbless };
+    Style sliderStyle = Style::Default;
+    bool rightToLeft = false;
+    std::string minimumValueImage, maximumValueImage;
+    std::optional<Vec4> minimumValueImageTintColor, maximumValueImageTintColor;
+    float imageSize = 17, imagePadding = 8;
+    struct TrackConfiguration {
+        struct Tick {
+            float position;
+            std::string title, image;
+        };
+        bool allowsTickValuesOnly = true;
+        float neutralValue = 0;
+        std::optional<std::pair<float,float>> enabledRange;
+        std::vector<Tick> ticks;
+        static TrackConfiguration evenlySpaced(int count, float low = 0, float high = 1) {
+            TrackConfiguration result;
+            for (int i = 0; i < count; ++i)
+                result.ticks.push_back({lerpf(low, high, count == 1 ? .5f : float(i)/(count-1)), {}, {}});
+            return result;
+        }
+    };
+    // Positions, the neutral point and enabled endpoints are in the same units as value().
+    std::optional<TrackConfiguration> trackConfiguration;
+    std::function<void(const ElementContext&, DrawList&, Rect, ControlState, int)> drawTick;
+    int tickCount() const { return trackConfiguration ? int(trackConfiguration->ticks.size()) : ticks; }
+    Rect trackRect() const {
+        Rect r = bounds();
+        float h = std::max(0.f, config.trackHeight);
+        if (sliderStyle == Style::Thumbless && state_.pressed) h *= 1.65f;
+        float start = std::min(screen(0), screen(length()));
+        return vertical ? Rect{r.center().x - h / 2, start, h, length()}
+                        : Rect{start, r.center().y - h / 2, length(), h};
+    }
+    Rect thumbRect(float value) const {
+        if (sliderStyle == Style::Thumbless) return {};
+        auto track = trackRect();
+        float x = screen(center(value)), w = config.thumbWidth, h = config.thumbHeight;
+        return vertical ? Rect{track.center().x - h/2, x - w/2, h, w}
+                        : Rect{x - w/2, track.center().y - h/2, w, h};
+    }
+    Rect valueImageRect(bool minimum) const {
+        if (imageSpace(minimum) <= 0) return {};
+        auto r = bounds();
+        float d = std::min(std::max(0.f, imageSize), imageSpace(minimum));
+        if (vertical) return {r.center().x - d/2, minimum ? r.bottom() - d : r.y, d, d};
+        return {minimum != rightToLeft ? r.x : r.right() - d, r.center().y - d/2, d, d};
+    }
     enum class TickPosition { Before, After }; // Above/below, or left/right for vertical tracks.
     TickPosition tickPosition = TickPosition::After;
     int ticks = 0;
@@ -266,16 +358,32 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
     float minimum() const { return low_; }
     float maximum() const { return high_; }
     float tickValue(int i) const {
+        if (trackConfiguration) {
+            if (i < 0 || i >= tickCount()) return low_;
+            return clampf(trackConfiguration->ticks[i].position, low_, high_);
+        }
         if (ticks <= 0) return low_;
         return lerpf(low_, high_, ticks == 1 ? .5f : clampf(float(i) / (ticks - 1), 0, 1));
     }
     float closestTickValue(float v) const {
+        if (trackConfiguration) {
+            float closest = clampf(v, enabledLow(), enabledHigh()), distance = INFINITY;
+            for (const auto& tick : trackConfiguration->ticks) {
+                if (tick.position < enabledLow() || tick.position > enabledHigh()) continue;
+                float d = std::abs(tick.position - v);
+                if (d < distance || (d == distance && tick.position > closest)) {
+                    closest = tick.position;
+                    distance = d;
+                }
+            }
+            return closest;
+        }
         if (ticks <= 0 || high_ <= low_) return clampf(v, low_, high_);
         float t = clampf((v - low_) / (high_ - low_), 0, 1);
         return tickValue(int(std::round(t * (ticks - 1))));
     }
     Rect tickRect(int i) const {
-        if (i < 0 || i >= ticks) return {};
+        if (i < 0 || i >= tickCount()) return {};
         auto track = trackRect();
         float x = screen(center(tickValue(i)));
         bool before = tickPosition == TickPosition::Before;
@@ -283,7 +391,7 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         return {x - 1, before ? track.y - 9 : track.bottom() + 4, 2, 5};
     }
     int tickAt(Vec2 point) const {
-        for (int i = 0; i < ticks; ++i)
+        for (int i = 0; i < tickCount(); ++i)
             if (tickRect(i).contains(point)) return i;
         return -1;
     }
@@ -304,25 +412,63 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         if (r.w <= 0 || r.h <= 0) return;
         auto theme = themeFor(c);
         Rect track = trackRect();
-        float x = screen(center(position()));
+        float displayed = clampf(position(), enabledLow(), enabledHigh());
+        float x = screen(center(displayed));
+        auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
+        for (bool minimum : {true,false}) {
+            auto slot = valueImageRect(minimum);
+            if (slot.w > 0) putTextCmd(c, out, minimum ? minimumValueImage : maximumValueImage,
+                slot.center().x, slot.center().y, slot.w, FontWeight::Regular,
+                ink((minimum ? minimumValueImageTintColor : maximumValueImageTintColor).value_or(theme.textSecondary)),
+                1, overlay ? 2 : 1);
+        }
         if (drawTrack) drawTrack(c, out, track, state());
         else {
             float radius = resolveCornerRadius(config.trackRadius, std::min(track.w, track.h));
             auto bg = config.trackColor.value_or(toolbarInk(c, c.darkMode ? .16f : .12f));
-            out.uiMainRects.push_back(makeRectCmd(c, track, radius, ink(bg)));
-            float start = screen(neutralValue ? center(*neutralValue) : 0);
-            if (neutralValue || position() > low_) {
-                float end = !neutralValue && position() >= high_ ? screen(length()) : x;
+            rects.push_back(makeRectCmd(c, track, radius, ink(bg)));
+            auto neutral = trackConfiguration ? std::optional<float>(trackConfiguration->neutralValue) : neutralValue;
+            float start = screen(neutral ? center(*neutral) : 0);
+            if (neutral || displayed > low_) {
+                float end = !neutral && displayed >= high_ ? screen(length()) : x;
                 float first = std::min(start, end), span = std::abs(end - start);
                 Rect fill = vertical ? Rect{track.x, first, track.w, span} : Rect{first, track.y, span, track.h};
-                if (span > 0) out.uiMainRects.push_back(makeRectCmd(c, fill, radius,
+                if (span > 0) rects.push_back(makeRectCmd(c, fill, radius,
                     ink(config.fillColor.value_or(theme.accentBlue))));
             }
-            for (int i = 0; i < ticks; ++i)
-                out.uiMainRects.push_back(makeRectCmd(c, tickRect(i), 1, ink(config.tickColor.value_or(theme.separator))));
+            if (trackConfiguration && trackConfiguration->enabledRange) {
+                for (auto [from,to] : {std::pair{0.f, enabledLow() > low_ ? center(enabledLow()) : 0.f},
+                                      std::pair{enabledHigh() < high_ ? center(enabledHigh()) : length(), length()}}) {
+                    if (to <= from) continue;
+                    float p = std::min(screen(from), screen(to));
+                    Rect disabled = vertical ? Rect{track.x,p,track.w,to-from} : Rect{p,track.y,to-from,track.h};
+                    rects.push_back(makeRectCmd(c, disabled, radius, toolbarInk(c,.16f)));
+                }
+            }
+            for (int i = 0; i < tickCount(); ++i) {
+                auto s = state();
+                s.enabled &= tickValue(i) >= enabledLow() && tickValue(i) <= enabledHigh();
+                auto mark = tickRect(i);
+                if (drawTick) { drawTick(c, out, mark, s, i); continue; }
+                auto color = config.tickColor.value_or(theme.textSecondary);
+                if (!s.enabled) color.w *= .42f;
+                rects.push_back(makeRectCmd(c, mark, 1, trackConfiguration ? color : ink(config.tickColor.value_or(theme.separator))));
+                if (!trackConfiguration) continue;
+                const auto& tick = trackConfiguration->ticks[i];
+                float side = tickPosition == TickPosition::Before ? -1.f : 1.f;
+                auto p = mark.center() + (vertical ? Vec2{side*11,0} : Vec2{0,side*11});
+                if (!tick.image.empty()) putTextCmd(c, out, tick.image, p.x, p.y, 12, FontWeight::Regular,
+                                                   color, 1, overlay ? 2 : 1);
+                if (!tick.title.empty()) {
+                    if (!tick.image.empty()) p = p + (vertical ? Vec2{side*13,0} : Vec2{0,side*13});
+                    putTextCmd(c, out, tick.title, p.x, p.y, 11, FontWeight::Regular,
+                               color, vertical ? (side < 0 ? 2 : 0) : 1, overlay ? 2 : 1);
+                }
+            }
         }
-        knob(c, out, track, x, config.thumbWidth, config.thumbHeight,
-             config.thumbColor.value_or(Vec4::hex(0xffffff)), config.enableGelWobble, vertical);
+        if (sliderStyle != Style::Thumbless)
+            knob(c, out, track, x, config.thumbWidth, config.thumbHeight,
+                 config.thumbColor.value_or(Vec4::hex(0xffffff)), config.enableGelWobble, vertical);
         finish(c, out, r);
     }
 };
@@ -400,6 +546,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     enum class Distribution { FillEqually, Fit, Fill, FillProportionally };
     enum class Alignment { Leading, Center, Trailing };
     TrackingMode trackingMode = TrackingMode::SelectOne;
+    bool allowsEmptySelection = false;
     Distribution distribution = Distribution::FillEqually;
     std::vector<std::string> labels;
     // Return the intrinsic width in points, including padding, for non-equal layouts.
@@ -412,6 +559,9 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         bool enabled = true, selected = false;
         int tag = 0;
         Alignment alignment = Alignment::Center;
+        Vec2 contentOffset{};
+        std::string image;
+        std::function<void()> action;
     };
     std::vector<Segment> options_;
     const Segment& option(size_t i) const {
@@ -422,7 +572,9 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         options_.resize(labels.size());
         return options_[i];
     }
-    int normalize(int x) const { return labels.empty() ? -1 : std::clamp(x, 0, int(labels.size()) - 1); }
+    int normalize(int x) const {
+        return labels.empty() || (allowsEmptySelection && x < 0) ? -1 : std::min(int(labels.size())-1, std::max(0,x));
+    }
     bool selected() const {
         for (size_t i = 0; i < labels.size(); ++i)
             if (isSegmentSelected(i)) return true;
@@ -516,17 +668,59 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         if (drawThumb) drawThumb(c, out, thumb, s);
         else if (config.useGlassThumb) {
             GlassEffect effect;
+            effect.overlay = overlay;
             effect.radius = config.thumbRadius;
             effect.style = config.thumbGlass;
             if (config.activeColor) effect.style.fillColor = ink(*config.activeColor);
             effect.draw(c, out, thumb, s);
         } else {
-            out.uiMainRects.push_back(makeRectCmd(c, thumb, resolveCornerRadius(config.thumbRadius, thumb.h),
+            (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(makeRectCmd(c, thumb, resolveCornerRadius(config.thumbRadius, thumb.h),
                                                   ink(config.activeColor.value_or(themeFor(c).accentBlue))));
         }
     }
 
   public:
+    size_t numberOfSegments() const { return labels.size(); }
+    bool insertSegment(size_t index, std::string title, std::string image = {}, std::function<void()> action = {}) {
+        if (index > labels.size()) return false;
+        if (state_.pressed) input(InputEvent::signal(InputEvent::Cancel));
+        int selected = value();
+        options_.resize(labels.size());
+        Segment item;
+        item.image = std::move(image);
+        item.action = std::move(action);
+        options_.insert(options_.begin() + index, std::move(item));
+        labels.insert(labels.begin() + index, std::move(title));
+        setValue(selected >= int(index) ? selected + 1 : selected, false);
+        return true;
+    }
+    bool removeSegment(size_t index) {
+        if (index >= labels.size()) return false;
+        if (state_.pressed) input(InputEvent::signal(InputEvent::Cancel));
+        int selected = value();
+        options_.resize(labels.size());
+        options_.erase(options_.begin() + index);
+        labels.erase(labels.begin() + index);
+        if (allowsEmptySelection && selected == int(index)) selected = -1;
+        setValue(selected > int(index) ? selected - 1 : selected, false);
+        return true;
+    }
+    void removeAllSegments() {
+        if (state_.pressed) input(InputEvent::signal(InputEvent::Cancel));
+        options_.clear();
+        labels.clear();
+        setValue(-1, false);
+    }
+    void setSegmentAction(size_t i, std::function<void()> action) {
+        if (i < labels.size()) edit(i).action = std::move(action);
+    }
+    std::function<void()> segmentAction(size_t i) const { return option(i).action; }
+    void setSegmentImage(size_t i, std::string image) {
+        if (i < labels.size()) edit(i).image = std::move(image);
+    }
+    const std::string& segmentImage(size_t i) const { return option(i).image; }
+    void setContentOffset(size_t i, Vec2 offset) { if (i < labels.size()) edit(i).contentOffset = offset; }
+    Vec2 contentOffset(size_t i) const { return option(i).contentOffset; }
     void setSegmentEnabled(size_t i, bool active) {
         if (i >= labels.size()) return;
         edit(i).enabled = active;
@@ -536,7 +730,10 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     void setSegmentSelected(size_t i, bool active) {
         if (i >= labels.size()) return;
         if (trackingMode == TrackingMode::SelectAny) edit(i).selected = active;
-        if (trackingMode == TrackingMode::SelectOne && active) setValue(int(i));
+        if (trackingMode == TrackingMode::SelectOne) {
+            if (active) setValue(int(i));
+            else if (allowsEmptySelection && value()==int(i)) setValue(-1,false);
+        }
     }
     bool isSegmentSelected(size_t i) const {
         if (i >= labels.size()) return false;
@@ -544,6 +741,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         bool preview = state_.pressed && state_.hovered && candidate_ == int(i);
         return trackingMode == TrackingMode::Momentary ? preview : option(i).selected != preview;
     }
+    float segmentWidth(size_t i) const { return option(i).width; }
     void setSegmentWidth(size_t i, float width) {
         if (i < labels.size()) edit(i).width = std::max(0.f, width);
     }
@@ -577,6 +775,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         if (drawTrack) drawTrack(c, out, r, group);
         else {
             GlassEffect track;
+            track.overlay = overlay;
             track.radius = config.outerRadius;
             track.style = config.trackGlass;
             if (config.trackColor) track.style.fillColor = ink(*config.trackColor);
@@ -584,10 +783,11 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
             for (size_t i = 1; i < labels.size(); ++i) {
                 if (isSegmentSelected(i) || isSegmentSelected(i - 1) || slots[i].w <= 0) continue;
                 Rect line{slots[i].x - .5f, r.y + r.h / 4, 1, r.h / 2};
-                out.uiMainRects.push_back(makeRectCmd(c, line, .5f, ink(config.separatorColor.value_or(theme.separator))));
+                (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(
+                    makeRectCmd(c, line, .5f, ink(config.separatorColor.value_or(theme.separator))));
             }
         }
-        if (trackingMode == TrackingMode::SelectOne) {
+        if (trackingMode == TrackingMode::SelectOne && value() >= 0) {
             float x = clampf(position(), 0, float(labels.size() - 1));
             size_t i = size_t(x);
             auto next = std::min(i + 1, slots.size() - 1);
@@ -617,8 +817,11 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
                 float pad = std::min(8.f, slot.w / 2);
                 float x = a == Alignment::Leading ? slot.x + pad :
                           a == Alignment::Trailing ? slot.right() - pad : slot.center().x;
-                putTextCmd(c, out, labels[i], x, slot.center().y, 12.5f, FontWeight::Medium,
-                           color, int(a), 1, {slot.x, slot.y, slot.w, slot.h});
+                auto offset = contentOffset(i);
+                const auto& image = segmentImage(i);
+                putTextCmd(c, out, image.empty() ? labels[i] : image, x + offset.x, slot.center().y + offset.y,
+                           image.empty() ? 12.5f : 16.f, FontWeight::Medium,
+                           color, int(a), overlay ? 2 : 1, {slot.x, slot.y, slot.w, slot.h});
             }
         }
         if (trackingMode == TrackingMode::SelectOne) finish(c, out, r);

@@ -2,6 +2,8 @@
 
 Read [the starter](examples/starter.cpp) before implementing a screen. Use the library target, matching headers and matching platform shader from the same revision. When vendoring, include this guide and the starter alongside the library. Rebuild the application after updating headers or the static library.
 
+For iOS, also read the [iOS guide](IOS.md) and [Gallery](examples/ios/main.cpp). Keep phone and tablet layouts in points and account for safe areas and layout direction. Use `lg::ios::Button` for glass actions and `lg::ios::GlassEffectView` for touch-responsive material without an action. Run the iOS SDK compile checks when available and the desktop gallery captures for portable interaction checks.
+
 ## Keep glass interactive
 
 - Start new windows with `lg::GlassApp` from `glass_app.hpp`. Register controls once and retain their references. Use `app.layout` to update frames in points.

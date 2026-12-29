@@ -1,4 +1,4 @@
-"""Build an offline, searchable Swift API reference from the local macOS SDK."""
+"""Build an offline, searchable Swift API reference from a local macOS or iOS SDK."""
 import argparse
 import json
 import platform
@@ -7,7 +7,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-MODULES = ("SwiftUI", "SwiftUICore", "AppKit")
+PLATFORMS = {
+    "macos": ("macOS", "macosx", ("SwiftUI", "SwiftUICore", "AppKit")),
+    "ios": ("iOS", "iphoneos", ("SwiftUI", "SwiftUICore", "UIKit"))
+}
 
 # A link describes a related C++ entry point, never an assertion of API parity.
 # Match by exported path so multiple Swift overloads share the same guidance.
@@ -88,65 +91,96 @@ for owner, target in {
 
 # Keep domain-specific links beside the generator. Later entries refine
 # broad mappings when a control has gained a more specific implementation.
-for mapping in sorted(Path(__file__).parent.glob("*_links.json")):
-    LINKS.update(json.loads(mapping.read_text(encoding="utf-8")))
+def mappings(target):
+    links = LINKS.copy()
+    for path in sorted(Path(__file__).parent.glob("*_links.json")):
+        if path.name != "ios_links.json":
+            links.update(json.loads(path.read_text(encoding="utf-8")))
+    if target == "ios":
+        links.update(json.loads(Path(__file__).with_name("ios_links.json").read_text(encoding="utf-8")))
+    return links
 
 
-def export(folder, version):
-    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
-    for module in MODULES:
-        subprocess.run(["xcrun", "swift-symbolgraph-extract", "-sdk", sdk,
-                        "-target", platform.machine() + "-apple-macosx" + version,
-                        "-module-name", module, "-minimum-access-level", "public",
-                        "-active-platform-availability-only", "-skip-synthesized-members",
-                        "-omit-extension-block-symbols", "-output-dir", str(folder)], check=True)
+def export(folder, version, target, sdk):
+    os_name, _, modules = PLATFORMS[target]
+    triple = "arm64-apple-ios" if target == "ios" else platform.machine() + "-apple-macosx"
+    command = ["xcrun", "swift-symbolgraph-extract"]
+    # Some toolchains print help successfully and exit with status 1.
+    help_text = subprocess.run(command + ["-help"], text=True, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, check=False).stdout
+    options = ["-active-platform-availability-only"] if "-active-platform-availability-only" in help_text else [
+        "-allow-availability-platforms", os_name + ",Swift"]
+    for module in modules:
+        subprocess.run(command + ["-sdk", str(sdk), "-target", triple + version,
+                       "-module-name", module, "-minimum-access-level", "public",
+                       *options, "-skip-synthesized-members", "-omit-extension-block-symbols",
+                       "-output-dir", str(folder)], check=True)
 
 
-def read(folder):
+def availability(symbol, domain):
+    flags = []
+    for entry in symbol.get("availability", []):
+        if entry.get("domain", "").lower() not in (domain.lower(), "*"):
+            continue
+        if entry.get("isUnconditionallyUnavailable"):
+            return None
+        for key in ("introduced", "deprecated", "obsoleted"):
+            if key in entry:
+                v = entry[key]
+                flags.append(key + " " + str(v["major"]) + "." + str(v.get("minor", 0)))
+        if entry.get("isUnconditionallyDeprecated"):
+            flags.append("deprecated")
+    return ", ".join(flags)
+
+
+def read(folder, target, links, objc=False):
+    domain, _, modules = PLATFORMS[target]
+    if objc:
+        modules = ("UIKit",)
     rows, parents, names = {}, {}, {}
     for file in sorted(folder.glob("*.symbols.json")):
-        if file.name.split(".")[0].split("@")[0] not in MODULES:
+        if file.name.split(".")[0].split("@")[0] not in modules:
             continue
         data = json.loads(file.read_bytes())
-        module = data["module"]["name"]
+        module = "UIKit" if objc else data["module"]["name"]
         for s in data["symbols"]:
             path = ".".join(s["pathComponents"])
             signature = "".join(f["spelling"] for f in s.get("declarationFragments", []))
-            flags = []
-            for entry in s.get("availability", []):
-                if entry.get("domain") not in ("macOS", "*"):
-                    continue
-                for key in ("introduced", "deprecated", "obsoleted"):
-                    if key in entry:
-                        v = entry[key]
-                        flags.append(key + " " + str(v["major"]) + "." + str(v.get("minor", 0)))
-                if entry.get("isUnconditionallyDeprecated"):
-                    flags.append("deprecated")
-                if entry.get("isUnconditionallyUnavailable"):
-                    flags.append("unavailable")
+            flags = availability(s, domain)
+            if flags is None:
+                continue
             # Objective-C protocol witnesses can share a USR across several
             # conforming types. Preserve every exposed spelling and owner.
             usr = s["identifier"]["precise"]
             names[usr] = path
             rows[usr, path, signature] = [path, module, s["kind"]["displayName"], signature,
-                                          ", ".join(flags), LINKS.get(path, "")]
+                                          flags, links.get(path, "")]
         for rel in data["relationships"]:
             if rel["kind"] == "inheritsFrom":
                 parents[rel["source"]] = rel["target"]
     bases = {names[k]:names[v] for k,v in parents.items() if k in names and v in names}
-    print(len(names), "Swift symbol identifiers")
-    if {r[1] for r in rows.values()} != set(MODULES):
+    print(len(names), "Objective-C" if objc else "Swift", "symbol identifiers")
+    if {r[1] for r in rows.values()} != set(modules):
         raise ValueError("Missing framework in symbol graphs")
+    if objc:
+        for row in rows.values():
+            row[1] = "UIKit (Objective-C)"
     return sorted(rows.values()), bases
 
 
-def cpp_index():
+def cpp_index(ios_sdk=None):
     """Index source declarations only. Ignore implicit, protected and private members."""
     src = Path(__file__).resolve().parents[1] / "src"
+    flags = ["-x", "c++"]
+    source = '#include "glass_app.hpp"\n'
+    if ios_sdk:
+        flags = ["-x", "objective-c++", "-fobjc-arc", "-target", "arm64-apple-ios27.0",
+                 "-isysroot", str(ios_sdk)]
+        source += '#include "ios_native.hpp"\n#include "platform_ios.hpp"\n'
     dump = subprocess.check_output(
-        ["xcrun", "clang++", "-std=c++20", "-I", str(src), "-x", "c++", "-fsyntax-only",
+        ["xcrun", "clang++", "-std=c++20", "-I", str(src), *flags, "-fsyntax-only",
          "-Xclang", "-ast-dump=json", "-Xclang", "-ast-dump-filter=lg", "-"],
-        input='#include "elements.hpp"\n', text=True)
+        input=source, text=True)
     rows, bases = [], {}
     kinds = {"FieldDecl":"Field", "CXXMethodDecl":"Method", "FunctionDecl":"Function",
              "TypeAliasDecl":"Alias", "CXXConstructorDecl":"Constructor",
@@ -167,14 +201,21 @@ def cpp_index():
                 walk(decl, owner, header)
                 continue
             if kind == "NamespaceDecl":
-                if name != "detail":
+                if name == "internal" and owner == "ios::":
+                    for member in decl.get("inner", []):
+                        if member.get("name") == "BarControl":
+                            walk({"inner": [member]}, "ios::internal::", header)
+                elif name == "ios" or owner.startswith("ios::"):
+                    if name != "impl":
+                        walk(decl, owner + name + "::", header)
+                elif name != "detail":
                     walk(decl, name, header)
                 else:
                     for member in decl.get("inner", []):
                         if member.get("name") == "ValueControl":
                             walk(member, "", header)
                 continue
-            path = owner + "." + name if owner else name
+            path = owner + ("" if not owner or owner.endswith("::") else ".") + name
             # Search-only members live on the explicit specialization of the
             # shared field base. Expose them through the concrete public alias.
             if kind == "ClassTemplateSpecializationDecl" and name == "FieldActions" and decl.get("completeDefinition"):
@@ -187,7 +228,9 @@ def cpp_index():
                 label = decl["tagUsed"].capitalize()
                 for base in decl.get("bases", []):
                     if base.get("access") == "public":
-                        bases[path] = base["type"]["qualType"].split("<")[0].split("::")[-1]
+                        t = base["type"]
+                        raw = t.get("desugaredQualType", t["qualType"]).split("<")[0].removeprefix("lg::")
+                        bases[path] = raw if raw.startswith("ios::") else t["qualType"].split("<")[0].split("::")[-1]
                 walk(decl, path, header)
             elif kind in kinds:
                 label = kinds[kind]
@@ -229,25 +272,42 @@ def cpp_index():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--graphs", type=Path, help="Use existing Swift symbol graphs")
+    parser.add_argument("--platform", choices=PLATFORMS, default="macos")
+    parser.add_argument("--sdk-path", type=Path, help="Override the SDK selected by xcrun")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--graphs", type=Path, help="Use existing Swift symbol graphs")
+    group.add_argument("--interfaces", action="store_true", help="Inspect iOS Swift interfaces and UIKit headers without a matching Swift compiler")
     parser.add_argument("--version", help="SDK version for existing graphs")
     args = parser.parse_args()
     if bool(args.graphs) != bool(args.version):
         parser.error("Supply --graphs and --version together")
-    version = args.version or subprocess.check_output(
-        ["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True).strip()
+    if args.interfaces and args.platform != "ios":
+        parser.error("--interfaces requires --platform ios")
+    domain, sdk_name, _ = PLATFORMS[args.platform]
+    sdk = args.sdk_path
+    if not sdk and not args.graphs:
+        sdk = Path(subprocess.check_output(
+            ["xcrun", "--sdk", sdk_name, "--show-sdk-path"], text=True).strip())
+    version = args.version or json.loads((sdk / "SDKSettings.json").read_bytes())["Version"]
+    links = mappings(args.platform)
     with tempfile.TemporaryDirectory() as tmp:
-        if not args.graphs:
-            export(Path(tmp), version)
-        rows, bases = read(args.graphs or Path(tmp))
-    cpp, cpp_bases = cpp_index()
+        if args.interfaces:
+            from ios_interfaces import inspect_sdk
+            swift = inspect_sdk(sdk, Path(tmp), version, links)
+            objc, bases = read(Path(tmp), args.platform, links, objc=True)
+            rows = swift + objc
+        else:
+            if not args.graphs:
+                export(Path(tmp), version, args.platform, sdk)
+            rows, bases = read(args.graphs or Path(tmp), args.platform, links)
+    cpp, cpp_bases = cpp_index(sdk if args.platform == "ios" else None)
     print(len(cpp), "C++ declarations")
-    payload = json.dumps([version, sorted(rows + cpp), bases, cpp_bases], sort_keys=True, separators=(",", ":")).replace("<", r"\u003c")
+    payload = json.dumps([version, sorted(rows + cpp), bases, cpp_bases, domain, args.interfaces], sort_keys=True, separators=(",", ":")).replace("<", r"\u003c")
     if any(marker in payload for marker in ("/Users/", "/home/", "/Applications/", "/private/")):
         raise ValueError("A local path appeared in the generated index")
     template = Path(__file__).with_name("swift_reference.html").read_text(encoding="utf-8")
     args.output.write_text(template.replace("/*SDK_DATA*/", payload), encoding="utf-8")
-    print(len(rows), "Swift declarations,", len(bases), "inheritance edges,", sum(bool(r[5]) for r in rows), "related entries")
+    print(len(rows), "SDK declarations,", len(bases), "inheritance edges,", sum(bool(r[5]) for r in rows), "related entries")
 
 
 if __name__ == "__main__":

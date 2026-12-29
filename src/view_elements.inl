@@ -6,11 +6,6 @@
 
 namespace lg {
 
-struct Insets {
-    float top = 0, leading = 0, bottom = 0, trailing = 0;
-    static Insets all(float d) { return {d,d,d,d}; }
-};
-
 struct ViewStyle {
     enum class Axis { Overlay, Horizontal, Vertical };
     Axis axis = Axis::Overlay;

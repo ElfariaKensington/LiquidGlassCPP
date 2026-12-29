@@ -8,6 +8,11 @@
 
 namespace lg {
 
+struct Insets {
+    float top = 0, leading = 0, bottom = 0, trailing = 0;
+    static Insets all(float d) { return {d,d,d,d}; }
+};
+
 // Shared style input. Window activation is a separate ElementContext property.
 struct ControlState {
     bool selected = false;
@@ -364,6 +369,10 @@ struct TrafficLightsConfig {
     std::function<void(int, const SidebarCustomContext&)> drawLight;
 };
 
+namespace ios {
+enum class InterfaceStyle { Unspecified, Light, Dark };
+}
+
 struct WindowConfig {
     std::string title             = "Liquid Glass Demo";
     bool        showTitle         = true;
@@ -391,6 +400,9 @@ struct WindowConfig {
     bool macOSNativeWindowButtons = false; // AppKit owns the titlebar buttons and window management menu.
     bool showsApplicationMenuBar = true;
     std::string macOSDropURLScheme; // Optional lowercase scheme for plain-text URL drops.
+    // Standalone iOS host. A dark color scheme uses light status bar content.
+    ios::InterfaceStyle statusBarColorScheme = ios::InterfaceStyle::Unspecified;
+    bool statusBarHidden = false;
 };
 
 struct SearchBarConfig {

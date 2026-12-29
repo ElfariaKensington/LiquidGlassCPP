@@ -219,9 +219,11 @@ float evalGlassGroupSDF(float2 pt) {
         float2 p = pt - float2(s.cx, s.cy);
         float di;
         if (s.radius < -0.5) {
-            float hw = s.hx * sx;
-            float hh = s.hy * sy;
-            float2 q = float2(abs(p.x), s.radius < -1.5 ? -p.y : p.y);
+            bool sideways = s.radius < -2.5;
+            float hw = sideways ? s.hy * sy : s.hx * sx;
+            float hh = sideways ? s.hx * sx : s.hy * sy;
+            float2 q = sideways ? float2(abs(p.y), s.radius < -3.5 ? -p.x : p.x)
+                               : float2(abs(p.x), s.radius < -1.5 ? -p.y : p.y);
             float2 a = float2(0.0, -hh * 0.5);
             float2 b = float2(hw, hh * 0.5);
             float2 e = b - a;
@@ -339,6 +341,18 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         return float4(track.rgb, track.a * coverage * (1.0 - transparency));
     }
 
+    // Reflect each axis independently, including corners wider than the source.
+    if (toolbarSurface == 6u && shapeCount == 2u) {
+        float2 outer = abs(pt - float2(shapes[0].cx, shapes[0].cy)) - float2(shapes[0].hx, shapes[0].hy);
+        float2 center = float2(shapes[1].cx, shapes[1].cy);
+        float2 extent = max(float2(shapes[1].hx, shapes[1].hy), float2(0.001, 0.001));
+        float2 inner = abs(pt - center) - extent;
+        if (max(outer.x, outer.y) > 0.0 || max(inner.x, inner.y) <= 0.0) discard;
+        float2 tile = (pt - center + extent) / (4.0 * extent);
+        float2 folded = center + extent * (1.0 - 4.0 * abs(frac(tile) - 0.5));
+        return float4(sampleDualBlur(folded / viewport, blurMix), 1.0 - transparency);
+    }
+
     if (refractionHeight < 0.5 && shapeCount == 1u) {
         float xMin = shapes[0].cx - shapes[0].hx;
         float xMax = shapes[0].cx + shapes[0].hx;
@@ -350,6 +364,11 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         if (edgeH > 0.5) {
             float solidEnd = max(yTop, yBot - edgeH);
             float u = saturate((pt.y - solidEnd) / max(1.0, yBot - solidEnd));
+            // Physical bottom, left or right scroll-edge fade. Keep the
+            // existing top toolbar's lens and coverage exactly as before.
+            if (toolbarSurface == 3u) u = clamp(1.0 - (pt.y - yTop) / edgeH, 0.0, 1.0);
+            if (toolbarSurface == 4u) u = clamp(1.0 - (xMax - pt.x) / edgeH, 0.0, 1.0);
+            if (toolbarSurface == 5u) u = clamp(1.0 - (pt.x - xMin) / edgeH, 0.0, 1.0);
             topFade = 1.0 - u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
         }
         if (topFade < 0.002) discard;

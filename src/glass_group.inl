@@ -79,9 +79,28 @@ class GlassGroup {
         purge();
         return true;
     }
-    void tick(float seconds) {
-        for (auto& s:slots_) { s.frame.tick(seconds); s.alpha.tick(seconds); }
+    bool needsAnimation() const {
+        return std::any_of(slots_.begin(), slots_.end(), [](const Slot& s) {
+            return s.frame.running() || s.alpha.running();
+        });
+    }
+    void tick(float seconds, bool reducedMotion = false) {
+        for (auto& s:slots_) {
+            if (reducedMotion) {
+                s.frame.snap(s.shape.frame);
+                s.alpha.snap(s.exiting ? 0.f : 1.f);
+            } else {
+                s.frame.tick(seconds);
+                s.alpha.tick(seconds);
+            }
+        }
         purge();
+    }
+    // Custom containers share the same identity, reversal and removal rules.
+    // The visitor must not change the hierarchy during enumeration.
+    template<class Visitor> void visit(Visitor&& visitor) const {
+        for (const auto& s : slots_)
+            visitor(s.shape, s.frame.value(), clampf(s.alpha.value(), 0, 1), s.exiting);
     }
     std::optional<Rect> frame(const std::string& id) const {
         for (auto& s:slots_) if (s.shape.id==id) return s.frame.value();

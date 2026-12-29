@@ -20,18 +20,21 @@ article{padding:17px 0;border-bottom:1px solid var(--line);overflow-wrap:anywher
 <input list="owners" id="owner" aria-label="Type" placeholder="Type e.g. NSButton"><datalist id="owners"></datalist>
 <select id="kind" aria-label="Symbol kind"><option value="">All kinds</option></select>
 <label><input type="checkbox" id="bases" checked> Inherited</label>
-<label><input type="checkbox" id="related"> Mapped Swift only</label>
-<label><input type="checkbox" id="missing"> Unmapped Swift only</label>
+<label><input type="checkbox" id="related"> Mapped SDK only</label>
+<label><input type="checkbox" id="missing"> Unmapped SDK only</label>
 <button id="clear">Reset</button></section>
 <output id="summary" aria-live="polite"></output></nav>
 <main id="results"></main><button id="more">Load more</button>
-<footer><p>Source · C++ headers parsed by Clang and local Swift symbol graphs for the active macOS target. Includes Swift extensions. Requests omission of synthesized members. Private APIs are outside the export. Inherited entries follow exported superclasses, public C++ bases and field aliases. Protocol extensions remain under their declaring type.</p></footer>
+<footer><p id="source"></p><p>Inherited entries follow exported superclasses, public C++ bases and field aliases. Protocol extensions remain under their declaring type.</p></footer>
 <script>
-const [sdk,rows,swiftBases,cppBases]=/*SDK_DATA*/;
+const [sdk,rows,swiftBases,cppBases,platform,interfaces]=/*SDK_DATA*/;
 const get=id=>document.getElementById(id), fmt=n=>n.toLocaleString('en-US');
 const pathRoot=p=>p.split('.')[0], roots=rows.map(r=>pathRoot(r[0]));
 const search=rows.map(r=>r.join(' ').toLowerCase());
-get('meta').textContent='macOS '+sdk+' SDK · '+fmt(rows.filter(r=>r[1]!=='LiquidGlassCPP').length)+' Swift declarations · '+fmt(rows.filter(r=>r[1]==='LiquidGlassCPP').length)+' C++ declarations · '+fmt(rows.filter(r=>r[5]).length)+' declarations with C++ links';
+get('source').textContent=interfaces ?
+ 'Clang indexed the C++ and Objective-C headers. Swift declarations come from the public iOS interfaces. This mode includes conditional branches and preserves Objective-C spellings. Use a matching Xcode for the Swift importer and active-platform symbol graphs.' :
+ 'Clang indexed the C++ headers. Public Swift symbol graphs come from the local '+platform+' SDK and include Swift extensions.';
+get('meta').textContent=platform+' '+sdk+' SDK · '+fmt(rows.filter(r=>r[1]!=='LiquidGlassCPP').length)+' SDK declarations · '+fmt(rows.filter(r=>r[1]==='LiquidGlassCPP').length)+' C++ declarations · '+fmt(rows.filter(r=>r[5]).length)+' declarations with C++ links';
 for(const [id,values] of [['module',rows.map(r=>r[1])],['kind',rows.map(r=>r[2])],['owners',roots]])
   for(const value of [...new Set(values)].sort())get(id).append(new Option(value,value));
 const families={
@@ -52,6 +55,25 @@ const families={
  "Windows":"NSWindow Window WindowGroup WindowConfig TrafficLightsConfig drawTrafficLights hitTestTrafficLights drawWindowBackground drawWindowTitlebar drawWindowTitle drawWindowOverlay",
  "Shared modifiers":"View ViewModifier EnvironmentValues ViewStyle ViewHost Semantics ViewEvents Insets Binding Selection layoutViews"
 };
+if(platform==='iOS'){
+ get('owner').placeholder='Type e.g. ios::Button';
+ get('query').placeholder='Search e.g. tintColor, UIGlassEffect, TabRole';
+ const ios={
+  'Glass & materials':'UIGlassEffect UIGlassEffectStyle UIGlassContainerEffect UIVisualEffectView DefaultGlassEffectShape GlassButtonStyle GlassProminentButtonStyle ios::Glass ios::GlassShape ios::DefaultGlassEffectShape ios::GlassEffectView ios::GlassButtonStyle ios::GlassProminentButtonStyle ios::GlassEffectTransition ios::GlassEffectContainer ios::glassEffect ios::native::glassView ios::native::glassContainer ios::native::glassEffect',
+  'Buttons & choices':'UIButton UIButtonConfiguration UIControl GlassButtonStyle GlassProminentButtonStyle ios::Button ios::ButtonConfiguration ios::GlassButtonStyle ios::GlassProminentButtonStyle ios::native::button ios::native::buttonConfiguration',
+  'Switches & sliders':'UISwitch UISlider UISliderTrackConfiguration UISliderTick ios::Switch ios::Slider ios::native::toggle ios::native::slider',
+  'Segments & progress':'UISegmentedControl UIPageControl UIPageControlProgress UIPageControlTimerProgress ios::PageControl ios::PageControlProgress ios::PageControlConfig ios::SegmentedControl TabsPickerStyle ios::TabsPickerStyle ios::native::pageProgress ios::native::segmentedControl ios::native::pageControl',
+  'Scrolling & gestures':'UIScrollView UIScrollEdgeEffect UIScrollEdgeElementContainerInteraction ScrollEdgeEffectStyle ios::ScrollEdgeEffect ios::ScrollEdgeEffectStyle ios::native::trackEdge',
+  'Windows & sheets':'UISheetPresentationController UISheetPresentationControllerDetent PresentationDetent PresentationPlacement ios::Sheet ios::PresentationDetent ios::FullScreenCover ios::PresentationStyle ios::PresentationSizing ios::PresentationAdaptation ios::native::configurePresentation UIAlertController UIAlertAction ios::Alert ios::ConfirmationDialog AlertOptions AlertPresenter AlertAction AlertPrompt AlertAppearance AlertResult ios::native::alertController ios::native::detent ios::native::configure',
+  'Text & search':'UISearchController UISearchBar UISearchTextField SearchToolbarBehavior ios::SearchBar ios::SearchBarPlacement',
+  'Menus & popovers':'UIMenu UIMenuElement UIAction UIContextMenuConfiguration UIPopoverPresentationController ios::Popover ios::Menu ios::native::menu ios::native::contextMenu',
+  'Tabs':'UITabBar UITabBarController UITabBarControllerSidebar UITab UISearchTab UITabAccessory TabRole TabBarMinimizeBehavior TabViewBottomAccessoryPlacement ios::Tab ios::TabBar ios::TabBarLayout ios::TabAccessory ios::SidebarAccessory ios::BarMinimization ios::internal::BarControl ios::native::tab ios::native::setBottomAccessory',
+  'Toolbars & badges':'UINavigationBar UINavigationItem UIToolbar UIBarButtonItem UIBarMinimization ToolbarContent ToolbarItemVisibilityPriority ToolbarSpacer ios::NavigationBar ios::Toolbar ios::ToolbarLayout ios::BarButtonItem ios::Badge UIBarAppearance UIBarButtonItemBadge ios::InterfaceStyle ios::ToolbarItemVisibilityPriority ios::native::badge ios::BarMinimization ios::internal::BarControl ios::native::barButtonItem',
+  'Sidebars & lists':'UIBackgroundExtensionView UITabBarControllerSidebar ios::SidebarAccessory ios::BackgroundExtensionEffect ios::backgroundExtensionEffect ios::native::backgroundExtensionView ios::TabBar',
+  'Shared modifiers':'GlassApp ios::LayoutDirection ios::Edge ios::Visibility ios::native::configure ios::makeView'
+ };
+ for(const [family,types] of Object.entries(ios))families[family]+=' '+types;
+}
 for(const family of Object.keys(families))get('family').append(new Option(family,family));
 let matches=[],cursor=0;
 function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
@@ -79,7 +101,7 @@ function filter(){
  const mod=get('module').value,kind=get('kind').value,cpp=get('related').checked,missing=get('missing').checked;
  matches=[];cursor=0;
  rows.forEach((r,i)=>{
-  if((owner?allowed.has(roots[i].toLowerCase()):(!scope||scope.has(roots[i])))&&(!mod||mod===r[1])&&(!kind||kind===r[2])&&(!cpp||r[5])&&(!missing||(!r[5]&&r[1]!=='LiquidGlassCPP'))&&words.every(w=>search[i].includes(w)))matches.push(i)
+  if((owner?allowed.has(roots[i].toLowerCase()):(!scope||scope.has(roots[i])||(family==='Glass & materials'&&/glass/i.test(r[0])&&r[1]!=='LiquidGlassCPP')))&&(!mod||mod===r[1])&&(!kind||kind===r[2])&&(!cpp||r[5])&&(!missing||(!r[5]&&r[1]!=='LiquidGlassCPP'))&&words.every(w=>search[i].includes(w)))matches.push(i)
  });
  get('summary').textContent=fmt(matches.length)+' results'+(allowed.size>1?' · Includes '+[...allowed].slice(1).join(', '):'');
  get('results').replaceChildren();show();

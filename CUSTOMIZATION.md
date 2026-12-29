@@ -291,15 +291,20 @@ if (drag.input(event, layout, items, config.selection)) return true;
 
 Use `drag.preview()` for the tentative row and `drag.centerY()` for the moving bubble while `drag.dragging()` is true. A preview of `-1` means there is no eligible target. Cancel the tracker before reordering items. Hosts with their own capture logic can call `layout.dragTarget(bubble.center().y, items)` for both preview and release. It bridges row spacing and clamps to visible rows. Disabled rows, headings and separators cannot activate.
 
+## iOS 27 controls
+
+See [iOS and iPadOS](IOS.md) for portable glass, touch controls, tab bars, navigation, scroll edges, menus and presentations. `lg::ios` builds on the same renderer, input events and retained controls. Opt into the [UIKit adapters](src/ios_native.hpp) when you need actual system views.
+
 ## Inspecting the APIs
 
 On a Mac with Xcode and Python 3, run this from the repository root. The output is a local, self-contained HTML file. The C++ library has no Swift or Python runtime dependency.
 
 ```sh
 python3 tools/swift_reference.py ../Swift-API.html
+python3 tools/swift_reference.py ../iOS-API.html --platform ios
 ```
 
-The generator reads public SwiftUI, SwiftUICore and AppKit symbol graphs for the installed macOS target, including extensions. It also reads Clang's declarations for the C++ headers. Use **Reset** for the complete inventory, a control family for browsing, or the type field for superclass lookup. For example, select `NSButton` with inherited members enabled and search for `isEnabled`. Select `LiquidGlassCPP` and `Slider` to see its own and inherited fields. **Mapped Swift only** shows manually selected analogues. **Unmapped Swift only** lists declarations with no recorded link. An unlinked declaration may still be achievable by combining controls or supplying a painter. The member index omits synthesized members, private implementation and inherited protocol expansion. A related entry can cover just part of a Swift capability.
+The generator reads public SwiftUI and SwiftUICore symbol graphs, plus AppKit for macOS or UIKit for iOS, including extensions. See [the interface fallback](IOS.md#swift-and-uikit-reference) for SDKs newer than the active Swift compiler. It also reads Clang's declarations for the C++ headers. Use **Reset** for the complete inventory, a control family for browsing, or the type field for superclass lookup. For example, select `NSButton` with inherited members enabled and search for `isEnabled`. Select `LiquidGlassCPP` and `Slider` to see its own and inherited fields. **Mapped SDK only** shows manually selected analogues. **Unmapped SDK only** lists declarations with no recorded link. An unlinked declaration may still be achievable by combining controls or supplying a painter. The member index omits synthesized members, private implementation and inherited protocol expansion. A related entry can cover just part of a Swift capability.
 
 For shared behavior see [Binding](https://developer.apple.com/documentation/swiftui/binding), [EnvironmentValues](https://developer.apple.com/documentation/swiftui/environmentvalues) and [GlassEffectContainer](https://developer.apple.com/documentation/swiftui/glasseffectcontainer). Other Apple references include [custom glass](https://developer.apple.com/documentation/swiftui/applying-liquid-glass-to-custom-views), [button styles](https://developer.apple.com/documentation/swiftui/buttonstyle), [toggle styles](https://developer.apple.com/documentation/swiftui/togglestyle), [animation](https://developer.apple.com/documentation/swiftui/animation), [menu items](https://developer.apple.com/documentation/appkit/nsmenuitem) and [sliders](https://developer.apple.com/documentation/appkit/nsslider).
 
@@ -401,6 +406,6 @@ custom schemes as plain text.
 
 ## Embedded Metal overlays
 
-The Swift Package Manager product `LiquidGlassMetal` provides the C++ headers, Metal renderer and matching shader bundle for macOS hosts with their own window and event loop. Include the generated resource bundle when packaging a command-line build inside an app.
+The Swift Package Manager product `LiquidGlassMetal` provides the C++ headers, Metal renderer and matching shader bundle for macOS hosts with their own window and event loop. On iOS it includes the UIKit host and native adapters. Include the generated resource bundle when packaging a command-line build inside an app.
 
 Call `resize` with pixel dimensions and scale, then `setPopupBackdrop(color, image, frame)` with a background color and optional image in point coordinates. Refresh the snapshot when the background changes or the layer resizes. Draw the transparent foreground with `renderPopup`. The backdrop is sampled without being presented. For inactive windows, `ElementContext::retainInactiveGlass` keeps the original glass material. Use `MetalRenderer::setDarkBevel(radius, strength, verticalGain)` to adjust dark appearance highlights.

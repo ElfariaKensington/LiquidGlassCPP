@@ -19,6 +19,7 @@ template<> struct FieldActions<SearchBarConfig> {
     size_t maximumRecents = 0; // Storage is opt-in, in memory, and limited to submitted values
     std::vector<std::string> recentSearches;
 
+    bool searchPending() const { return pending_.has_value(); }
     void tick(float elapsedSeconds) {
         if (!pending_) return;
         if (searchPolicy != SearchPolicy::Deferred) { pending_.reset(); return; }
@@ -102,6 +103,10 @@ template <class Config, bool secure = false> class BasicTextField : public Field
         if (callback) callback(editor.text);
     }
 
+  protected:
+    // Composite fields can reserve adjacent accessory slots without changing
+    // the public frame or rearranging the editor during callbacks.
+    std::optional<Rect> editorFrame_;
   public:
     Config config{};
     TextEditState editor;
@@ -164,6 +169,7 @@ template <class Config, bool secure = false> class BasicTextField : public Field
     }
 
     Rect bounds() const {
+        if (editorFrame_) return *editorFrame_;
         Rect r = frame;
         if constexpr (search) {
             if (!config.visible) return {};
