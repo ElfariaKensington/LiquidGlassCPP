@@ -236,6 +236,24 @@ inline Image loadImageFile(const std::filesystem::path& path) {
     return loadImage(encoded);
 }
 
+namespace detail {
+// Resolve fit/crop in layout coordinates before applying an animation.
+inline void layoutImage(Rect& dst, Rect& src, ImageScale mode) {
+    const float ratio = (dst.w / dst.h) / (src.w / src.h);
+    auto shrink = [](float& pos, float& length, float scale) {
+        pos += length*(1-scale)*.5f;
+        length *= scale;
+    };
+    if (mode == ImageScale::Fit) {
+        if (ratio > 1) shrink(dst.x,dst.w,1/ratio);
+        else shrink(dst.y,dst.h,ratio);
+    } else if (mode == ImageScale::Fill) {
+        if (ratio > 1) shrink(src.y,src.h,1/ratio);
+        else shrink(src.x,src.w,ratio);
+    }
+}
+} // namespace detail
+
 struct ImageCall {
     Image image;
     Rect frame;

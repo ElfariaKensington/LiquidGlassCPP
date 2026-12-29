@@ -351,7 +351,7 @@ public:
                 if (session.expired()) return true;
             }
             if (interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
-                drag_.onPointerDown(point);
+                drag_.onPointerDown(point, elasticMotion);
             }
             return true;
         }

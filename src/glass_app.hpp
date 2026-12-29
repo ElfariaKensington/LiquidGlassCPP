@@ -272,6 +272,7 @@ private:
 public:
     WindowConfig window;
     BackdropStyle backdrop = BackdropStyle::PureSurface;
+    DragStretchStyle defaultDragStretchStyle = DragStretchStyle::Liquid;
     AsyncImages images;
     std::function<void(float, float)> layout;
     std::function<void(const InputEvent&)> unhandled;
@@ -299,6 +300,7 @@ public:
         auto part = std::make_unique<Control<T>>();
         auto& item = part->item;
         item.frame = frame;
+        if constexpr (requires { item.dragStretchStyle; }) item.dragStretchStyle = defaultDragStretchStyle;
         if constexpr (requires { item.animated = true; }) item.animated = true;
         parts_.push_back(std::move(part));
         mark(parts_.back().get());

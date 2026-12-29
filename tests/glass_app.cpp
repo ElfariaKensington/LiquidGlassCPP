@@ -50,7 +50,7 @@ static void interactions() {
     assert(normal.scale == 1 && normal.stretchX == 1);
     f.event(E::MouseDown, 44, 100); // Empty leading padding.
     f.settle();
-    assert(f.out.glassMain[0].pressAmount == 1 && shape().scale < 1);
+    assert(f.out.glassMain[0].pressAmount == 1 && shape().scale > 1);
     assert(!f.app.context().showButtonFocusRings && f.out.uiMainRects.empty());
     f.event(E::MouseMove, 140, 106);
     f.settle();
@@ -175,6 +175,33 @@ static void surfacesAndValues() {
     const auto& g = f.out.glassMain[0];
     assert(g.pressAmount == 1 && g.shapes[0].scale == 1 && g.shapes[0].stretchX == 1);
     assert(g.shapes[0].cx == panel.frame.center().x && f.app.frameDelay() < 0);
+}
+
+static void dragStyleDefaults() {
+    Fixture f;
+    f.app.defaultDragStretchStyle = DragStretchStyle::Classic;
+    auto& row = f.app.add<InteractiveGlass>({40,60,120,40});
+    auto& b = f.app.button("Open", {40,130,120,40}, [] {});
+    assert(row.dragStretchStyle == DragStretchStyle::Classic);
+    assert(b.dragStretchStyle == DragStretchStyle::Classic);
+    b.dragStretchStyle = DragStretchStyle::Liquid;
+    f.settle();
+    f.event(E::MouseDown,100,80);
+    f.event(E::MouseMove,300,80);
+    f.settle();
+    const auto classic = f.out.glassMain[0].shapes[0];
+    assert(classic.scale < 1 && classic.cx <= 104.5f && classic.stretchX <= 1.06f);
+    f.event(E::MouseUp,300,80);
+    f.event(E::MouseDown,100,150);
+    f.event(E::MouseMove,300,150);
+    f.settle();
+    const auto liquid = f.out.glassMain[1].shapes[0];
+    assert(liquid.scale > 1 && liquid.cx > 109);
+    f.event(E::MouseUp,300,150);
+    f.frame();
+    assert(f.out.glassMain[1].shapes[0].cx > 100);
+    f.settle();
+    assert(f.out.glassMain[1].shapes[0].cx == 100 && f.out.texts[0].drawScale == 1);
 }
 
 static void invalidation() {
@@ -318,6 +345,7 @@ static void appearance() {
 int main() {
     appearance();
     interactions();
+    dragStyleDefaults();
     surfacesAndValues();
     invalidation();
     lifecycle();

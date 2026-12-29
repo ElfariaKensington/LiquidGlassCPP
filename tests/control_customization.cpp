@@ -157,8 +157,9 @@ static void buttonModes() {
     b.tick(1);
     assert(clicks == 5);
 }
-static void glassButtonTouchDownAndDrag() {
+static void classicGlassButtonTouchDownAndDrag() {
     GlassButton b;
+    b.dragStretchStyle = DragStretchStyle::Classic;
     b.frame = {40, 40, 140, 32};
     b.overlay = true;
     b.config.label = "Set to Current Page";
@@ -260,6 +261,89 @@ static void glassButtonTouchDownAndDrag() {
     assert(out.texts[0].drawScale < 0.99f);
 }
 
+static void liquidDrag() {
+    using E = InputEvent;
+    ElementContext ctx;
+    ctx.showButtonFocusRings = false;
+    GlassButton b;
+    b.frame = {86,86,28,28};
+    b.config.label = "+";
+    DrawList out;
+    auto draw = [&] {
+        out.clear();
+        b.draw(ctx,out);
+        return out.glassMain.at(0).shapes[0];
+    };
+    auto settle = [&](float x, float y) {
+        assert(b.input(pointer(E::MouseMove,x,y)));
+        for (int i = 0; i < 120; ++i) b.tick(1.f/120);
+        assert(!b.needsAnimation());
+        return draw();
+    };
+    assert(b.input(pointer(E::MouseDown,100,100)));
+    assert(draw().scale > 1); // Hosts can draw before their first tick.
+    const auto held = settle(100,100);
+    assert(near(held.scale,1.2f) && near(held.stretchX,1) && near(held.stretchY,1));
+    const auto right = settle(320,100);
+    assert(right.cx > 109 && right.cx <= 110 && near(right.cy,100));
+    assert(right.stretchX > 1.14f && right.stretchY < .92f);
+    auto label = out.texts.at(0);
+    assert(near(label.drawScale,right.scale * right.stretchX));
+    assert(near(label.drawScaleY,right.scale * right.stretchY));
+    assert(near(label.x,right.cx) && near(label.y,right.cy));
+    assert(near(label.clipRect.z,b.frame.w * label.drawScale));
+    const auto above = settle(100,-120);
+    assert(near(100-above.cy,right.cx-100) && near(above.stretchY,right.stretchX));
+    assert(near(above.stretchX,right.stretchY));
+    const auto diagonal = settle(-200,-200);
+    assert(near(diagonal.stretchX,diagonal.stretchY));
+    assert(std::hypot(diagonal.cx-100,diagonal.cy-100) <= 10.001f);
+    assert(near(settle(100,100).stretchX,1));
+    b.nativeGlassCapsule = true;
+    assert(settle(250,100).scale > 1);
+    b.tick(.01f,true);
+    assert(near(draw().scale,1) && near(draw().cx,100));
+    b.interactiveMotion = false;
+    assert(near(settle(250,100).scale,1) && near(draw().stretchX,1));
+    b.interactiveMotion = true;
+    b.config.glass.effectIsInteractive = false;
+    assert(near(draw().scale,1) && near(out.glassMain[0].pressAmount,0));
+    b.input(pointer(E::Cancel,250,100));
+
+    InteractiveGlass row;
+    row.frame = {20,60,400,28};
+    row.effect.clip = {20,55,400,50};
+    const uint8_t px[4] = {255,255,255,255};
+    auto icon = Image::fromPixels(1,1,px);
+    row.effect.content = [&](const auto& c, DrawList& list, Rect r, ControlState) {
+        putTextCmd(c,list,"Read",r.x+20,r.center().y,12,FontWeight::Medium,{},0,1,
+                   {r.x,r.y,r.w,r.h});
+        list.uiMainRects.push_back(makeRectCmd(c,r.inset(2),8,{}));
+        list.drawImage(icon,{r.center().x-10,r.center().y-5,20,10});
+    };
+    assert(row.input(pointer(E::MouseDown,220,74)));
+    assert(row.input(pointer(E::MouseMove,500,74)));
+    for (int i=0; i<80; ++i) row.tick(.016f);
+    out.clear();
+    putTextCmd(ctx,out,"Other",10,10,12,FontWeight::Medium,{});
+    row.draw(ctx,out);
+    const auto& g = out.glassMain.at(0).shapes[0];
+    const float sx = g.scale*g.stretchX, sy = g.scale*g.stretchY;
+    assert(sx > 1 && sx < 1.04f && sy < 1);
+    assert(near(out.texts[0].x,10) && out.texts[0].snapToPixels);
+    assert(near(out.texts[1].x,g.cx-180*sx) && near(out.texts[1].drawScaleY,sy));
+    assert(out.texts[1].clipRect.x >= 20 && out.texts[1].clipRect.x+out.texts[1].clipRect.z <= 420);
+    assert(near(out.uiMainRects[0].w,396*sx));
+    assert(near(out.images[0].frame.w,10*sx) && near(out.images[0].frame.h,10*sy));
+    assert(out.images[0].style.scale == ImageScale::Stretch);
+    row.input(pointer(E::FocusLost,0,0));
+    for (int i=0; i<80; ++i) row.tick(.016f);
+    assert(!row.needsAnimation());
+    out.clear();
+    row.draw(ctx,out);
+    assert(near(out.glassMain[0].shapes[0].scale,1) && near(out.texts[0].x,40));
+}
+
 void pushButtonAndAnimatedCheckbox() {
     ElementContext ctx{};
     ctx.windowActive = true;
@@ -328,4 +412,4 @@ void pushButtonAndAnimatedCheckbox() {
     cb.tick(0.10f);
     assert(cb.animationProgress() > 0.45f && cb.animationProgress() < 0.55f);
 }
-int main() { motion(); surfaces(); button(); buttonModes(); glassButtonTouchDownAndDrag(); pushButtonAndAnimatedCheckbox(); }
+int main() { motion(); surfaces(); button(); buttonModes(); classicGlassButtonTouchDownAndDrag(); liquidDrag(); pushButtonAndAnimatedCheckbox(); }

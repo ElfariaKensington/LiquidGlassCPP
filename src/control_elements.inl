@@ -63,6 +63,122 @@ struct GlassEffect {
     }
 };
 
+namespace detail {
+// Painters lay out in the translated, unscaled frame. Only transform the
+// commands they append, keeping parent clips and the glass shine in world space.
+struct ControlContent {
+    size_t mainGlass, overlayGlass, mainRects, overlayRects, texts, images;
+#ifdef __APPLE__
+    size_t tints;
+#endif
+    explicit ControlContent(const DrawList& out)
+        : mainGlass(out.glassMain.size()), overlayGlass(out.glassOverlay.size()),
+          mainRects(out.uiMainRects.size()), overlayRects(out.uiOverlayRects.size()),
+          texts(out.texts.size()), images(out.images.size())
+#ifdef __APPLE__
+          , tints(out.textTints.size())
+#endif
+    {}
+
+    void transform(DrawList& out, Vec2 center, Vec2 scale, Vec4 parent = {},
+                   const GlassCmdGPU* surface = nullptr) const {
+        const bool scaled = scale.x != 1.f || scale.y != 1.f;
+        const bool clipped = parent.z > 0 && parent.w > 0;
+        if (!scaled && !clipped) return;
+        auto point = [&](float& x, float& y) {
+            x += (x - center.x) * (scale.x - 1.f);
+            y += (y - center.y) * (scale.y - 1.f);
+        };
+        auto box = [&](auto& r) {
+            point(r.x, r.y);
+            r.w *= scale.x;
+            r.h *= scale.y;
+        };
+        auto clip = [&](Vec4& c) {
+            if (c == parent) return;
+            if (c.z <= 0 || c.w <= 0) { c = parent; return; }
+            point(c.x, c.y);
+            c.z *= scale.x;
+            c.w *= scale.y;
+            if (!clipped) return;
+            const float x = std::max(c.x, parent.x), y = std::max(c.y, parent.y);
+            const float w = std::min(c.x + c.z, parent.x + parent.z) - x;
+            const float h = std::min(c.y + c.w, parent.y + parent.w) - y;
+            c = w > 0 && h > 0 ? Vec4{x,y,w,h} : Vec4{-10000,-10000,1,1};
+        };
+        for (size_t i = texts; i < out.texts.size(); ++i) {
+            auto& t = out.texts[i];
+            if (scaled) {
+                point(t.x, t.y);
+                t.drawScaleY = (t.drawScaleY > .01f ? t.drawScaleY : t.drawScale) * scale.y;
+                t.drawScale *= scale.x;
+                t.snapToPixels = false;
+            }
+            clip(t.clipRect);
+        }
+        const float mean = .5f * (scale.x + scale.y);
+#ifdef __APPLE__
+        for (size_t i = tints; i < out.textTints.size(); ++i) {
+            box(out.textTints[i].frame);
+            out.textTints[i].radius *= mean;
+        }
+#endif
+        auto rects = [&](auto& layer, size_t first) {
+            for (size_t i = first; i < layer.size(); ++i) {
+                auto& r = layer[i];
+                box(r);
+                r.radius = std::min(r.radius * mean, .5f * std::min(r.w, r.h));
+                r.borderWidth *= mean;
+                r.shadowBlur *= mean;
+                r.shadowOffsetY *= scale.y;
+                clip(r.clipRect);
+            }
+        };
+        rects(out.uiMainRects, mainRects);
+        rects(out.uiOverlayRects, overlayRects);
+        for (size_t i = images; i < out.images.size(); ++i) {
+            auto& img = out.images[i];
+            auto& style = img.style;
+            if (scale.x != scale.y && style.scale != ImageScale::Stretch) {
+                if (style.source.w == 0)
+                    style.source = {0,0,float(img.image.width()),float(img.image.height())};
+                layoutImage(img.frame, style.source, style.scale);
+                style.scale = ImageScale::Stretch;
+            }
+            box(img.frame);
+            style.radius *= mean;
+            clip(style.clipRect);
+        }
+        auto glass = [&](auto& layer, size_t first) {
+            for (size_t i = first; i < layer.size(); ++i) {
+                auto& g = layer[i];
+                if (&g == surface) continue;
+                for (unsigned j = 0; j < g.shapeCount && j < kMaxShapesPerGroup; ++j) {
+                    auto& shape = g.shapes[j];
+                    point(shape.cx, shape.cy);
+                    shape.stretchX *= scale.x;
+                    shape.stretchY *= scale.y;
+                }
+                clip(g.clipRect);
+            }
+        };
+        glass(out.glassMain, mainGlass);
+        glass(out.glassOverlay, overlayGlass);
+    }
+};
+} // namespace detail
+
+enum class DragStretchStyle { Liquid, Classic };
+
+namespace detail {
+// Split a directional strain across the axes, including the perpendicular
+// contraction. The two projections share one budget on a diagonal.
+inline Vec2 directionalStretch(Vec2 direction, float axial, float contraction, float base = 1.f) {
+    const float x = direction.x * direction.x, y = direction.y * direction.y;
+    return {base + axial * x - contraction * y, base + axial * y - contraction * x};
+}
+} // namespace detail
+
 // Reusable interactive Liquid Glass touch-down & drag physics for buttons and pills.
 // Tracks capture, press bounce, rubber-band drag travel, and gelatinous stretch.
 struct GlassInteractionState {
@@ -117,13 +233,23 @@ struct GlassInteractionState {
         float ratio = travel / limit;
         return travel / std::sqrt(1.0f + ratio * ratio);
     }
-    Vec2 targetOffset() const {
+    static constexpr float liquidTravel = 10.f;
+    static constexpr float liquidPressScale = 1.2f;
+    Vec2 targetOffset(DragStretchStyle style = DragStretchStyle::Liquid) const {
         if (!captured) return {0.0f, 0.0f};
         Vec2 d = pointer - pressOrigin;
+        // A single travel budget keeps diagonal pulls on the same orbit.
+        if (style == DragStretchStyle::Liquid)
+            return d * (liquidTravel / std::hypot(32.f, d.x, d.y));
         return {resisted(d.x * 0.14f, 4.5f), resisted(d.y * 0.14f, 3.5f)};
     }
-    Vec2 targetStretch() const {
+    static Vec2 liquidStretch(Vec2 offset) {
+        return detail::directionalStretch(offset / liquidTravel, .15f, .09f);
+    }
+    Vec2 targetStretch(DragStretchStyle style = DragStretchStyle::Liquid) const {
         if (!captured) return {1.0f, 1.0f};
+        if (style == DragStretchStyle::Liquid)
+            return liquidStretch(targetOffset(style));
         Vec2 d = pointer - pressOrigin;
         float ax = resisted(std::abs(d.x) * 0.0022f, 0.06f);
         float ay = resisted(std::abs(d.y) * 0.0022f, 0.06f);
@@ -131,7 +257,8 @@ struct GlassInteractionState {
                 clampf(1.0f + ay - ax * 0.5f, 0.94f, 1.07f)};
     }
     void step(float dt, bool enabled, bool reducedMotion = false,
-              float pressScale = 0.955f, float hoverScale = 1.015f) {
+              float pressScale = liquidPressScale, float hoverScale = 1.015f,
+              DragStretchStyle style = DragStretchStyle::Liquid) {
         ticked = true;
         bool effHover = enabled && hovered;
         bool effPress = enabled && captured;
@@ -146,8 +273,11 @@ struct GlassInteractionState {
             return;
         }
         scaleSpring.target = effPress ? pressScale : (effHover ? hoverScale : 1.0f);
-        offsetSpring.setTarget(enabled ? targetOffset() : Vec2{0.0f, 0.0f});
-        stretchSpring.setTarget(enabled ? targetStretch() : Vec2{1.0f, 1.0f});
+        const Vec2 offset = enabled ? targetOffset(style) : Vec2{};
+        offsetSpring.setTarget(offset);
+        stretchSpring.setTarget(style == DragStretchStyle::Liquid
+            ? liquidStretch(offset)
+            : enabled ? targetStretch(style) : Vec2{1.f, 1.f});
         if (dt > 0.0f) {
             hoverSpring.step(dt);
             pressSpring.step(dt);
@@ -155,6 +285,11 @@ struct GlassInteractionState {
             offsetSpring.step(dt);
             stretchSpring.step(dt);
         }
+    }
+    void stepControl(float dt, bool enabled, bool reducedMotion, DragStretchStyle style,
+                     bool liftOnHover = true) {
+        step(dt, enabled, reducedMotion, style == DragStretchStyle::Classic ? .955f : liquidPressScale,
+             liftOnHover ? 1.015f : 1.f, style);
     }
     bool moving() const {
         return hoverSpring.moving() || pressSpring.moving() || scaleSpring.moving() ||
@@ -169,17 +304,40 @@ struct GlassInteractionState {
         if (!active) return 0.0f;
         return ticked ? clampf(pressSpring.value, 0.0f, 1.0f) : (captured ? 1.0f : 0.0f);
     }
-    float effectiveScale(bool active, bool motion) const {
+    float effectiveScale(bool active, bool motion, DragStretchStyle style = DragStretchStyle::Liquid) const {
         if (!active || !motion) return 1.0f;
-        return ticked ? clampf(scaleSpring.value, 0.85f, 1.15f) : (captured ? 0.965f : 1.0f);
+        if (ticked) return clampf(scaleSpring.value, .85f, 1.25f);
+        if (!captured) return 1.f;
+        return style == DragStretchStyle::Classic ? .965f : liquidPressScale;
     }
-    Vec2 effectiveOffset(bool active, bool motion) const {
+    Vec2 effectiveOffset(bool active, bool motion, DragStretchStyle style = DragStretchStyle::Liquid) const {
         if (!active || !motion) return {0.0f, 0.0f};
-        return ticked ? offsetSpring.value() : targetOffset();
+        return ticked ? offsetSpring.value() : targetOffset(style);
     }
-    Vec2 effectiveStretch(bool active, bool motion) const {
+    Vec2 effectiveStretch(bool active, bool motion, DragStretchStyle style = DragStretchStyle::Liquid) const {
         if (!active || !motion) return {1.0f, 1.0f};
-        return ticked ? stretchSpring.value() : targetStretch();
+        return ticked ? stretchSpring.value() : targetStretch(style);
+    }
+    struct Pose {
+        Vec2 offset{};
+        float scale = 1;
+        Vec2 stretch{1,1};
+        Vec2 contentScale() const { return stretch * scale; }
+    };
+    Pose pose(Rect bounds, bool active, DragStretchStyle style) const {
+        if (!active) return {};
+        Pose p{effectiveOffset(true, true, style), effectiveScale(true, true, style),
+               effectiveStretch(true, true, style)};
+        if (style == DragStretchStyle::Classic) return p;
+        // Limit growth in points as well as percent. A long field should
+        // still stretch vertically without expanding across adjacent items.
+        const float longest = std::max({1.f, bounds.w, bounds.h});
+        p.scale = 1.f + (p.scale - 1.f) * std::min(1.f, 30.f / longest);
+        auto limit = [](float factor, float extent) {
+            return 1.f + (factor - 1.f) * (40.f / std::max(40.f, extent));
+        };
+        p.stretch = {limit(p.stretch.x, bounds.w), limit(p.stretch.y, bounds.h)};
+        return p;
     }
 };
 
@@ -191,6 +349,7 @@ class InteractiveGlass {
     bool enabled_ = true;
 public:
     GlassEffect effect;
+    DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
     Rect frame{};
     std::function<bool(Rect, Vec2)> hitTest;
 
@@ -204,7 +363,7 @@ public:
     }
     bool needsAnimation() const { return motion_.moving(); }
     void tick(float seconds, bool reducedMotion = false) {
-        motion_.step(seconds, enabled_, reducedMotion);
+        motion_.stepControl(seconds, enabled_, reducedMotion, dragStretchStyle);
     }
     bool input(const InputEvent& e) {
         using E = InputEvent;
@@ -234,21 +393,24 @@ public:
         if (frame.w <= 0 || frame.h <= 0) return;
         const bool active = enabled_ && ctx.windowActive &&
             effect.style.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
-        Vec2 delta = motion_.effectiveOffset(active, true);
-        Rect r{frame.x + delta.x, frame.y + delta.y, frame.w, frame.h};
+        const auto pose = motion_.pose(frame, active && !ctx.reducedMotion, dragStretchStyle);
+        Rect r{frame.x + pose.offset.x, frame.y + pose.offset.y, frame.w, frame.h};
+        detail::ControlContent content(out);
         auto& layer = effect.overlay ? out.glassOverlay : out.glassMain;
         const auto first = layer.size();
         effect.draw(ctx, out, r, state());
+        if (dragStretchStyle == DragStretchStyle::Liquid)
+            content.transform(out, r.center(), pose.contentScale(), effect.clip,
+                              effect.identity || first == layer.size() ? nullptr : &layer[first]);
         if (effect.identity || first == layer.size()) return;
         auto& cmd = layer[first];
         motion_.applyShinePoint(cmd);
         cmd.hoverAmount = motion_.effectiveHover(active);
         cmd.pressAmount = motion_.effectivePress(active);
         auto& shape = cmd.shapes[0];
-        shape.scale = motion_.effectiveScale(active, true);
-        const auto stretch = motion_.effectiveStretch(active, true);
-        shape.stretchX = stretch.x;
-        shape.stretchY = stretch.y;
+        shape.scale = pose.scale;
+        shape.stretchX = pose.stretch.x;
+        shape.stretchY = pose.stretch.y;
     }
 };
 
@@ -297,6 +459,7 @@ class GlassButton {
     bool bordered = true, borderOnlyOnHover = false, transparent = false;
     bool overlay = false; // Draw into overlay glass/rects and tier-2 text when hosted in sheets/popovers.
     bool interactiveMotion = true; // Touch-down bounce + elastic drag pull/stretch.
+    DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
     bool nativeGlassCapsule = false; // Authentic macOS 27 .glass capsule (steady hover, crisp rim/shadow, press darken).
     bool emphasized = false; // Accent-tinted primary .glass capsule when nativeGlassCapsule is true.
     std::optional<Vec4> backgroundColor, borderColor;
@@ -358,7 +521,7 @@ class GlassButton {
         interaction_.hovered = state_.hovered;
         interaction_.pressed = state_.pressed;
         interaction_.captured = captured_;
-        interaction_.step(seconds, state_.enabled, reducedMotion);
+        interaction_.stepControl(seconds, state_.enabled, reducedMotion, dragStretchStyle, !nativeGlassCapsule);
         if (!continuous || !state_.pressed || seconds <= 0 || repeatInterval <= 0) return;
         untilRepeat_ -= seconds;
         if (untilRepeat_ > 0) return;
@@ -420,14 +583,6 @@ class GlassButton {
         auto state = state_;
         if (!ctx.windowActive) state.focused = state.pressed = false;
         state.focused &= ctx.showButtonFocusRings;
-        bool active = state.enabled && ctx.windowActive;
-        const bool motion = interactiveMotion;
-        Vec2 offset = interaction_.effectiveOffset(active, motion);
-        float scale = nativeGlassCapsule
-            ? ((active && captured_) ? 0.985f : 1.0f)
-            : interaction_.effectiveScale(active, motion);
-        Vec2 stretch = interaction_.effectiveStretch(active, motion);
-        Rect visualR{r.x + offset.x, r.y + offset.y, r.w, r.h};
         auto cfg = config;
         if (value() == Value::Mixed) {
             if (mixedTitle) cfg.label = *mixedTitle;
@@ -437,9 +592,22 @@ class GlassButton {
             if (alternateImage) cfg.icon = *alternateImage;
         }
         if (resolveStyle) resolveStyle(cfg, state);
+        const bool active = state.enabled && ctx.windowActive &&
+            cfg.glass.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
+        const bool liquid = dragStretchStyle == DragStretchStyle::Liquid;
+        const bool motion = active && interactiveMotion && !ctx.reducedMotion;
+        const auto pose = interaction_.pose(r, motion, dragStretchStyle);
+        const float scale = nativeGlassCapsule && !liquid
+            ? (motion && captured_ ? .985f : 1.f) : pose.scale;
+        const Vec2 stretch = pose.stretch;
+        Rect visualR{r.x + pose.offset.x, r.y + pose.offset.y, r.w, r.h};
+        detail::ControlContent content(out);
         auto theme = themeFor(ctx);
         auto& rectLayer = overlay ? out.uiOverlayRects : out.uiMainRects;
         int tier = overlay ? 2 : 1;
+        auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
+        const size_t firstGlass = glassLayer.size();
+        bool paintedGlass = false;
         if (drawBackground) drawBackground(ctx, out, visualR, state);
         else if (bordered && (!borderOnlyOnHover || state.hovered)) {
             if (!backgroundColor) {
@@ -487,10 +655,9 @@ class GlassButton {
                 } else {
                     if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
                 }
-                auto& glassLayer = overlay ? out.glassOverlay : out.glassMain;
-                size_t before = glassLayer.size();
                 effect.draw(ctx, out, visualR, state);
-                if (glassLayer.size() > before) {
+                if (glassLayer.size() > firstGlass) {
+                    paintedGlass = true;
                     auto& cmd = glassLayer.back();
                     const bool hasAccentTint = emphasized ||
                         effect.style.variant == GlassVariant::Tinted ||
@@ -528,7 +695,7 @@ class GlassButton {
             if (!state.enabled || !ctx.windowActive) color.w *= .42f;
             else if (nativeGlassCapsule && state.pressed) color.w *= .78f;
             Vec4 textClip{visualR.x, visualR.y, visualR.w, visualR.h};
-            if (clip.z > 0.f && clip.w > 0.f) {
+            if (!liquid && clip.z > 0.f && clip.w > 0.f) {
                 float cx0 = std::max(textClip.x, clip.x);
                 float cy0 = std::max(textClip.y, clip.y);
                 float cx1 = std::min(textClip.x + textClip.z, clip.x + clip.z);
@@ -554,14 +721,17 @@ class GlassButton {
                     text.y += side * (size + imageGap) / 2;
                 }
             }
-            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, tier, textClip, scale);
-            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, tier, textClip, scale);
+            if (image) putTextCmd(ctx, out, cfg.icon, icon.x, icon.y, size, cfg.fontWeight, color, 1, tier, textClip, liquid ? 1.f : scale);
+            if (title) putTextCmd(ctx, out, cfg.label, text.x, text.y, cfg.fontSize, cfg.fontWeight, color, align, tier, textClip, liquid ? 1.f : scale);
         }
         if (drawOverlay) drawOverlay(ctx, out, visualR, state);
         else if (state.focused) {
             float radius = resolveCornerRadius(cfg.glass.cornerRadius.value_or(cfg.cornerRadius), visualR.h);
             rectLayer.push_back(makeRectCmd(ctx, visualR.inset(-2), radius + 2, {}, theme.accentBlue, 2, {}, 0, 0, clip));
         }
+        if (liquid)
+            content.transform(out, visualR.center(), pose.contentScale(), clip,
+                              paintedGlass ? &glassLayer[firstGlass] : nullptr);
     }
 };
 

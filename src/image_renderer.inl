@@ -57,18 +57,7 @@ inline ImageUniforms imageUniforms(const ImageCall& call, float w, float h) {
     const float iw = float(call.image.width()), ih = float(call.image.height());
     Rect src = style.source;
     if (src.w == 0 && src.h == 0) src = {0,0,iw,ih};
-    const float ratio = (dst.w / dst.h) / (src.w / src.h);
-    auto shrink = [](float& pos, float& length, float scale) {
-        pos += length*(1-scale)*.5f;
-        length *= scale;
-    };
-    if (style.scale == ImageScale::Fit) {
-        if (ratio > 1) shrink(dst.x,dst.w,1/ratio);
-        else shrink(dst.y,dst.h,ratio);
-    } else if (style.scale == ImageScale::Fill) {
-        if (ratio > 1) shrink(src.y,src.h,1/ratio);
-        else shrink(src.x,src.w,ratio);
-    }
+    layoutImage(dst, src, style.scale);
     auto tint = style.tint;
     tint.w *= clampf(style.opacity,0,1);
     float radius = clampf(style.radius,0,.5f*std::min(dst.w,dst.h));

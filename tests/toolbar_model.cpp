@@ -197,9 +197,12 @@ static void preferenceToolbar() {
     assert(right.pressAmount == 1 && std::abs(right.pointerX - privacyFrame.right()) < .001f);
     assert(right.shapes[0].cx > point.x && right.shapes[0].hx > privacyFrame.w / 2);
     assert(out.texts[2].x == out.texts[3].x && std::abs(out.texts[2].x - right.shapes[0].cx) < .001f);
+    assert(out.texts[2].drawScale > out.texts[2].drawScaleY);
+    assert(std::abs(out.texts[3].drawScale * privacyFrame.w - right.shapes[0].hx * 2) < .001f);
     const auto below = drag({point.x, 98});
     assert(below.pointerX == right.pointerX && below.pointerY == right.pointerY);
     assert(below.shapes[0].cy > point.y && below.shapes[0].hy > privacyFrame.h / 2);
+    assert(out.texts[2].drawScaleY > out.texts[2].drawScale);
     const auto reduced = drag({point.x, 98}, true);
     assert(reduced.shapes[0].cy == point.y && reduced.pressAmount == 1);
     const auto back = drag({point.x - 3, point.y});

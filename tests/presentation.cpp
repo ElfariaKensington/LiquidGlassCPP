@@ -115,6 +115,27 @@ static void elasticDrag() {
     ctx.vpH = 600;
     ctx.time = 1.0f;
 
+    // Panel contact lifts within the configured budget. Classic retains
+    // the original independent springs and starts at unit scale.
+    {
+        ElasticPanelDrag drag;
+        ElasticPanelMotion cfg;
+        drag.onPointerDown({0,0}, cfg);
+        assert(drag.animating() && drag.targetStretch(cfg).x > 1.f);
+        drag.onPointerMove({500,500}, cfg);
+        const auto diagonal = drag.targetOffset(cfg);
+        assert(std::hypot(diagonal.x / cfg.maxOffset.x, diagonal.y / cfg.maxOffset.y) < 1.f);
+        cfg.maxOffset.x = 0;
+        assert(drag.targetOffset(cfg).x == 0 && drag.targetOffset(cfg).y > 0);
+        drag.reset();
+        cfg = {};
+        cfg.dragStretchStyle = DragStretchStyle::Classic;
+        drag.onPointerDown({0,0}, cfg);
+        assert(!drag.animating() && drag.targetStretch(cfg).x == 1.f);
+        drag.onPointerMove({500,500}, cfg);
+        assert(drag.targetOffset(cfg).x > diagonal.x && drag.targetOffset(cfg).y > diagonal.y);
+    }
+
     // 1. AlertPresenter: drag right stretches X, squashes Y, shifts glass + buttons + text, bounces on release.
     {
         AlertPresenter alert;
@@ -266,6 +287,9 @@ static void elasticDrag() {
         // Clicking empty sheet surface stretches and bounces on release.
         const Vec2 bg{sheet.frame().right() - 24.f, sheet.frame().bottom() - 24.f};
         assert(sheet.input(pointerEvent(InputEvent::MouseDown, bg.x, bg.y)));
+        assert(sheet.animating());
+        sheet.tick(.016f);
+        assert(sheet.dragStretch().x > 1 && sheet.dragStretch().y > 1);
         assert(sheet.input(pointerEvent(InputEvent::MouseMove, bg.x - 200.f, bg.y)));
         assert(sheet.animating());
         for (int i = 0; i < 18; ++i) {

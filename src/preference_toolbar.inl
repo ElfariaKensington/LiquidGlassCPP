@@ -90,6 +90,7 @@ public:
     DisplayMode displayMode = DisplayMode::IconAndLabel;
     Rect frame{};
     bool keyboardNavigation = true;
+    DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
 
     PreferenceToolbar() {
         model.config.height = 48;
@@ -158,8 +159,8 @@ public:
     void tick(float dt, bool reducedMotion = false) {
         if (hovered_ && !captured_) hoverTime_ += std::max(0.f, dt);
         if (!captured_ && !released_) return;
-        interaction_.step(dt, true, reducedMotion);
-        if (released_ && interaction_.effectivePress(true) < .001f &&
+        interaction_.stepControl(dt, true, reducedMotion, dragStretchStyle, false);
+        if (released_ && !interaction_.scaleSpring.moving() && interaction_.effectivePress(true) < .001f &&
             interaction_.offsetSpring.value().lenSq() < .0001f &&
             (interaction_.stretchSpring.value() - Vec2{1,1}).lenSq() < .000001f)
             released_.reset();
@@ -218,11 +219,11 @@ public:
             state.pressed = interactive && captured_ == slot.id && state.hovered;
             const bool motion = tracking && style.selectionGlass.effectIsInteractive.value_or(true) &&
                                 (!ctx.custom || ctx.custom->globalGlass.effectIsInteractive.value_or(true));
-            const auto offset = interaction_.effectiveOffset(interactive, motion);
-            const auto stretch = interaction_.effectiveStretch(interactive, motion);
-            // Translate content with its glass without resizing text or moving the hit target.
-            r.x += offset.x;
-            r.y += offset.y;
+            const auto pose = interaction_.pose(r, motion && !ctx.reducedMotion, dragStretchStyle);
+            const bool liquid = dragStretchStyle == DragStretchStyle::Liquid;
+            const Vec2 stretch = liquid ? pose.contentScale() : pose.stretch;
+            r.x += pose.offset.x;
+            r.y += pose.offset.y;
             float radius = clampf(style.cornerRadius, 0, std::min(r.w,r.h) * .5f);
             Vec4 clip{r.x,r.y,r.w,r.h};
             float lift = tracking ? clampf(interaction_.pressSpring.value, 0, 1) : 0;
@@ -253,7 +254,12 @@ public:
             Vec4 ink = state.selected ? style.selectedForeground.value_or(colors.accentBlue) : style.foreground.value_or(colors.textSecondary);
             if (!ctx.windowActive) ink = style.inactiveForeground.value_or(colors.textSecondary);
             if (!state.enabled) ink.w *= .43f;
-            if (item.draw) { item.draw(ctx,out,r,state); continue; }
+            detail::ControlContent content(out);
+            if (item.draw) {
+                item.draw(ctx,out,r,state);
+                if (liquid) content.transform(out, r.center(), stretch);
+                continue;
+            }
             const bool iconShown = displayMode != DisplayMode::LabelOnly && (item.icon.artwork || !item.icon.symbol.empty());
             const bool labelShown = displayMode != DisplayMode::IconOnly && !item.label.empty();
             float iconSize = std::max(0.f, std::min({item.icon.size,r.w-4,r.h}));
@@ -278,6 +284,7 @@ public:
                 auto label = renderer ? fitToolbarLabel(*renderer,item.label,std::max(0.f,r.w-4)*13.f/labelSize) : item.label;
                 putTextCmd(ctx,out,label,r.center().x,y+labelSize*.5f,labelSize,style.labelWeight,ink,1,2,clip);
             }
+            if (liquid) content.transform(out, r.center(), stretch);
         }
     }
     void drawToolTip(const ElementContext& ctx, DrawList& out, Renderer& renderer) const {

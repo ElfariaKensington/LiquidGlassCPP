@@ -38,6 +38,8 @@ Open `build/GlassStarter.app` on macOS, run `build/GlassStarter` on Linux or lau
 
 Use `drawLabel` for custom button content and `effect.content` on an interactive surface. The low-level drawing primitives paint the state you provide. They have no event loop of their own.
 
+Interactive glass lifts and stretches with its content by default. Set `button.dragStretchStyle = lg::DragStretchStyle::Classic;` for the previous response. See [drag stretch](CUSTOMIZATION.md#drag-stretch) for app defaults and panel settings.
+
 ## Backends
 
 | Platform | Architectures | GPU Backend | Typography & Icons | Window Chrome |

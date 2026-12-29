@@ -41,6 +41,7 @@ struct ElasticPanelMotion {
     float dragDamping = 0.86f;       // Spring damping ratio while dragging
     float releaseResponse = 0.22f;   // Spring response in seconds on release
     float releaseDamping = 0.62f;    // Spring damping ratio on release (lower = bouncier)
+    DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
 };
 
 // Rubber-band drag translation and volume-preserving squash-and-stretch with a
@@ -58,11 +59,11 @@ struct ElasticPanelDrag {
         offsetSpring.snap({0.f, 0.f});
         stretchSpring.snap({1.f, 1.f});
     }
-    void onPointerDown(Vec2 pt) {
+    void onPointerDown(Vec2 pt, const ElasticPanelMotion& cfg = {}) {
         captured = true;
         origin = pointer = pt;
         offsetSpring.setTarget({0.f, 0.f});
-        stretchSpring.setTarget({1.f, 1.f});
+        stretchSpring.setTarget(targetStretch(cfg));
     }
     void onPointerMove(Vec2 pt, const ElasticPanelMotion& cfg = {}) {
         if (!captured) return;
@@ -87,6 +88,15 @@ struct ElasticPanelDrag {
         const Vec2 d = pointer - origin;
         const float gx = std::max(0.f, cfg.offsetGain.x);
         const float gy = std::max(0.f, cfg.offsetGain.y);
+        if (cfg.dragStretchStyle == DragStretchStyle::Liquid) {
+            // Respect independent axis limits while sharing travel on diagonals.
+            const float x = cfg.maxOffset.x > 0 ? d.x * gx : 0.f;
+            const float y = cfg.maxOffset.y > 0 ? d.y * gy : 0.f;
+            const float rx = cfg.maxOffset.x > 0 ? x / cfg.maxOffset.x : 0.f;
+            const float ry = cfg.maxOffset.y > 0 ? y / cfg.maxOffset.y : 0.f;
+            const float divisor = std::hypot(1.f, rx, ry);
+            return std::isfinite(divisor) ? Vec2{x,y} / divisor : Vec2{};
+        }
         return {resisted(d.x * gx, cfg.maxOffset.x), resisted(d.y * gy, cfg.maxOffset.y)};
     }
     Vec2 targetStretch(const ElasticPanelMotion& cfg = {}) const {
@@ -95,6 +105,17 @@ struct ElasticPanelDrag {
         const float gain = std::max(0.f, cfg.stretchGain);
         const float maxS = clampf(cfg.maxStretch, 0.f, 0.35f);
         const float squash = clampf(cfg.squashCoupling, 0.f, 1.5f);
+        if (cfg.dragStretchStyle == DragStretchStyle::Liquid) {
+            if (maxS == 0 || gain == 0) return {1,1};
+            const float length = std::hypot(d.x, d.y);
+            if (!std::isfinite(length)) return {1,1};
+            const float strain = resisted(length * gain, maxS);
+            // Transfer the initial lift into axial stretch within maxStretch.
+            const float base = 1.f + .4f * (maxS - strain);
+            const Vec2 direction = length > 0 ? d / length : Vec2{};
+            Vec2 result = detail::directionalStretch(direction, strain, strain * squash, base);
+            return {clampf(result.x, .65f, 1.35f), clampf(result.y, .65f, 1.35f)};
+        }
         const float ax = resisted(std::abs(d.x) * gain, maxS);
         const float ay = resisted(std::abs(d.y) * gain, maxS);
         return {clampf(1.f + ax - ay * squash, 0.65f, 1.35f),
@@ -335,7 +356,7 @@ public:
             ((e.type == E::MouseDown || e.type == E::ContextMenu || e.type == E::MiddleMouseDown) &&
              dismissOnOutsideClick && !frame_.contains({e.x,e.y}))) dismiss();
         else if (interactiveMotion && e.type == E::MouseDown && frame_.contains({e.x, e.y})) {
-            drag_.onPointerDown({e.x, e.y});
+            drag_.onPointerDown({e.x, e.y}, elasticMotion);
         }
         return !lifecycle;
     }

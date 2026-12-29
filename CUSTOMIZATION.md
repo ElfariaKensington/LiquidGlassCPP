@@ -17,6 +17,24 @@ auto& toggle = app.add<lg::Switch>({270, 94, 46, 26});
 
 The row tracks the pointer over its full frame. Pressing the switch gives it exclusive capture. Use an actionable `GlassButton` for a command, including icon-only commands. Its original bounds decide activation. Dragging out disarms a click while keeping the material captured. Returning inside rearms it. Escape, cancellation and focus loss end capture. Reduced motion retains contact lighting and stops the spring travel. Tab transfers keyboard focus between actionable controls.
 
+### Drag stretch
+
+`DragStretchStyle::Liquid` is the default. Pressing lifts the surface. Dragging stretches it along the pull and compresses it across the pull. A diagonal shares the travel limit across both axes. Small controls can travel up to 10 points at equilibrium. Growth is limited in points on long controls. Release springs back to the resting or hovered state.
+
+The control passes its translated layout frame to custom painters. Draw at the usual size. The control scales the new text, symbols, images, UI rectangles and glass commands about its center. Keep any parent clip fixed. Independently registered children keep their own geometry and input.
+
+Choose `Classic` to keep the previous press and drag response with its smaller, independent axis limits. Both modes preserve capture, hit testing and reduced motion.
+
+```cpp
+lg::GlassApp app;
+app.defaultDragStretchStyle = lg::DragStretchStyle::Classic; // Set before adding controls.
+auto& button = app.button("Save", {30, 40, 96, 32}, [] {});
+auto& row = app.add<lg::InteractiveGlass>({30, 100, 280, 48});
+row.dragStretchStyle = lg::DragStretchStyle::Liquid; // Override the app default.
+```
+
+Set `button.dragStretchStyle`, `row.dragStretchStyle` or `toolbar.dragStretchStyle` directly on a `GlassButton`, `InteractiveGlass` or `PreferenceToolbar`. In a running GlassApp, call `app.invalidate(button)` after changing the button. For an `AlertPresenter` or `ModalSheet`, use `panel.elasticMotion.dragStretchStyle`. Panels use their own travel limits and spring settings. Value controls and passive painters keep their existing behavior.
+
 ### Invalidation and scheduling
 
 - A control updates its own commands on input and while its animation runs. A custom `app.layer(paint)` records local commands. Use the supplied list for rectangles, images, text and glass. The host owns the backdrop uniforms, cursor selection and window-level popup canvas. Keep a single cached layer per independently changing region.
