@@ -93,7 +93,8 @@ void capture() {
     tab.draw(ctx, out);
     const auto& glass = out.glassMain.at(0);
     check(glass.pressAmount > 0 && glass.hdrPressShine > 0);
-    check(glass.pointerX == 177.5f && glass.pointerY == 18);
+    check(glass.pointerX < 177.5f && glass.pointerY > 18);
+    check(std::abs(std::hypot(glass.pointerX-162.5f, glass.pointerY-18) - 15) < .001f);
     tab.input(pointer(E::MouseUp, 280), ctx);
     Tab::Item item;
     std::vector<E::Type> events;

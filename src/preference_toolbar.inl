@@ -231,7 +231,6 @@ public:
                 auto variant = style.selectionGlass.variant.value_or(GlassVariant::ControlPill);
                 const auto surface = r.inset(r.w * (1 - stretch.x) * .5f, r.h * (1 - stretch.y) * .5f);
                 auto glass = makeGlassCmd(ctx, surface, radius, variant, {}, {}, state.hovered ? .4f : 0, lift);
-                if (tracking) interaction_.applyShinePoint(glass);
                 // A preferences selection is a shallow inset material. Its
                 // fine rim remains visible over both light and dark sheets.
                 glass.refractionAmount *= .42f;
@@ -241,6 +240,7 @@ public:
                 glass.shadowBlur = 4;
                 glass.shadowOffsetY = 1;
                 applyGlassOverride(glass, style.selectionGlass, variant == GlassVariant::LensKnob);
+                if (tracking) interaction_.applyShinePoint(glass);
                 const float opacity = state.selected ? 1.f : lift;
                 glass.transparency = 1.f - (1.f - glass.transparency) * opacity;
                 out.glassOverlay.push_back(glass);

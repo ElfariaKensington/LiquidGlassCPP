@@ -65,6 +65,10 @@ struct GlassCmdGPU {
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
     float4 ambientRimTint;
+    float lensContentScale;
+    float lensAxisScale;
+    float lensSoftness;
+    float lensPadding;
 };
 
 struct UIRectCmdGPU {
@@ -170,7 +174,9 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
             bool isCapsule = (s.radius >= min(s.hx, s.hy) - 0.5);
             float r = isCapsule ? min(scaledHalf.x, scaledHalf.y)
                                 : min(s.radius * min(sx, sy), min(scaledHalf.x, scaledHalf.y));
-            if (cmd.toolbarSurface == 2u && isCapsule && r > 0.0 && scaledHalf.x > r) {
+            if (isCapsule && abs(s.hx-s.hy)<0.001 && abs(sx-sy)>0.0001) {
+                di = (length(local / float2(sx,sy)) - s.hx) * min(sx,sy);
+            } else if (cmd.toolbarSurface == 2u && isCapsule && r > 0.0 && scaledHalf.x > r) {
                 // Blend the horizontal lip into the rounded cap over half a radius.
                 float straight = scaledHalf.x - r;
                 float x = abs(local.x) - straight;
@@ -702,12 +708,38 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float bevelSlope = s * s * sqrt(max(0.0, s));
         float2 refractPt = -n * bevelSlope * cmd.refractionAmount;
 
-        // Subtle convex interior magnification (Apple LiftLayer lifted text scale; clamped inside d > 5.5pt
-        // so underlying pill top/bottom edges at d=4.75pt stay aligned with adjacent Grid pill borders!)
         if (cmd.shapeCount == 1u) {
             float2 fromCenter = pt - float2(cmd.shapes[0].cx, cmd.shapes[0].cy);
-            float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
-            refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            if (cmd.lensContentScale > 0.0) {
+                // Inverse mapping along the rail must stay monotone. Ease
+                // compression out towards the tips without sampling past
+                // the lens and folding a second copy of the rail into view.
+                float2 extent = float2(cmd.shapes[0].hx * cmd.shapes[0].stretchX, cmd.shapes[0].hy * cmd.shapes[0].stretchY);
+                extent *= cmd.shapes[0].scale;
+                bool alongX = extent.x >= extent.y;
+                float axial = alongX ? fromCenter.x : fromCenter.y;
+                float z = clamp(axial / max(1.0, max(extent.x, extent.y)), -1.0, 1.0);
+                float longitudinal = cmd.lensAxisScale > 0.0 ? cmd.lensAxisScale : cmd.lensContentScale;
+                float k = min(0.48, 1.0 / longitudinal - 1.0);
+                float along = k * (1.0 - z*z);
+                float across = (1.0 / cmd.lensContentScale - 1.0) * smoothstep(0.0, H, distIn);
+                float2 warp = alongX ? float2(along, across) : float2(across, along);
+                // Spread refraction over the curved end, with no secondary
+                // reflection of the text in the last few pixels.
+                float cap = alongX ? abs(n.x) : abs(n.y);
+                // Round buttons bend around their entire perimeter. Blend
+                // continuously into the long-bar profile during a squash.
+                float roundness = smoothstep(0.58, 0.94, min(extent.x,extent.y) / max(1.0,max(extent.x,extent.y)));
+                cap += (1.0-cap)*roundness;
+                warp += (float2(across,across)-warp)*roundness;
+                float shoulder = max(0.0, 1.0 - distIn / (2.65*H));
+                float bend = shoulder * sqrt(shoulder) * cap * 0.79;
+                refractPt = fromCenter * warp * lensFade - n * bend * cmd.refractionAmount;
+                bevelSlope = bend;
+            } else {
+                float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
+                refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            }
         }
         float2 baseUV = sourceUV + refractPt / viewport;
 
@@ -738,7 +770,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         // Reflects subtle pill hairlines (d~7.5pt -> d~5.0pt on curved L/R caps, creating native concentric double arc)
         // while strictly gating out high-contrast text edges so dragged glyphs never double-ghost!
         float echoBand = pow(abs(n.x), 1.4) * exp(-pow((distIn - 5.1 * sH) / (1.8 * sH), 2.0)) * lensFade;
-        if (echoBand > 0.01) {
+        if (cmd.lensContentScale <= 0.0 && echoBand > 0.01) {
             float2 echoUV = clamp(sourceUV - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
             float2 eDisp = (-n * 0.42 * cmd.dispersion) / viewport;
             float3 echoCol = float3(
@@ -752,6 +784,20 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             glassCol = mix(glassCol, echoCol, echoBand * contrastGate * 0.55);
         }
 
+        // A brief soft transition between the opaque thumb and the
+        // clear lens. Use the same refracted coordinates on both sides.
+        if (cmd.lensSoftness > 0.05) {
+            float2 stepUV = cmd.lensSoftness / viewport;
+            float3 soft = glassCol * 4.0;
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    if (i == 0 && j == 0) continue;
+                    float2 uv = clamp(baseUV + float2(float(i),float(j))*stepUV, float2(0.0,0.0), float2(1.0,1.0));
+                    soft += flattenPremul(sharpTex.sample(lensSamp, uv), vbg) * ((i == 0 || j == 0) ? 2.0 : 1.0);
+                }
+            }
+            glassCol = soft / 16.0;
+        }
         glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
@@ -827,6 +873,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
         float dispVis = clamp(cmd.dispersion / 0.85, 0.0, 1.6) * lensFade;
+        if (cmd.lensContentScale > 0.0) dispVis *= 0.20;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;

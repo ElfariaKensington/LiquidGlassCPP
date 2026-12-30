@@ -41,6 +41,10 @@ void sliderTest() {
     check(out.uiMainRects.front().h == 6 && out.uiMainRects.at(4).fillColor.x == 1);
     check(out.glassOverlay.size() == 1 && out.glassOverlay.front().shapes[0].hx == 26);
     check(out.glassOverlay.front().blurMix == .25f);
+    const auto& lens = out.glassOverlay.front();
+    check(lens.lensContentScale == .96f && lens.lensAxisScale == 1 && lens.lensSoftness == 0);
+    check(std::abs(lens.refractionAmount - .148f * lens.shapes[0].hy * 2) < .001f);
+    check(std::abs(lens.refractionHeight - .102f * lens.shapes[0].hy * 2) < .001f);
     check(s.input(mouse(E::MouseMove, -10)) && s.value() == -10);
     check(s.input(key(KeyCode::Escape)) && s.value() == -4);
     check(changes == std::vector<float>{10, -10, -4} && edits == std::vector<bool>{true, false});
@@ -53,6 +57,12 @@ void sliderTest() {
 
 void switchTest() {
     Switch s;
+    check(s.input(mouse(E::MouseDown, 10)));
+    DrawList pressed;
+    s.draw({}, pressed);
+    const auto& lens = pressed.glassOverlay.at(0);
+    check(lens.lensContentScale == .76f && lens.lensAxisScale == 0 && lens.dispersion == .32f);
+    check(s.input(E::signal(E::Cancel)));
     s.config.trackWidth = 80;
     s.config.knobWidth = 28;
     int count = 0;

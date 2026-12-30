@@ -206,11 +206,10 @@ struct GlassInteractionState {
         shinePoint = pt;
     }
     void onPointerMove(Vec2 pt, bool inside, Rect bounds = {}) {
-        if (inside) {
+        if (inside || captured) {
             shinePoint = pt;
         } else if (hovered && bounds.w > 0 && bounds.h > 0 && bounds.contains(pointer)) {
-            // Intersect only the first outgoing segment. Clamping each subsequent
-            // sample would slide the reflection along the edge during drag-out.
+            // Only a fading, uncaptured hover stays at its exit point.
             shinePoint = GlassShineAnchor::exitPoint(pointer, pt, bounds);
         }
         pointer = pt;
@@ -225,8 +224,7 @@ struct GlassInteractionState {
     }
     void applyShinePoint(GlassCmdGPU& cmd) const {
         if (!shinePoint) return;
-        cmd.pointerX = shinePoint->x;
-        cmd.pointerY = shinePoint->y;
+        detail::placeGlassShine(cmd, *shinePoint);
     }
     // Capture owns the elastic motion. Leaving the hit area only disarms the action.
     static float resisted(float travel, float limit) {
@@ -404,13 +402,13 @@ public:
                               effect.identity || first == layer.size() ? nullptr : &layer[first]);
         if (effect.identity || first == layer.size()) return;
         auto& cmd = layer[first];
-        motion_.applyShinePoint(cmd);
         cmd.hoverAmount = motion_.effectiveHover(active);
         cmd.pressAmount = motion_.effectivePress(active);
         auto& shape = cmd.shapes[0];
         shape.scale = pose.scale;
         shape.stretchX = pose.stretch.x;
         shape.stretchY = pose.stretch.y;
+        motion_.applyShinePoint(cmd);
     }
 };
 
@@ -663,7 +661,6 @@ class GlassButton {
                         effect.style.variant == GlassVariant::Tinted ||
                         (cfg.glass.tintColor && cfg.glass.tintColor->w > 0.001f);
                     applyGlassButtonMaterial(ctx, cmd, &cfg.glass, hasAccentTint);
-                    interaction_.applyShinePoint(cmd);
                     if (!nativeGlassCapsule) {
                         cmd.hoverAmount = interaction_.effectiveHover(active);
                         cmd.pressAmount = interaction_.effectivePress(active);
@@ -680,6 +677,7 @@ class GlassButton {
                             shape.radius = std::min(shape.hx * shape.stretchX, shape.hy * shape.stretchY) /
                                            std::min(shape.stretchX, shape.stretchY);
                     }
+                    interaction_.applyShinePoint(cmd);
                 }
             }
             if (backgroundColor || borderColor) {

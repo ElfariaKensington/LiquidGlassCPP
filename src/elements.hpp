@@ -200,6 +200,64 @@ inline float defaultLiquidGelValue(const ElementContext& ctx, bool lensActive) {
     return st.phys.wobble.value;
 }
 
+namespace detail {
+// Match the rendered contour after scale and stretch, independently of hit testing.
+inline void placeGlassShine(GlassCmdGPU& cmd, Vec2 p) {
+    if (!cmd.shapeCount) return;
+    const auto& s = cmd.shapes[0];
+    const float sx = std::max(.5f, s.scale * s.stretchX);
+    const float sy = std::max(.5f, s.scale * s.stretchY);
+    const float w = s.hx * sx, h = s.hy * sy;
+    const float half = std::min(w, h);
+    const bool capsule = s.radius >= std::min(s.hx, s.hy) - .5f;
+    const float r = capsule ? half : clampf(s.radius * std::min(sx, sy), 0, half);
+    if (capsule && std::abs(s.hx-s.hy) < .001f && std::abs(sx-sy) > .0001f && half > 0) {
+        const Vec2 center{s.cx, s.cy};
+        const Vec2 d = p - center;
+        float length = std::hypot(d.x / w, d.y / h);
+        if (length > 1) p = center + d / length;
+    } else {
+        // The closest point on the inner box is the origin of the rounded cap.
+        Vec2 core{s.cx + clampf(p.x-s.cx, r-w, w-r), s.cy + clampf(p.y-s.cy, r-h, h-r)};
+        const Vec2 d = p - core;
+        float length = std::hypot(d.x, d.y);
+        if (r > .001f && r < half-.5f && length > r && d.x && d.y)
+            length = std::pow(std::pow(std::abs(d.x), 2.45f) + std::pow(std::abs(d.y), 2.45f), 1/2.45f);
+        if (length > r) p = core + d * (r / length);
+    }
+    cmd.pointerX = p.x;
+    cmd.pointerY = p.y;
+}
+
+inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float diameter) {
+    lens.refractionAmount = diameter*.148f*c.optRefract;
+    lens.refractionHeight = diameter*.102f;
+    lens.shadowOffsetY = diameter*.12f;
+    lens.shadowBlur = diameter*.24f;
+    lens.bleedAmount = 0;
+    lens.lensContentScale = .89f;
+    lens.lensAxisScale = 1;
+}
+
+inline void fadeBubble(GlassCmdGPU& lens,float lift) {
+    lens.refractionAmount *= lift;
+    lens.dispersion *= lift;
+    lens.rimHighlightAmount *= lift;
+    lens.shadowAlpha *= lift;
+}
+
+// Keep labels aligned along a bar. A short switch contracts on both axes.
+inline void configureThumb(GlassCmdGPU& lens, const ElementContext& c, bool toggle, float lift) {
+    if (!c.custom || !c.custom->globalGlass.lensContentScale)
+        lens.lensContentScale = toggle ? .76f : .96f;
+    if (toggle) {
+        lens.lensAxisScale = 0;
+        if (!c.custom || !c.custom->globalGlass.dispersion) lens.dispersion = .32f;
+    }
+    lens.lensSoftness = 5.f * (1-lift);
+}
+} // namespace detail
+
 inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float radius,
                                 GlassVariant variant, Vec4 tint = {}, Vec4 clip = {},
                                 float hoverAmt = 0.0f, float pressAmt = 0.0f,
@@ -282,9 +340,11 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
             cmd.hdrRestingRimStrength = shine.rim;
         }
     }
+    if (isLens) detail::configureBubble(cmd, ctx, 2 * maxR);
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
+    if (cmd.hoverAmount > 0 || cmd.pressAmount > 0) detail::placeGlassShine(cmd, ctx.mouse);
     return cmd;
 }
 
@@ -481,11 +541,8 @@ inline void drawLensSwitch(const ElementContext& ctx, DrawList& out, const Theme
         float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
         GlassCmdGPU lc = makeGlassCmd(ctx, knobR, knobH * 0.5f, GlassVariant::LensKnob, {}, clip,
                                       0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount = 6.0f * ctx.optRefract * lt;
-        lc.refractionHeight = 4.8f;
-        lc.dispersion *= lt;
-        lc.rimHighlightAmount *= lt;
-        lc.shadowAlpha *= lt;
+        detail::configureThumb(lc, ctx, true, lt);
+        detail::fadeBubble(lc, lt);
         out.glassOverlay.push_back(lc);
     }
     if (lt < 0.96f) {
@@ -549,10 +606,8 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
         float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
         GlassCmdGPU lc = makeGlassCmd(ctx, knobR, lh * 0.5f, GlassVariant::LensKnob, {}, clip,
                                       0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount *= lt;
-        lc.dispersion *= lt;
-        lc.rimHighlightAmount *= lt;
-        lc.shadowAlpha *= lt;
+        detail::configureThumb(lc, ctx, false, lt);
+        detail::fadeBubble(lc, lt);
         out.glassOverlay.push_back(lc);
     }
     if (lt < 0.96f) {
@@ -600,14 +655,7 @@ inline void drawToolbarSegmented(const ElementContext& ctx, DrawList& out, const
         Rect lR = {thumbR.center().x - lw * 0.5f, r.center().y - lh * 0.5f, lw, lh};
         GlassCmdGPU lc = makeGlassCmd(ctx, lR, lh * 0.5f, GlassVariant::LensKnob,
                                       {}, {}, 0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount   = lh * 0.148f * ctx.optRefract * lt;
-        lc.refractionHeight   = lh * 0.102f;
-        lc.rimHighlightAmount *= lt;
-        lc.dispersion         *= lt;
-        lc.shadowAlpha        *= lt;
-        lc.shadowOffsetY      = lh * 0.12f;
-        lc.shadowBlur         = lh * 0.24f;
-        lc.bleedAmount        = 0.0f;
+        detail::fadeBubble(lc, lt);
         out.glassTopLens.push_back(lc);
     }
 }
@@ -653,7 +701,7 @@ enum class TextEditAction {
     Cancelled = 3,
 };
 
-// Store the light in local coordinates so a moving tab carries its exit point.
+// Keep the full local offset until the final glass contour is known.
 struct GlassShineAnchor {
     Vec2 unit{.5f, .5f};
     bool tracking = false, outside = false;
@@ -668,18 +716,13 @@ struct GlassShineAnchor {
     Vec2 point(Rect r) const { return {r.x + unit.x * r.w, r.y + unit.y * r.h}; }
     void update(Rect r, Vec2 p) {
         if (r.w <= 0 || r.h <= 0) return;
-        bool left = !r.contains(p);
-        if (left && outside) return;
-        if (left) p = exitPoint(point(r), p, r);
-        unit = {clampf((p.x-r.x)/r.w, 0, 1), clampf((p.y-r.y)/r.h, 0, 1)};
-        outside = left;
+        unit = {(p.x-r.x)/r.w, (p.y-r.y)/r.h};
+        outside = !r.contains(p);
         tracking = true;
     }
     void apply(GlassCmdGPU& glass, Rect r) const {
         if (!tracking) return;
-        const auto p = point(r);
-        glass.pointerX = p.x;
-        glass.pointerY = p.y;
+        detail::placeGlassShine(glass, point(r));
     }
 };
 
@@ -1292,11 +1335,11 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
     GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {},
                                  effHover, effPress, clampf(focusAmt, 0.0f, 1.0f), effScale);
-    if (effPress > 0) state.pressShine.apply(g, r);
     g.shadowOffsetY = 0.f;
     g.shadowBlur = 0.f;
     g.shadowAlpha = 0.f;
     if (cfg) applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
+    if (effPress > 0) state.pressShine.apply(g, r);
     if (cfg && cfg->focusRingWidth <= 0) g.focusAmount = 0;
     if (cfg && cfg->focusRingColor && cfg->focusRingWidth > 0 && focusAmt > 0) {
         g.focusAmount = 0;
@@ -1380,7 +1423,6 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
         if (cfg) effScale = 1.f;
         const float glassFocus = (cfg && !cfg->showFocusRing) ? 0.f : (cfg ? 0.f : fa);
         auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, glassFocus, effScale);
-        if (effPress > 0) state.pressShine.apply(g, r);
         if (!cfg || !cfg->glass.variant) {
             g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
             g.refractionHeight = std::min(7.5f, cr * .65f) * ctx.optBevel;
@@ -1401,6 +1443,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
             applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
             cr = g.shapes[0].radius;
         }
+        if (effPress > 0) state.pressShine.apply(g, r);
         (overlay ? out.glassOverlay : out.glassMain).push_back(g);
     }
 

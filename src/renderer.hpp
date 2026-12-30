@@ -98,6 +98,10 @@ struct alignas(16) GlassCmdGPU {
     // Behind-window ambient environment reflection tint for glass rims:
     // rgb = ambient desktop color (0..1), a > 0 enables rim blend, a < 0 explicitly opts out.
     Vec4 ambientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
+    float lensContentScale = 0; // Apparent size through the crystal lens.
+    float lensAxisScale = 0;    // Zero uses the same scale on both axes.
+    float lensSoftness = 0;     // Blur radius in points during lift.
+    float lensPadding = 0;
 };
 
 struct alignas(16) ToolbarReflectionCmdGPU {

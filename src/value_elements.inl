@@ -89,11 +89,10 @@ template<class D, class T, class Config> class ValueControl {
             if (vertical) std::swap(sx, sy);
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
                                     c.showButtonFocusRings && state_.focused, 1, sx, sy);
-            applyGlassOverride(cmd, style, variant == GlassVariant::LensKnob && c.windowActive);
-            cmd.refractionAmount *= t;
-            cmd.dispersion *= t;
-            cmd.rimHighlightAmount *= t;
-            cmd.shadowAlpha *= t;
+            bool lens = variant == GlassVariant::LensKnob && c.windowActive;
+            if (lens) detail::configureThumb(cmd, c, std::is_same_v<Config, SwitchConfig>, t);
+            applyGlassOverride(cmd, style, lens);
+            detail::fadeBubble(cmd, t);
             out.glassOverlay.push_back(cmd);
         }
         if (t < .96f) {

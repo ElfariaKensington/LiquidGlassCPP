@@ -4,7 +4,7 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 
 ## Start an application
 
-Use [GlassApp](src/glass_app.hpp) and the [event-driven starter](examples/starter.cpp) for new applications. GlassApp owns control lifetimes, capture, focus, pointer-following shine, spring updates and retained drawing commands. A held control can sleep at equilibrium and resume on the next drag. The showcase deliberately exercises animated scenes.
+Use [GlassApp](src/glass_app.hpp) and the [event-driven starter](examples/starter.cpp) for new applications. GlassApp owns control lifetimes, capture, focus, pointer-following shine, spring updates and retained drawing commands. A held control can sleep at equilibrium and resume on the next drag. During a captured drag, the HDR highlight follows the pointer along the rendered contour, including stretched circles and rounded corners. Releasing a button outside its hit target still cancels the action. The showcase deliberately exercises animated scenes.
 
 ```cpp
 #include "glass_app.hpp"
@@ -60,6 +60,7 @@ On macOS, an event-driven window can also stop display ticks. Include `platform_
 
 - **Multi-layer Liquid Glass Optics:** Automatic depth-layer splitting so overlapping glass surfaces refract strictly one layer underneath (`Regular`, `Clear`, `Tinted`, `Menu`, `Dock`, `ControlPill`, `LensKnob`).
 - **8-Shape SDF Liquid Morphing:** Smooth-min (`smin`) meniscus bridging via `lg::drawMorphContainer`.
+- **Crystal bubbles** use the iOS lens profile for switches, sliders, toolbar selections and sidebar drags. Set `GlassStyleOverride::lensContentScale` to adjust the apparent size of content through a `LensKnob`. Rebuild clients and ship the matching shaders when updating the GPU command layout.
 - **Configurable HDR / EDR Touch Shine:** Independently enable/disable or tune hover shine, mouse-down touch shine, and maximum EDR headroom globally (`lg::ElementContext`, `lg::AppCustomization`) or per surface (`lg::GlassStyleOverride`).
 - **Full Native Controls:** Switches and sliders with default liquid-gel drag wobble, calibrated LiftLayer toolbar segmented control, toolbar Liquid Glass Search Bar, frosted Liquid Glass Text Field with `lg::TextEditState` (word/line navigation, selection, clipboard Cut/Copy/Paste, Undo/Redo, click/drag/double/triple-click), over-button Glass Menus, bouncy SDF-beak Popovers, and a deeply customizable Docked/Floating Sidebar (`lg::SidebarConfig`) with an animated sidebar-owned hide/show toggle button.
 

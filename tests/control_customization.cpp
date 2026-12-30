@@ -199,7 +199,8 @@ static void classicGlassButtonTouchDownAndDrag() {
     const auto justOutside = settledShape();
     assert(justOutside.cx > b.frame.center().x && justOutside.stretchX > 1.f);
     assert(out.glassOverlay[0].pressAmount > .99f);
-    assert(near(out.glassOverlay[0].pointerX, b.frame.right()) && near(out.glassOverlay[0].pointerY, 56));
+    float right = justOutside.cx + justOutside.hx * justOutside.scale * justOutside.stretchX;
+    assert(near(out.glassOverlay[0].pointerX, std::min(185.f, right)) && near(out.glassOverlay[0].pointerY, 56));
     assert(b.input(pointer(InputEvent::MouseMove, 260, 56)));
     assert(!b.state().pressed);
     const auto farther = settledShape();
@@ -208,12 +209,13 @@ static void classicGlassButtonTouchDownAndDrag() {
     assert(b.input(pointer(InputEvent::MouseMove, 90, 130)));
     const auto below = settledShape();
     assert(below.cy > b.frame.center().y && below.stretchY > 1.f && below.stretchX < 1.f);
-    assert(near(out.glassOverlay[0].pointerX, b.frame.right()) && near(out.glassOverlay[0].pointerY, 56));
+    assert(near(out.glassOverlay[0].pointerX, 90));
+    assert(near(out.glassOverlay[0].pointerY, below.cy + below.hy * below.scale * below.stretchY));
     assert(b.input(pointer(InputEvent::MouseUp, 90, 130)));
     b.tick(.016f);
     out.clear();
     b.draw(ctx, out);
-    assert(out.glassOverlay[0].pressAmount > 0 && near(out.glassOverlay[0].pointerX, b.frame.right()));
+    assert(out.glassOverlay[0].pressAmount > 0 && near(out.glassOverlay[0].pointerX, 90));
     const auto released = settledShape();
     assert(near(released.cy, b.frame.center().y) && near(released.stretchY, 1.f));
     assert(clicks == 0);
@@ -222,8 +224,9 @@ static void classicGlassButtonTouchDownAndDrag() {
     assert(b.input(pointer(InputEvent::MouseDown, 90, 56)));
     assert(b.input(pointer(InputEvent::MouseMove, 130, 88)));
     assert(!b.state().pressed);
-    settledShape();
-    assert(near(out.glassOverlay[0].pointerX, 110) && near(out.glassOverlay[0].pointerY, 72));
+    const auto diagonal = settledShape();
+    assert(near(out.glassOverlay[0].pointerX, 130));
+    assert(near(out.glassOverlay[0].pointerY, diagonal.cy + diagonal.hy * diagonal.scale * diagonal.stretchY));
     assert(b.input(pointer(InputEvent::MouseMove, 100, 56)));
     assert(b.state().pressed);
     settledShape();
@@ -259,6 +262,34 @@ static void classicGlassButtonTouchDownAndDrag() {
     assert(out.glassOverlay[0].pressAmount == 1.0f);
     assert(out.glassOverlay[0].shapes[0].scale < 0.99f);
     assert(out.texts[0].drawScale < 0.99f);
+}
+
+static void roundShineCapture() {
+    using E = InputEvent;
+    GlassButton key;
+    key.frame = {40, 40, 80, 80};
+    key.hitTest = [](Rect r, Vec2 p) {
+        auto d = p - r.center();
+        return std::hypot(d.x, d.y) <= r.w / 2;
+    };
+    int clicks = 0;
+    key.config.onClick = [&] { ++clicks; };
+    assert(key.input(pointer(E::MouseDown, 80, 80)));
+    for (bool reduced : {false, true}) {
+        for (auto p : {Vec2{200, 80}, Vec2{160, 200}, Vec2{-30, 120}, Vec2{80, -70}}) {
+            assert(key.input(pointer(E::MouseMove, p.x, p.y)));
+            for (int i = 0; i < 45; ++i) key.tick(.016f, reduced);
+            DrawList out;
+            key.draw({.reducedMotion=reduced}, out);
+            const auto& g = out.glassMain.at(0);
+            const auto& s = g.shapes[0];
+            float dx = g.pointerX - s.cx, dy = g.pointerY - s.cy;
+            assert(g.pressAmount > .99f && !key.state().pressed);
+            assert(near(std::hypot(dx/(s.hx*s.stretchX), dy/(s.hy*s.stretchY)), s.scale));
+            assert(dx*(p.x-s.cx) + dy*(p.y-s.cy) > 0);
+        }
+    }
+    assert(key.input(pointer(E::MouseUp, 80, -70)) && clicks == 0);
 }
 
 static void liquidDrag() {
@@ -412,4 +443,4 @@ void pushButtonAndAnimatedCheckbox() {
     cb.tick(0.10f);
     assert(cb.animationProgress() > 0.45f && cb.animationProgress() < 0.55f);
 }
-int main() { motion(); surfaces(); button(); buttonModes(); classicGlassButtonTouchDownAndDrag(); liquidDrag(); pushButtonAndAnimatedCheckbox(); }
+int main() { motion(); surfaces(); button(); buttonModes(); classicGlassButtonTouchDownAndDrag(); roundShineCapture(); liquidDrag(); pushButtonAndAnimatedCheckbox(); }
