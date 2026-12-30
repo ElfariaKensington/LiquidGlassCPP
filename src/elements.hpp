@@ -229,6 +229,7 @@ inline void placeGlassShine(GlassCmdGPU& cmd, Vec2 p) {
     cmd.pointerY = p.y;
 }
 
+// The short side of every lifted bubble sets the depth of the refracting rim.
 inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float diameter) {
     lens.refractionAmount = diameter*.148f*c.optRefract;
     lens.refractionHeight = diameter*.102f;
@@ -244,17 +245,6 @@ inline void fadeBubble(GlassCmdGPU& lens,float lift) {
     lens.dispersion *= lift;
     lens.rimHighlightAmount *= lift;
     lens.shadowAlpha *= lift;
-}
-
-// Keep labels aligned along a bar. A short switch contracts on both axes.
-inline void configureThumb(GlassCmdGPU& lens, const ElementContext& c, bool toggle, float lift) {
-    if (!c.custom || !c.custom->globalGlass.lensContentScale)
-        lens.lensContentScale = toggle ? .76f : .96f;
-    if (toggle) {
-        lens.lensAxisScale = 0;
-        if (!c.custom || !c.custom->globalGlass.dispersion) lens.dispersion = .32f;
-    }
-    lens.lensSoftness = 5.f * (1-lift);
 }
 } // namespace detail
 
@@ -340,13 +330,34 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
             cmd.hdrRestingRimStrength = shine.rim;
         }
     }
-    if (isLens) detail::configureBubble(cmd, ctx, 2 * maxR);
+    if (isLens) detail::configureBubble(cmd, ctx, 2 * maxR * scale);
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
     if (cmd.hoverAmount > 0 || cmd.pressAmount > 0) detail::placeGlassShine(cmd, ctx.mouse);
     return cmd;
 }
+
+namespace detail {
+// Refract the completed control, including its symbol and any neighbouring
+// content inside the moving rim. Never move the original hit target.
+inline void paintContactLens(const ElementContext& c, DrawList& out,
+                             const GlassCmdGPU& surface, float lift) {
+    if (lift<=.02f || c.reducedMotion || !c.windowActive || surface.shapeCount!=1 ||
+        surface.transparency>=1 || surface.refractionHeight<0 || surface.lensContentScale>0) return;
+    auto s=surface.shapes[0];
+    float d=2*std::min(s.hx,s.hy)*s.scale;
+    if (d<1) return;
+    Rect box{s.cx-s.hx,s.cy-s.hy,2*s.hx,2*s.hy};
+    auto lens=makeGlassCmd(c,box,s.radius,GlassVariant::LensKnob,{},surface.clipRect,0,0,0,s.scale);
+    lens.shapes[0]=s;
+    // The lower material already casts a shadow.
+    lens.shadowAlpha=0;
+    lens.transparency=surface.transparency;
+    fadeBubble(lens,clampf(lift,0,1));
+    out.glassTopLens.push_back(lens);
+}
+} // namespace detail
 
 // Uniform SDR-at-rest white tint shared by all glass buttons across the app.
 inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
@@ -432,6 +443,7 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
     if (!btnLayer.empty()) {
         const bool tinted = (variant == GlassVariant::Tinted) || (tint.w > 0.001f);
         applyGlassButtonMaterial(ctx, btnLayer.back(), nullptr, tinted);
+        detail::paintContactLens(ctx, out, btnLayer.back(), btnLayer.back().pressAmount);
     }
     int tier = overlay ? 2 : 1;
     if (!sfIcon.empty()) {
@@ -541,7 +553,7 @@ inline void drawLensSwitch(const ElementContext& ctx, DrawList& out, const Theme
         float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
         GlassCmdGPU lc = makeGlassCmd(ctx, knobR, knobH * 0.5f, GlassVariant::LensKnob, {}, clip,
                                       0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        detail::configureThumb(lc, ctx, true, lt);
+        lc.lensSoftness = 5.f * (1-lt);
         detail::fadeBubble(lc, lt);
         out.glassOverlay.push_back(lc);
     }
@@ -606,7 +618,7 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
         float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
         GlassCmdGPU lc = makeGlassCmd(ctx, knobR, lh * 0.5f, GlassVariant::LensKnob, {}, clip,
                                       0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        detail::configureThumb(lc, ctx, false, lt);
+        lc.lensSoftness = 5.f * (1-lt);
         detail::fadeBubble(lc, lt);
         out.glassOverlay.push_back(lc);
     }
@@ -1894,6 +1906,7 @@ inline Rect drawSidebarToggleButton(const ElementContext& ctx, DrawList& out, co
     const bool tintedToggle = (variant == GlassVariant::Tinted) || (tb.glass.tintColor && tb.glass.tintColor->w > 0.001f);
     applyGlassButtonMaterial(ctx, g, &tb.glass, tintedToggle);
     out.glassOverlay.push_back(g);
+    detail::paintContactLens(ctx, out, g, g.pressAmount);
 
     if (tb.customRender) {
         SidebarCustomContext sc{out, r, {}, 2, ctx.darkMode, floatingT > 0.5f, false, inBtn, effPress > 0.5f};

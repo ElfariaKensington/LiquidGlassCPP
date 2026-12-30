@@ -90,7 +90,7 @@ template<class D, class T, class Config> class ValueControl {
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
                                     c.showButtonFocusRings && state_.focused, 1, sx, sy);
             bool lens = variant == GlassVariant::LensKnob && c.windowActive;
-            if (lens) detail::configureThumb(cmd, c, std::is_same_v<Config, SwitchConfig>, t);
+            if (lens) cmd.lensSoftness = 5.f * (1-t);
             applyGlassOverride(cmd, style, lens);
             detail::fadeBubble(cmd, t);
             out.glassOverlay.push_back(cmd);

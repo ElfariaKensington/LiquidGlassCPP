@@ -244,6 +244,7 @@ public:
                 const float opacity = state.selected ? 1.f : lift;
                 glass.transparency = 1.f - (1.f - glass.transparency) * opacity;
                 out.glassOverlay.push_back(glass);
+                if (liquid && motion) detail::paintContactLens(ctx, out, glass, lift);
                 Vec4 edge = Vec4::hex(ctx.darkMode ? 0xffffff : 0, ctx.darkMode ? .12f : .09f);
                 edge.w *= opacity;
                 out.uiOverlayRects.push_back(makeRectCmd(ctx,surface,radius,{},edge,.5f));

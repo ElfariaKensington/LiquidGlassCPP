@@ -965,6 +965,7 @@ void LiquidGlassDemoApp::drawTopChrome(const lg::ElementContext& ctx, lg::DrawLi
     out.glassOverlay.push_back(lg::makeGlassCmd(ctx, tr, 18.0f, lg::GlassVariant::ControlPill,
                                                 {}, {}, themeBtnSpring_.hover.value, themeBtnSpring_.press.value,
                                                 0.0f, themeBtnSpring_.scale.value));
+    lg::detail::paintContactLens(ctx, out, out.glassOverlay.back(), out.glassOverlay.back().pressAmount);
     lg::putTextCmd(ctx, out, darkMode_ ? "sf:moon.fill" : "sf:sun.max.fill",
                    tr.x + 21.0f, tr.center().y, 13.0f, lg::FontWeight::Medium, tc.textPrimary, 1, 2);
     lg::putTextCmd(ctx, out, darkMode_ ? "Dark" : "Light",

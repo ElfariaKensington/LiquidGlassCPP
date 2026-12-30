@@ -578,6 +578,9 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             }
             glassCol = soft / 16.0;
         }
+        // Refract the underlying HDR highlight without clipping it during SDR rim shading.
+        float3 highlight = max(glassCol - 1.0, float3(0.0,0.0,0.0));
+        glassCol -= highlight;
         glassCol = adjustSaturation(glassCol, lerp(1.0, saturation, lensFade));
         glassCol = lerp(glassCol, fillColor.rgb, fillColor.a * lensFade);
 
@@ -659,7 +662,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
         }
 
-        glassCol = clamp(glassCol, 0.0, 1.0);
+        glassCol = clamp(glassCol, 0.0, 1.0) + highlight;
         float4 outCol;
         float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
         outCol.a = effInside + outsideCol.a * (1.0 - effInside);
