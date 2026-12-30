@@ -18,25 +18,6 @@ constexpr std::array<const char*,12> letters={"","A B C","D E F","G H I","J K L"
 // use the original circle, even when the visible surface overlaps a row.
 class Key final : public Button {
 public:
-    Key() {
-        originalTouch=true;
-        configuration.background.variant=GlassVariant::ControlPill;
-        configuration.background.shadowAlpha=.035f;
-        configuration.background.shadowBlur=6;
-        configuration.background.shadowOffsetY=2;
-        hitTest=[](Rect r,Vec2 p){return std::hypot(p.x-r.center().x,p.y-r.center().y)<=r.w/2;};
-    }
-    void legend(const char* symbol,const char* subtitle,bool numeric,float size=30,Weight weight=Weight::Regular) {
-        drawLabel=[this,symbol,subtitle,numeric,size,weight](const ElementContext& c,DrawList& out,Rect r,ControlState s){
-            float scale=r.h/80;
-            auto ink=themeFor(c).textPrimary;
-            if (s.pressed) ink.w*=.28f;
-            int tier=overlay ? 2 : 1;
-            auto p=r.center();
-            putTextCmd(c,out,symbol,p.x,p.y-(numeric?5.f:0)*scale,scale*(numeric?37:size),weight,ink,1,tier);
-            if (*subtitle) putTextCmd(c,out,subtitle,p.x,p.y+17*scale,10.f*scale,Weight::Bold,ink,1,tier);
-        };
-    }
     void draw(const ElementContext& c,DrawList& out,Renderer* renderer) {
         overlay=isLifted();
         Button::draw(c,out,renderer);
@@ -59,8 +40,7 @@ class Controls final : public GlassApp {
     ios::Slider& tint=add<ios::Slider>();
     ios::Switch &bold=add<ios::Switch>(), &dark=add<ios::Switch>();
     std::array<Button*,12> keys{};
-    Button &erase=add<Button>();
-    Key& clear=add<Key>();
+    Button &erase=add<Button>(), &clear=add<Button>();
     ios::PageControl& pages=add<ios::PageControl>();
     std::array<Button*,3> results{};
     ios::TabBar& tabs=add<ios::TabBar>();
@@ -218,7 +198,7 @@ class Controls final : public GlassApp {
         for (int i=0;i<12;i++)
             keys[i]->frame={area.center().x-keySide/2+(i%3-1)*dx,keyTop+(i/3)*dy,keySide,keySide};
         erase.frame={area.center().x-keySide/2,keyTop+4*dy,keySide,keySide};
-        clear.frame={erase.frame.x+dx,erase.frame.y,keySide,keySide};
+        clear.frame={erase.frame.center().x+dx-22,erase.frame.center().y-22,44,44};
         show(tabs.value());
     }
     void paint(const ElementContext& c,DrawList& out,Renderer& renderer) {
@@ -276,9 +256,27 @@ class Controls final : public GlassApp {
         for (int i=0;i<12;++i) {
             auto& b=add<Key>();
             keys[i]=&b;
+            b.originalTouch=true;
+            b.configuration.background.variant=GlassVariant::ControlPill;
+            b.configuration.background.shadowAlpha=.035f;
+            b.configuration.background.shadowBlur=6;
+            b.configuration.background.shadowOffsetY=2;
             b.config.onClick=[this,i]{ if (number.size()<24) edit(number+symbols[i]); };
-            b.legend(symbols[i],letters[i],i<9||i==10);
+            b.drawLabel=[i,&b](const ElementContext& c,DrawList& out,Rect r,ControlState s){
+                float scale=r.h/80;
+                auto ink=themeFor(c).textPrimary;
+                if (s.pressed) ink.w*=.28f;
+                int tier=b.overlay ? 2 : 1;
+                auto p=r.center();
+                bool numeric=i<9||i==10;
+                putTextCmd(c,out,symbols[i],p.x,p.y-(numeric?5.f:0)*scale,scale*(numeric?37:30),
+                           Weight::Regular,ink,1,tier);
+                if (*letters[i]) putTextCmd(c,out,letters[i],p.x,p.y+17*scale,
+                                              10.f*scale,Weight::Bold,ink,1,tier);
+            };
+            b.hitTest=[](Rect r,Vec2 p){return std::hypot(p.x-r.center().x,p.y-r.center().y)<=r.w/2;};
         }
+        erase.originalTouch=clear.originalTouch=true;
         erase.configuration=ios::ButtonConfiguration::prominentGlass();
         erase.configuration.baseBackgroundColor=Vec4::hex(0x27c956);
         erase.configuration.image="sf:delete.left.fill";
@@ -287,7 +285,7 @@ class Controls final : public GlassApp {
             if (number.empty()) return;
             edit(number.substr(0,number.size()-1));
         };
-        clear.legend("sf:xmark","",false,27,Weight::Semibold);
+        clear.configuration.image="sf:xmark";
         clear.config.onClick=[this]{edit({});};
     }
     std::vector<AccessibilityNode> describe() {
@@ -382,7 +380,7 @@ public:
     }
     explicit Controls(bool previewKeyboard=false) {
         search.previewKeyboard=previewKeyboard;
-        window.title="Glass Controls 2.9.3";
+        window.title="Glass Controls 2.9.4";
         window.defaultWidth=402;
         window.defaultHeight=840;
         window.minWidth=320;
@@ -580,24 +578,32 @@ public:
             if (tabs.value()!="keypad" || frameDelay()>=0) return 6;
             Vec2 two=keys[1]->frame.center();
             down(two); save("key-press",24); move(two+Vec2{1,100}); save("key-drag",24);
+            if (!list.glassTopLens.empty()) return 26;
             up(two+Vec2{1,100});
             if (!number.empty()) return 7;
             tap(two); save("two");
             if (number!="2") return 8;
-            if (clear.frame.w!=keys[1]->frame.w || clear.frame.h!=keys[1]->frame.h) return 22;
+            if (clear.frame.w!=44 || clear.frame.h!=44) return 22;
             auto x=clear.frame.center();
             down(x); save("clear-press",24);
-            if (list.glassTopLens.size()!=1 || list.glassTopLens[0].lensContentScale!=.89f) return 23;
+            if (!list.glassTopLens.empty()) return 23;
             move(x+Vec2{1,-100}); save("clear-drag",24);
             up(x+Vec2{1,-100}); run(60);
             if (number!="2") return 24;
             tap(clear.frame.center()); run(60);
             if (!number.empty() || isVisible(clear)) return 25;
             tap(two); run(60);
-            tap(erase.frame.center());
+            auto backspace=erase.frame.center();
+            down(backspace); save("erase-press",24);
+            if (!list.glassTopLens.empty()) return 31;
+            move(backspace+Vec2{9,85}); save("erase-drag",24);
+            up(backspace+Vec2{9,85}); run(60);
+            if (number!="2" || !list.glassTopLens.empty()) return 32;
+            tap(backspace);
             if (!number.empty()) return 9;
             Vec2 find=tab("search");
             down(find); save("find-press",24); move(find-Vec2{17,7}); save("find-drag",18);
+            if (!list.glassTopLens.empty()) return 33;
             up(find); save("merge",2);
             if (search.compact && std::none_of(list.glassMain.begin(),list.glassMain.end(),
                 [](const auto& g){return g.shapeCount==2 && g.mergeSmoothness>0;})) return 21;
@@ -628,6 +634,21 @@ public:
             save("after-close-drag",65);
             tap(close);save("returned");
             if (tabs.value()!="keypad") return 13;
+            // The keypad and place rows retain their original single glass surface.
+            tap(tab("search")); run(90);
+            for (int i=0;i<3;++i) {
+                if (!isVisible(*results[i])) return 27;
+                auto row=results[i]->frame.center();
+                auto id="result-"+std::to_string(i);
+                down(row); save((id+"-press").c_str(),24);
+                if (!results[i]->state().pressed || !list.glassTopLens.empty()) return 28;
+                auto outside=row+Vec2{60,50};
+                move(outside); save((id+"-drag").c_str(),24);
+                if (!list.glassTopLens.empty()) return 29;
+                up(outside); run(60);
+                if (!searching) return 30;
+            }
+            tap(search.layout().cancel.center()); run(75);
             tap(tab("controls"));run(75);
             auto resize=[&](int w,int h,Insets area,bool rtl=false){
                 renderer.resize(w*2,h*2,2);

@@ -516,7 +516,7 @@ class GlassButton {
     bool interactiveMotion = true; // Touch-down bounce + elastic drag pull/stretch.
     DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
     bool touchSizing = false;
-    bool originalTouch = false; // Preserve the original travel and stretch.
+    bool originalTouch = false; // Original motion and symbol dimming on a single glass surface.
     bool searchMotion = false; // Search controls keep their own lift and HDR envelope.
     bool contactLens = true; // Use a separate refracting surface above the label.
     bool nativeGlassCapsule = false; // Authentic macOS 27 .glass capsule (steady hover, crisp rim/shadow, press darken).
@@ -577,7 +577,10 @@ class GlassButton {
     bool input(const InputEvent& e) { return routePress(e,[this] { return performClick(); }); }
 
   protected:
-    float touchSymbolOpacity() const { return searchMotion ? interaction_.contactInk(.55f) : .10f+.90f*interaction_.symbolOpacity(); }
+    float touchSymbolOpacity() const {
+        if (originalTouch) return .30f;
+        return searchMotion ? interaction_.contactInk(.55f) : .10f+.90f*interaction_.symbolOpacity();
+    }
     bool isLifted() const { return captured_ || interaction_.pressSpring.value>.01f ||
                                    interaction_.scaleSpring.value>1.025f; }
     bool needsPressAnimation(bool repeat) const {
@@ -803,7 +806,7 @@ class GlassButton {
         if (liquid)
             content.transform(out, visualR.center(), pose.contentScale(), clip,
                               paintedGlass ? &glassLayer[firstGlass] : nullptr);
-        if (paintedGlass && contactLens && liquid && motion)
+        if (paintedGlass && contactLens && !originalTouch && liquid && motion)
             detail::paintContactLens(ctx,out,glassLayer[firstGlass],interaction_.effectivePress(true));
     }
 };

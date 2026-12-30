@@ -159,7 +159,13 @@ static void search() {
     DrawList out;
     search.draw(c,out,renderer);
     assert(search.minimized() && out.glassOverlay.size()==1);
-    tap(search,search.layout().search);
+    auto magnifier=search.layout().search.center();
+    assert(search.input(pointer(E::MouseDown,magnifier)));
+    for (int i=0;i<24;++i) search.tick(1.f/60);
+    out.clear();
+    search.draw(c,out,renderer);
+    assert(out.glassTopLens.empty() && out.glassOverlay.at(0).pressAmount>0);
+    assert(search.input(pointer(E::MouseUp,magnifier)));
     assert(search.state().focused && !search.minimized());
     out.clear();
     search.draw(c,out,renderer);

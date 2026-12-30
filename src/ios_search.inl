@@ -86,6 +86,7 @@ public:
         config.glass.shadowBlur = 7;
         config.glass.effectIsInteractive = true;
         configure(search_,"sf:magnifyingglass");
+        search_.contactLens=false;
         configure(cancel_,"sf:xmark");
         cancel_.configuration.background.hdrMaxHeadroom=1.38f;
         configure(bookmark_,"sf:bookmark");
