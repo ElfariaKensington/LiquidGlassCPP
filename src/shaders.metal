@@ -875,7 +875,11 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float crispEdge = exp(-pow((distIn - 0.95 * sH) / (0.48 * sH), 2.0)) * lensFade;
         if (!dark) {
             float tbSpec = pow(abs(n.y), 1.95);
-            glassCol = clamp(glassCol + float3(0.072 * crispEdge * tbSpec), 0.0, 1.0);
+            float crispRim = exp(-pow((distIn - 0.55) / 0.55, 2.0)) * lensFade;
+            float lTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
+            float lBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
+            float lRimMod = 0.42 + 0.34 * abs(n.y) + 0.28 * pow(lTL, 2.2) + 0.22 * pow(lBR, 2.4);
+            glassCol = clamp(glassCol + float3(0.11 * crispEdge * tbSpec) + float3(0.97, 0.99, 1.0) * (crispRim * 0.42 * lRimMod), 0.0, 1.0);
             // Tiny cool dispersion tail just inside flat top/bottom specular rim (measured y=39, y=124: RB=-3..-4)
             float tbTail = exp(-pow((distIn - 1.55 * sH) / (0.48 * sH), 2.0)) * pow(abs(n.y), 3.2) * lensFade;
             glassCol *= (1.0 - tbTail * float3(0.010, 0.004, -0.012));
@@ -930,7 +934,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float dTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
             float dBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
             float rimMod = 0.44 + 0.32 * abs(n.y) + 0.24 * pow(dTL, 2.4) + 0.18 * pow(dBR, 2.6);
-            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
+            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.52 * rimMod);
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0) + highlight;
