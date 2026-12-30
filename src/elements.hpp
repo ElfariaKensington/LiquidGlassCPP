@@ -240,6 +240,16 @@ inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float di
     lens.lensAxisScale = 1;
 }
 
+// A thin slider rail needs a stronger bend at the caps. Keep the
+// lengthwise scale unchanged so the fill still ends at the thumb center.
+inline void configureSliderLens(GlassCmdGPU& lens, const ElementContext& c) {
+    if (lens.lensContentScale <= 0) return;
+    const auto* style = c.custom ? &c.custom->globalGlass : nullptr;
+    if (!style || !style->lensContentScale) lens.lensContentScale = .64f;
+    if (!style || !style->refractionAmount) lens.refractionAmount *= 2.f;
+    if (!style || !style->refractionHeight) lens.refractionHeight *= 1.28f;
+}
+
 inline void fadeBubble(GlassCmdGPU& lens,float lift) {
     lens.refractionAmount *= lift;
     lens.dispersion *= lift;
@@ -527,10 +537,11 @@ inline void paintCrystalThumb(const ElementContext& c, DrawList& out, Rect r, fl
         if (vertical) std::swap(sx,sy);
         auto variant = style ? style->variant.value_or(GlassVariant::LensKnob) : GlassVariant::LensKnob;
         auto lens = makeGlassCmd(c,r,radius,variant,{},clip,0,0,0,1,sx,sy);
+        if (!toggle) configureSliderLens(lens,c);
         if (style) applyGlassOverride(lens,*style,variant==GlassVariant::LensKnob && c.windowActive);
         if (lens.lensContentScale > 0) lens.lensSoftness = 5.f*(1-lift);
         fadeBubble(lens,lift);
-        (overlay && style ? out.glassTopLens : out.glassOverlay).push_back(lens);
+        (overlay && (style || !toggle) ? out.glassTopLens : out.glassOverlay).push_back(lens);
     }
     if (lift < .96f) {
         auto& dst = (overlay || lift > .02f) ? out.uiOverlayRects : out.uiMainRects;

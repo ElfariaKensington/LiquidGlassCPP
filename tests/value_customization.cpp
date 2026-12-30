@@ -18,6 +18,29 @@ E key(uint32_t code) {
     return e;
 }
 
+void sliderOptics() {
+    ElementContext c;
+    for (bool overlay : {false,true}) for (float value : {0.f,.5f,1.f}) {
+        DrawList out;
+        drawLensSlider(c,out,themeFor(c),{0,0,250,5},value,1,0,false,{},overlay);
+        const auto& layer = overlay ? out.glassTopLens : out.glassOverlay;
+        check(layer.size()==1 && out.glassTopLens.size()+out.glassOverlay.size()==1);
+        const auto& lens=layer.front();
+        check(lens.lensContentScale==.64f && lens.lensAxisScale==1);
+        check(std::abs(lens.refractionAmount-28*.296f)<.001f);
+        check(std::abs(lens.shapes[0].cx-(14+222*value))<.001f);
+    }
+    AppCustomization custom;
+    custom.globalGlass.lensContentScale=.82f;
+    custom.globalGlass.refractionAmount=3;
+    custom.globalGlass.refractionHeight=2;
+    c.custom=&custom;
+    DrawList out;
+    drawLensSlider(c,out,themeFor(c),{0,0,250,5},.5f,1);
+    const auto& lens=out.glassOverlay.at(0);
+    check(lens.lensContentScale==.82f && lens.refractionAmount==3 && lens.refractionHeight==2);
+}
+
 void sliderTest() {
     Slider s;
     s.frame = {0, 0, 120, 30};
@@ -41,6 +64,7 @@ void sliderTest() {
     check(out.uiMainRects.front().h == 6 && out.uiMainRects.at(4).fillColor.x == 1);
     check(out.glassOverlay.size() == 1 && out.glassOverlay.front().shapes[0].hx == 26);
     check(out.glassOverlay.front().blurMix == .25f);
+    check(out.glassOverlay.front().lensContentScale == .64f);
     check(s.input(mouse(E::MouseMove, -10)) && s.value() == -10);
     check(s.input(key(KeyCode::Escape)) && s.value() == -4);
     check(changes == std::vector<float>{10, -10, -4} && edits == std::vector<bool>{true, false});
@@ -296,6 +320,7 @@ void segmentModesTest() {
 } // namespace
 
 int main() {
+    sliderOptics();
     sliderTest();
     switchTest();
     switchTrackingTest();

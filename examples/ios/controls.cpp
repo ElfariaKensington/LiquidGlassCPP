@@ -380,7 +380,7 @@ public:
     }
     explicit Controls(bool previewKeyboard=false) {
         search.previewKeyboard=previewKeyboard;
-        window.title="Glass Controls 2.9.6";
+        window.title="Glass Controls 2.9.7";
         window.defaultWidth=402;
         window.defaultHeight=840;
         window.minWidth=320;
