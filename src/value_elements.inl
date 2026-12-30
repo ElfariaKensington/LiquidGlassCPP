@@ -91,7 +91,6 @@ template<class D, class T, class Config> class ValueControl {
                                     c.showButtonFocusRings && state_.focused, 1, sx, sy);
             bool lens = variant == GlassVariant::LensKnob && c.windowActive;
             if (lens) cmd.lensSoftness = 5.f * (1-t);
-            if constexpr (std::is_same_v<Config, SliderConfig>) configureSliderLens(cmd, c);
             applyGlassOverride(cmd, style, lens);
             detail::fadeBubble(cmd, t);
             (overlay && std::is_same_v<Config, SliderConfig> ? out.glassTopLens : out.glassOverlay).push_back(cmd);

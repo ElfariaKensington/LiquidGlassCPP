@@ -240,16 +240,6 @@ inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float di
     lens.lensAxisScale = 1;
 }
 
-// A thin slider rail needs a stronger bend at the caps. Keep the
-// lengthwise scale unchanged so the fill still ends at the thumb center.
-inline void configureSliderLens(GlassCmdGPU& lens, const ElementContext& c) {
-    if (lens.lensContentScale <= 0) return;
-    const auto* style = c.custom ? &c.custom->globalGlass : nullptr;
-    if (!style || !style->lensContentScale) lens.lensContentScale = .64f;
-    if (!style || !style->refractionAmount) lens.refractionAmount *= 2.f;
-    if (!style || !style->refractionHeight) lens.refractionHeight *= 1.28f;
-}
-
 inline void fadeBubble(GlassCmdGPU& lens,float lift) {
     lens.refractionAmount *= lift;
     lens.dispersion *= lift;
@@ -606,7 +596,6 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
         float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
         GlassCmdGPU lc = makeGlassCmd(ctx, knobR, lh * 0.5f, GlassVariant::LensKnob, {}, clip,
                                       0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        detail::configureSliderLens(lc, ctx);
         lc.lensSoftness = 5.f * (1-lt);
         detail::fadeBubble(lc, lt);
         (overlay ? out.glassTopLens : out.glassOverlay).push_back(lc);
