@@ -1254,13 +1254,18 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float2 radii = float2(cmd.shapes[k].hx*cmd.shapes[k].stretchX,cmd.shapes[k].hy*cmd.shapes[k].stretchY)*cmd.shapes[k].scale;
         float inset = (1.0-length((pt-centre)/max(radii,float2(0.5,0.5)))) * min(radii.x,radii.y);
         float weight = cancelSurface ? smoothstep(-aa,aa,inset) : smoothstep(-1.0,2.1,inset);
+        float2 anchor = float2(cmd.pointerX,cmd.pointerY);
+        float2 bounds = max(radii,float2(0.5,0.5));
+        float2 delta = (pt-anchor)/bounds;
+        float travel = min(1.0,length((anchor-centre)/bounds));
+        weight *= 1.0 - 0.42*travel*(1.0-exp(-1.6*dot(delta,delta)));
         glassCol += (float3(1.0,1.0,1.0)-glassCol) * (0.25*weight*min(1.0,cmd.contactExposure*4.0));
         glassCol += float3(1.0,1.0,1.0) * (weight*cmd.contactExposure);
     } else if (cmd.contactExposure < 0.0 && cmd.shapeCount > 0u) {
-        float dx = (pt.x - cmd.pointerX) / 63.0;
+        float2 delta = (pt - float2(cmd.pointerX,cmd.pointerY)) / float2(63.0,32.0);
         float inside = cmd.shapes[0].hx*cmd.shapes[0].scale - abs(pt.x - cmd.shapes[0].cx);
         float mask = smoothstep(0.0,5.0,inside);
-        float light = (0.50 + 0.50*exp(-dx*dx)) * (-cmd.contactExposure);
+        float light = (0.50 + 0.50*exp(-dot(delta,delta))) * (-cmd.contactExposure);
         glassCol += float3(1.0,1.0,1.0) * (mask*light);
     }
     if (glassBgA < 0.995 && !isDetachedPopup) {

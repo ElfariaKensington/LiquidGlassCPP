@@ -250,6 +250,11 @@ static void stableInputs() {
     history.remember(list);
     g.pointerY -= 1;
     assert(!history.matches(list));
+    g.pressAmount = 0;
+    g.contactExposure = .4f;
+    history.remember(list);
+    g.pointerX += 1;
+    assert(!history.matches(list));
 
     list.backdrop.style = uint32_t(BackdropStyle::BehindWindowBlur);
     history.remember(list);

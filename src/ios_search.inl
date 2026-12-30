@@ -9,7 +9,8 @@ class SearchBar : public SearchField {
     enum class Part { None, Field, Search, Cancel, Bookmark, Results, Scopes };
     Part captured_ = Part::None;
     Spring1D fieldLift_{0,.20f,.82f};
-    float fieldTime_=0, contactX_=0;
+    float fieldTime_=0;
+    Vec2 contact_{};
     Button search_, cancel_, bookmark_, results_;
     bool scrolled_ = false;
     static void configure(Button& button, const char* symbol) {
@@ -203,7 +204,7 @@ public:
         if (part==Part::Scopes) return scopes.input(e);
         if (part==Part::Field) {
             if (e.type==E::MouseDown) fieldTime_=0;
-            if (e.type!=E::PointerLeave) contactX_=e.x;
+            if (e.type!=E::PointerLeave) contact_={e.x,e.y};
             return SearchField::input(e,seconds);
         }
         auto* b=button(part);
@@ -250,12 +251,11 @@ public:
             auto& field=surfaces[first];
             if (c.reducedMotion || !c.windowActive) lift=0;
             field.shapes[0].scale=1+.044f*lift;
+            detail::placeGlassShine(field,contact_);
             if(lift>0 && field.hdrPressShine>0 && !c.darkMode){
                 // The long surface collects a narrow highlight at the finger.
                 // Keep the text editor, caret and selection in layout space.
                 float flash=clampf((.54f-fieldTime_)/.22f,0,1);
-                field.pointerX=clampf(contactX_,l.field.x,l.field.right());
-                field.pointerY=l.field.center().y;
                 field.contactExposure=1-toolbarGlassCeiling(field,1+(.22f+.10f*flash)*lift);
                 field.hdrPressShine=0;
             }
@@ -291,6 +291,8 @@ public:
             if (button.shapeCount==1 && moving && internal::mergeCancelGlass(field,face)) {
                 if(button.pressAmount>lift) {
                     field.contactExposure=button.contactExposure;
+                    field.pointerX=button.pointerX;
+                    field.pointerY=button.pointerY;
                     field.hdrRestingSheenOpacity=0;
                     field.hdrRestingRimStrength=0;
                 }

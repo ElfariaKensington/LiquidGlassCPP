@@ -196,7 +196,7 @@ static void searchGlass() {
         auto draw=[&](int frames, bool reduced=false) -> const auto& {
             for(int i=0;i<frames;++i) bar.tick(1.f/60,reduced);
             dl.clear();
-            bar.draw({.reducedMotion=reduced},dl,renderer);
+            bar.draw({.displayHeadroom=2.4f,.reducedMotion=reduced},dl,renderer);
             return bar.overlay ? dl.glassOverlay : dl.glassMain;
         };
         assert(draw(1).size()==2);
@@ -208,6 +208,12 @@ static void searchGlass() {
         assert(pressed[0].toolbarSurface==GlassCmdGPU::searchCancel);
         assert(dl.texts.back().text=="sf:xmark" && dl.texts.back().drawScale==1.f);
         assert(dl.glassTopLens.empty() && bar.layout().cancel==layout.cancel);
+        bar.input(pointer(E::MouseMove,x+Vec2{rtl ? 100.f : -100.f,0}));
+        const auto& merged=draw(40).front();
+        const auto& face=merged.shapes[1];
+        assert(merged.shapeCount==2 && merged.contactExposure>0);
+        float edge=face.cx+(rtl ? 1 : -1)*face.hx*face.scale*face.stretchX;
+        assert(std::abs(merged.pointerX-edge)<.01f && std::abs(merged.pointerY-face.cy)<.01f);
         Vec2 away=x+Vec2{rtl ? -80.f : 80.f,0};
         bar.input(pointer(E::MouseMove,away));
         assert(draw(40).size()==2);
@@ -219,6 +225,14 @@ static void searchGlass() {
         assert(draw(24).size()==1);
         assert(dl.glassOverlay.front().toolbarSurface==GlassCmdGPU::searchCancel);
         assert(bar.layout().field==layout.field);
+        for (float dx : {-60.f,60.f}) {
+            Vec2 drag=layout.field.center()+Vec2{dx,-90};
+            bar.input(pointer(E::MouseMove,drag));
+            const auto& field=draw(10).front();
+            const auto& shape=field.shapes[0];
+            assert(field.contactExposure<0 && std::abs(field.pointerX-drag.x)<.01f);
+            assert(std::abs(field.pointerY-(shape.cy-shape.hy*shape.scale))<.01f);
+        }
         assert(draw(1,true).size()==2);
         bar.input(E::signal(E::Cancel));
         assert(draw(90).size()==2);

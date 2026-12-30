@@ -893,13 +893,18 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         float2 radii = float2(shapes[k].hx*shapes[k].stretchX,shapes[k].hy*shapes[k].stretchY)*shapes[k].scale;
         float inset = (1.0-length((pt-centre)/max(radii,float2(0.5,0.5)))) * min(radii.x,radii.y);
         float weight = cancelSurface ? smoothstep(-aa,aa,inset) : smoothstep(-1.0,2.1,inset);
+        float2 anchor = float2(pointerX,pointerY);
+        float2 bounds = max(radii,float2(0.5,0.5));
+        float2 delta = (pt-anchor)/bounds;
+        float travel = min(1.0,length((anchor-centre)/bounds));
+        weight *= 1.0 - 0.42*travel*(1.0-exp(-1.6*dot(delta,delta)));
         glassCol += (float3(1.0,1.0,1.0)-glassCol) * (0.25*weight*min(1.0,contactExposure*4.0));
         glassCol += float3(1.0,1.0,1.0) * (weight*contactExposure);
     } else if (contactExposure < 0.0 && shapeCount > 0u) {
-        float dx = (pt.x - pointerX) / 63.0;
+        float2 delta = (pt - float2(pointerX,pointerY)) / float2(63.0,32.0);
         float inside = shapes[0].hx*shapes[0].scale - abs(pt.x - shapes[0].cx);
         float mask = smoothstep(0.0,5.0,inside);
-        float light = (0.50 + 0.50*exp(-dx*dx)) * (-contactExposure);
+        float light = (0.50 + 0.50*exp(-dot(delta,delta))) * (-contactExposure);
         glassCol += float3(1.0,1.0,1.0) * (mask*light);
     }
     float4 insideCol = float4(glassCol, 1.0);

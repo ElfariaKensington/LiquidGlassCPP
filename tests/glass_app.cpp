@@ -60,7 +60,9 @@ static void interactions() {
     f.event(E::MouseMove, 250, 107);
     f.settle();
     assert(!b.state().pressed && f.out.glassMain[0].pressAmount == 1);
-    assert(f.out.glassMain[0].pointerX == 180 && f.out.glassMain[1].hoverAmount == 0);
+    const auto xEdge = shape().cx + shape().hx * shape().scale * shape().stretchX;
+    assert(f.out.glassMain[0].pointerX > 180 && f.out.glassMain[0].pointerX <= xEdge + .001f);
+    assert(f.out.glassMain[1].hoverAmount == 0);
     f.event(E::MouseUp, 250, 107);
     f.settle();
     assert(other == 0 && clicks == 0 && shape().scale == 1 && shape().stretchX == 1);

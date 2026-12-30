@@ -232,12 +232,12 @@ protected:
         glassEffect(c,out,r,style,shape,{},s,true,glassStyle);
         if (!responds) return {};
         auto& surface = out.glassOverlay.back();
-        touch_.applyShinePoint(surface);
         surface.hoverAmount = touch_.effectiveHover(true);
         surface.pressAmount = touch_.effectivePress(true);
         surface.shapes[0].scale = pose.scale;
         surface.shapes[0].stretchX = pose.stretch.x;
         surface.shapes[0].stretchY = pose.stretch.y;
+        touch_.applyShinePoint(surface);
         if (!contactLens && !reduced_ && !c.reducedMotion) touch_.lightContact(surface);
         if (contactLens && !reduced_ && dragStretchStyle==DragStretchStyle::Liquid)
             detail::paintContactLens(c,out,surface,surface.pressAmount);

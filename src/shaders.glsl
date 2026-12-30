@@ -912,13 +912,18 @@ void main() {
         vec2 radii = cmd.shapes[k].posHalf.zw * cmd.shapes[k].radScaleStretch.y * cmd.shapes[k].radScaleStretch.zw;
         float inset = (1.0-length((pt-centre)/max(radii,vec2(0.5,0.5)))) * min(radii.x,radii.y);
         float weight = cancelSurface ? smoothstep(-aa,aa,inset) : smoothstep(-1.0,2.1,inset);
+        vec2 anchor = vec2(cmd.pointerX,cmd.pointerY);
+        vec2 bounds = max(radii,vec2(0.5,0.5));
+        vec2 delta = (pt-anchor)/bounds;
+        float travel = min(1.0,length((anchor-centre)/bounds));
+        weight *= 1.0 - 0.42*travel*(1.0-exp(-1.6*dot(delta,delta)));
         glassCol += (vec3(1.0,1.0,1.0)-glassCol) * (0.25*weight*min(1.0,cmd.contactExposure*4.0));
         glassCol += vec3(1.0,1.0,1.0) * (weight*cmd.contactExposure);
     } else if (cmd.contactExposure < 0.0 && cmd.shapeCount > 0u) {
-        float dx = (pt.x - cmd.pointerX) / 63.0;
+        vec2 delta = (pt - vec2(cmd.pointerX,cmd.pointerY)) / vec2(63.0,32.0);
         float inside = cmd.shapes[0].posHalf.z*cmd.shapes[0].radScaleStretch.y - abs(pt.x - cmd.shapes[0].posHalf.x);
         float mask = smoothstep(0.0,5.0,inside);
-        float light = (0.50 + 0.50*exp(-dx*dx)) * (-cmd.contactExposure);
+        float light = (0.50 + 0.50*exp(-dot(delta,delta))) * (-cmd.contactExposure);
         glassCol += vec3(1.0,1.0,1.0) * (mask*light);
     }
     vec4 insideCol = vec4(glassCol, 1.0);

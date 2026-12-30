@@ -364,6 +364,11 @@ static void crystalGlide() {
     checkSearch(1.f);
     bar.input(event(E::MouseMove,b));
     checkSearch(1.f);
+    const auto& joined=dl.glassOverlay.front();
+    const auto& circle=joined.shapes[1];
+    assert(joined.shapeCount==2 && joined.pointerX<circle.cx);
+    assert(std::abs(std::hypot((joined.pointerX-circle.cx)/(circle.hx*circle.stretchX),
+                               (joined.pointerY-circle.cy)/(circle.hy*circle.stretchY))-circle.scale)<.001f);
     bar.input(event(E::MouseUp,b));
     assert(!changes && !searches && bar.value()=="a");
     for (int i=0;i<3;++i) bar.tick(1.f/60);

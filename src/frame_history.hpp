@@ -35,7 +35,7 @@ class FrameHistory {
             if (std::memcmp(xb, yb, before) || std::memcmp(xb + after, yb + after, sizeof(x) - after))
                 return false;
             if (x.pointerX == y.pointerX && x.pointerY == y.pointerY) continue;
-            if (x.hoverAmount != 0 || x.pressAmount != 0 ||
+            if (x.hoverAmount != 0 || x.pressAmount != 0 || x.contactExposure != 0 ||
                 !std::isfinite(x.pointerX) || !std::isfinite(x.pointerY) ||
                 !std::isfinite(y.pointerX) || !std::isfinite(y.pointerY)) return false;
         }

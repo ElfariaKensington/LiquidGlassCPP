@@ -377,10 +377,10 @@ inline void drawTabSurface(const ElementContext &c, DrawList &out, Rect pill, bo
         if (!c.custom || c.custom->globalGlass.effectIsInteractive.value_or(true)) {
             glass.hoverAmount = hovered && !editing ? 1.f : 0.f;
             glass.pressAmount = pressed ? 1.f : 0.f;
-            if (pressed && shine) shine->apply(glass, pill);
         }
         glass.clipRect = clip;
         applyGlassOverride(glass, style);
+        if (glass.pressAmount > 0 && shine) shine->apply(glass, pill);
         (overlay ? out.glassOverlay : out.glassMain).push_back(glass);
     } else
         (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(

@@ -198,9 +198,9 @@ static void pressShineCapture() {
     draw(InputEvent::MouseDown, 40, 15);
     auto edge = draw(InputEvent::MouseMove, 80, 45);
     assert(edge.pressAmount > 0 && edge.hdrPressShine > 0);
-    assert(edge.pointerX == 60 && edge.pointerY == 30);
+    assert(edge.pointerX == 80 && edge.pointerY == 30);
     auto far = draw(InputEvent::MouseMove, 320, 100);
-    assert(far.pressAmount > 0 && far.pointerX == edge.pointerX && far.pointerY == edge.pointerY);
+    assert(far.pressAmount > 0 && far.pointerX > 170 && far.pointerX < 180 && far.pointerY > 15 && far.pointerY < 30);
     auto back = draw(InputEvent::MouseMove, 90, 10);
     assert(back.pointerX == 90 && back.pointerY == 10);
     assert(draw(InputEvent::MouseUp, 320, 100).pressAmount == 0);

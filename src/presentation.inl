@@ -206,7 +206,7 @@ inline void finishOverlaySurface(DrawList& out, const OverlaySurfaceStart& start
                     g.shapes[s].stretchY *= stretch.y;
                 }
             }
-            if (g.hoverAmount > 0.001f || g.pressAmount > 0.001f) {
+            if (g.hoverAmount > 0.001f || g.pressAmount > 0.001f || g.contactExposure != 0) {
                 const Vec2 p = pt(g.pointerX, g.pointerY);
                 g.pointerX = p.x;
                 g.pointerY = p.y;

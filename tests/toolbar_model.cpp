@@ -194,13 +194,14 @@ static void preferenceToolbar() {
         return out.glassOverlay.back();
     };
     const auto right = drag(layout.find("Developer")->frame.center());
-    assert(right.pressAmount == 1 && std::abs(right.pointerX - privacyFrame.right()) < .001f);
+    assert(right.pressAmount == 1 && std::abs(right.pointerX - (right.shapes[0].cx + right.shapes[0].hx)) < .001f);
     assert(right.shapes[0].cx > point.x && right.shapes[0].hx > privacyFrame.w / 2);
     assert(out.texts[2].x == out.texts[3].x && std::abs(out.texts[2].x - right.shapes[0].cx) < .001f);
     assert(out.texts[2].drawScale > out.texts[2].drawScaleY);
     assert(std::abs(out.texts[3].drawScale * privacyFrame.w - right.shapes[0].hx * 2) < .001f);
     const auto below = drag({point.x, 98});
-    assert(below.pointerX == right.pointerX && below.pointerY == right.pointerY);
+    assert(below.pointerX == point.x);
+    assert(std::abs(below.pointerY - (below.shapes[0].cy + below.shapes[0].hy)) < .001f);
     assert(below.shapes[0].cy > point.y && below.shapes[0].hy > privacyFrame.h / 2);
     assert(out.texts[2].drawScaleY > out.texts[2].drawScale);
     const auto reduced = drag({point.x, 98}, true);

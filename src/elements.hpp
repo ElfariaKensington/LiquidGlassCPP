@@ -200,6 +200,36 @@ inline float defaultLiquidGelValue(const ElementContext& ctx, bool lensActive) {
     return st.phys.wobble.value;
 }
 
+namespace detail {
+// Match the rendered contour after scale and stretch, independently of hit testing.
+inline void placeGlassShine(GlassCmdGPU& cmd, Vec2 p) {
+    if (!cmd.shapeCount) return;
+    const auto& s = cmd.shapes[0];
+    const float sx = std::max(.5f, s.scale * s.stretchX);
+    const float sy = std::max(.5f, s.scale * s.stretchY);
+    const float w = s.hx * sx, h = s.hy * sy;
+    const float half = std::min(w, h);
+    const bool capsule = s.radius >= std::min(s.hx, s.hy) - .5f;
+    const float r = capsule ? half : clampf(s.radius * std::min(sx, sy), 0, half);
+    if (capsule && std::abs(s.hx-s.hy) < .001f && std::abs(sx-sy) > .0001f && half > 0) {
+        const Vec2 center{s.cx, s.cy};
+        const Vec2 d = p - center;
+        float length = std::hypot(d.x / w, d.y / h);
+        if (length > 1) p = center + d / length;
+    } else {
+        // The closest point on the inner box is the origin of the rounded cap.
+        Vec2 core{s.cx + clampf(p.x-s.cx, r-w, w-r), s.cy + clampf(p.y-s.cy, r-h, h-r)};
+        const Vec2 d = p - core;
+        float length = std::hypot(d.x, d.y);
+        if (r > .001f && r < half-.5f && length > r && d.x && d.y)
+            length = std::pow(std::pow(std::abs(d.x), 2.45f) + std::pow(std::abs(d.y), 2.45f), 1/2.45f);
+        if (length > r) p = core + d * (r / length);
+    }
+    cmd.pointerX = p.x;
+    cmd.pointerY = p.y;
+}
+} // namespace detail
+
 inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float radius,
                                 GlassVariant variant, Vec4 tint = {}, Vec4 clip = {},
                                 float hoverAmt = 0.0f, float pressAmt = 0.0f,
@@ -285,6 +315,7 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
+    if (cmd.hoverAmount > 0 || cmd.pressAmount > 0) detail::placeGlassShine(cmd, ctx.mouse);
     return cmd;
 }
 
@@ -698,7 +729,7 @@ enum class TextEditAction {
     Cancelled = 3,
 };
 
-// Store the light in local coordinates so a moving tab carries its exit point.
+// Keep the full local offset until the final glass contour is known.
 struct GlassShineAnchor {
     Vec2 unit{.5f, .5f};
     bool tracking = false, outside = false;
@@ -713,18 +744,13 @@ struct GlassShineAnchor {
     Vec2 point(Rect r) const { return {r.x + unit.x * r.w, r.y + unit.y * r.h}; }
     void update(Rect r, Vec2 p) {
         if (r.w <= 0 || r.h <= 0) return;
-        bool left = !r.contains(p);
-        if (left && outside) return;
-        if (left) p = exitPoint(point(r), p, r);
-        unit = {clampf((p.x-r.x)/r.w, 0, 1), clampf((p.y-r.y)/r.h, 0, 1)};
-        outside = left;
+        unit = {(p.x-r.x)/r.w, (p.y-r.y)/r.h};
+        outside = !r.contains(p);
         tracking = true;
     }
     void apply(GlassCmdGPU& glass, Rect r) const {
         if (!tracking) return;
-        const auto p = point(r);
-        glass.pointerX = p.x;
-        glass.pointerY = p.y;
+        detail::placeGlassShine(glass, point(r));
     }
 };
 
@@ -1337,11 +1363,11 @@ inline Rect drawGlassSearchBar(const ElementContext& ctx, DrawList& out, MetalRe
     if (cfg && cfg->glass.effectIsInteractive == false) effScale = 1;
     GlassCmdGPU g = makeGlassCmd(ctx, r, cr, variant, {}, {},
                                  effHover, effPress, clampf(focusAmt, 0.0f, 1.0f), effScale);
-    if (effPress > 0) state.pressShine.apply(g, r);
     g.shadowOffsetY = 0.f;
     g.shadowBlur = 0.f;
     g.shadowAlpha = 0.f;
     if (cfg) applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
+    if (effPress > 0) state.pressShine.apply(g, r);
     if (cfg && cfg->focusRingWidth <= 0) g.focusAmount = 0;
     if (cfg && cfg->focusRingColor && cfg->focusRingWidth > 0 && focusAmt > 0) {
         g.focusAmount = 0;
@@ -1425,7 +1451,6 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
         if (cfg) effScale = 1.f;
         const float glassFocus = (cfg && !cfg->showFocusRing) ? 0.f : (cfg ? 0.f : fa);
         auto g = makeGlassCmd(ctx, r, cr, variant, {}, clip, effHover, effPress, glassFocus, effScale);
-        if (effPress > 0) state.pressShine.apply(g, r);
         if (!cfg || !cfg->glass.variant) {
             g.refractionAmount = std::min(11.f, cr * .95f) * ctx.optRefract;
             g.refractionHeight = std::min(7.5f, cr * .65f) * ctx.optBevel;
@@ -1446,6 +1471,7 @@ inline Rect drawTextField(const ElementContext& ctx, DrawList& out, MetalRendere
             applyGlassOverride(g, cfg->glass, variant == GlassVariant::LensKnob && ctx.windowActive);
             cr = g.shapes[0].radius;
         }
+        if (effPress > 0) state.pressShine.apply(g, r);
         (overlay ? out.glassOverlay : out.glassMain).push_back(g);
     }
 
