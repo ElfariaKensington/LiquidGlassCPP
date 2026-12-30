@@ -87,7 +87,8 @@ struct alignas(16) GlassCmdGPU {
     float hoverRimBias; // 0..1, suppress broad hover lighting while preserving the rim
     uint32_t menuSurface = 0; // Context menu material has a narrow contact line and broad shadow.
     float tabContact = 0; // Nonzero for the selected tab. Controls the narrow outer contour.
-    uint32_t toolbarSurface = 0; // 1–2 toolbar, 3–5 bottom/left/right fade, 6 mirrored extension
+    static constexpr uint32_t searchCancel = 7; // Field followed by a round cancel button.
+    uint32_t toolbarSurface = 0; // 1–2 toolbar, 3–5 bottom/left/right fade, 6 mirrored extension, 7 search cancel
     float transparency = 0; // Final coverage reduction, including material, lens and shadow.
     // Linear SDR-relative exposure and the display's actual linear headroom.
     // Resting sheen is opt-in via exposure > 1.0; strength scales the fine rim.
@@ -98,6 +99,11 @@ struct alignas(16) GlassCmdGPU {
     // Behind-window ambient environment reflection tint for glass rims:
     // rgb = ambient desktop color (0..1), a > 0 enables rim blend, a < 0 explicitly opts out.
     Vec4 ambientRimTint{0.0f, 0.0f, 0.0f, 0.0f};
+    // Apparent size through a single crystal lens. Zero keeps desktop optics.
+    float lensContentScale = 0;
+    float lensAxisScale = 0; // Optional long-axis scale for labels anchored to a bar.
+    float lensSoftness = 0;  // Blur radius in points as a solid thumb turns clear.
+    float contactExposure = 0; // Positive for a round button, negative for a tracking field.
 };
 
 struct alignas(16) ToolbarReflectionCmdGPU {

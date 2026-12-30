@@ -30,6 +30,18 @@ inline void appendCommands(DrawList& out, const DrawList& src) {
     append(out.uiOverlayRects, src.uiOverlayRects);
     append(out.glassTopLens, src.glassTopLens);
     append(out.texts, src.texts);
+#ifdef __APPLE__
+    // Text tint masks use one-based indices local to each cached part.
+    if (!src.textTints.empty()) {
+        size_t base = out.textTints.size();
+        size_t count = std::min(src.textTints.size(),size_t(UINT16_MAX)-base);
+        out.textTints.insert(out.textTints.end(),src.textTints.begin(),src.textTints.begin()+count);
+        for (size_t i=texts; i<out.texts.size(); ++i) {
+            auto& index = out.texts[i].tint;
+            if (index) index = index<=count ? uint16_t(index+base) : 0;
+        }
+    }
+#endif
     for (auto call : src.images) {
         call.afterRects += call.style.layer == ImageLayer::Backdrop ? backdrop :
                            call.style.layer == ImageLayer::Main ? main : overlay;

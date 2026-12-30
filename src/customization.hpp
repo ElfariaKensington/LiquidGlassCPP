@@ -60,9 +60,11 @@ struct GlassStyleOverride {
     std::optional<float> hdrRestingRimStrength; // 0..1, only effective with actual display headroom
     std::optional<float> hdrRestingSheenOpacity; // 0..1, Optional low-opacity body sheen
     std::optional<Vec4>  ambientRimTint;         // Behind-window rim tint (rgb + alpha; negative alpha opts out)
+    std::optional<float> lensContentScale; // 1 = life size, below 1 reduces the sampled content
 };
 
 inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, bool isLens = false) {
+    if (ov.lensContentScale) cmd.lensContentScale = clampf(*ov.lensContentScale, .5f, 2.f);
     if (ov.opacity) cmd.transparency = 1.f - clampf(*ov.opacity, 0, 1);
     if (ov.hoverRimBias) cmd.hoverRimBias = std::clamp(*ov.hoverRimBias, 0.f, 1.f);
     if (ov.effectIsInteractive == false) {

@@ -13,11 +13,25 @@ template<class D, class T, class Config> class ValueControl {
     bool animatingAssignment_ = false;
     Spring1D lift_;
     LiquidGelWobble gel_;
+    // Follow the pointer with the same second order spring as the desktop
+    // controls. Keep the visual overscroll separate from the model value.
+    Spring1D glide_, edge_{0,.16f,.74f};
+    bool tracking_ = false;
 
   protected:
+    // Integrate fast springs in display-sized steps after a dropped frame.
+    static void advanceSpring(Spring1D& spring, float seconds) {
+        float dt = std::min(seconds,.1f);
+        int n = std::max(1,int(std::ceil(dt*60.f)));
+        for (int i=0;i<n;++i) spring.step(dt/n);
+    }
     enum class Edit { Assign, Key, Begin, Drag, End, Cancel };
     void settle(Edit, T, bool&, bool&) {}
     float dragPosition(float target) const { return target; }
+    float overrun() const { return 0; }
+    float lift() const { return animated ? clampf(lift_.value,0,1) : float(state_.pressed); }
+    float wobble() const { return gel_.wobble.value; }
+    float edgeOffset() const { return tracking_ ? edge_.value : 0; }
     bool acceptsAlt() const { return false; }
     float axis(const InputEvent& e) const { return e.x; }
     bool commits() const { return true; }
@@ -28,7 +42,16 @@ template<class D, class T, class Config> class ValueControl {
         current_ = control().normalize(next);
         float target = float(current_);
         if (edit == Edit::Drag) target = control().dragPosition(target);
-        bool animate = explicitMotion.value_or(animated) &&
+        if (edit == Edit::Key || edit == Edit::Assign) tracking_ = false;
+        if (tracking_) {
+            if (edit == Edit::Begin) target = control().dragPosition(target);
+            glide_.target = target;
+            edge_.target = edit == Edit::Drag ? control().overrun() : 0;
+            if constexpr (std::is_same_v<Config, SliderConfig>) {
+                if (control().snaps() && current_!=old && edit==Edit::Drag) gel_.tickPop();
+            }
+        }
+        bool animate = !tracking_ && explicitMotion.value_or(animated) &&
                        (edit == Edit::Assign || edit == Edit::Key || edit == Edit::End);
         if (!animate) {
             position_.snap(target);
@@ -37,6 +60,13 @@ template<class D, class T, class Config> class ValueControl {
             position_.animateTo(target, transition.value_or(Playback{
                 config.spring.response, Animation::spring(1, config.spring.damping)}));
             animatingAssignment_ = !animated && position_.running();
+        }
+        if constexpr (std::is_same_v<Config, SwitchConfig>) {
+            if (edit == Edit::Assign || edit == Edit::Key) control().fading_ = false;
+            if (tracking_ && edit == Edit::Begin && !control().fading_) {
+                control().trackTint_.snap(glide_.value);
+                control().fading_ = true;
+            }
         }
         if (edit == Edit::Assign) return;
         // Copy everything before dispatch. A callback may remove the control.
@@ -65,6 +95,7 @@ template<class D, class T, class Config> class ValueControl {
     ControlState state_;
     float pointerX_ = 0, downX_ = 0;
     float position() const {
+        if (tracking_) return glide_.value;
         return state_.pressed || ((animated || animatingAssignment_) && position_.running()) ? position_.value() : float(value());
     }
     Rect scaled(Rect r) const {
@@ -82,13 +113,31 @@ template<class D, class T, class Config> class ValueControl {
     }
     void knob(const ElementContext& c, DrawList& out, Rect track, float x, float w, float h,
               Vec4 color, bool wobble, bool vertical = false) const {
-        float t = animated ? clampf(lift_.value, 0, 1) : float(state_.pressed);
+        float t = lift();
         w = lerpf(w, config.lensWidth, t);
         h = lerpf(h, config.lensHeight, t);
         Rect r = scaled(vertical ? Rect{track.center().x - h / 2, x - w / 2, h, w}
                                  : Rect{x - w / 2, track.center().y - h / 2, w, h});
         if (r.w <= 0 || r.h <= 0) return;
         if (drawThumb) return drawThumb(c, out, r, state());
+        if (crystalTracking) {
+            // The opaque knob has to be back inside the rail when the
+            // glass recedes, even if the pointer was pulled far past it.
+            float edge = edgeOffset();
+            if constexpr (std::is_same_v<Config,SwitchConfig>) edge *= t;
+            if (vertical) r.y -= edge;
+            else r.x += edge;
+            float stretch = wobble ? gel_.wobble.value : 0;
+            if constexpr (std::is_same_v<Config,SliderConfig>) {
+                // A fast collision flattens the lens briefly. Holding at
+                // the limit restores its resting proportions.
+                float impact=clampf(edge_.velocity*edge/1500.f,0,1);
+                stretch=stretch*.32f-.16f*impact;
+            }
+            return paintCrystalThumb(c,out,r,t,stretch,
+                                     std::is_same_v<Config,SwitchConfig>,{},overlay,ink(color),
+                                     &config.lensGlass,vertical);
+        }
         if (t > .02f) {
             const auto& style = config.lensGlass;
             auto variant = style.variant.value_or(GlassVariant::LensKnob);
@@ -117,6 +166,7 @@ template<class D, class T, class Config> class ValueControl {
     Rect frame{};
     bool overlay = false;
     bool animated = false;
+    bool crystalTracking = false;
     std::optional<Playback> transition; // Otherwise use the configured spring.
     bool showsFocusRing = true;
     std::function<bool(Rect, Vec2)> hitTest;
@@ -152,7 +202,8 @@ template<class D, class T, class Config> class ValueControl {
         if (!animated) return animatingAssignment_ && position_.running();
         // Once the lens has retracted its invisible gel need not keep
         // waking the window. The next gesture starts with a fresh tracker.
-        return position_.running() || lift_.moving() || lift_.target != float(state_.pressed) ||
+        return (tracking_ && (glide_.moving() || edge_.moving())) ||
+               position_.running() || lift_.moving() || lift_.target != float(state_.pressed) ||
                (state_.pressed && (std::abs(gel_.dragVelX) > .01f || gel_.wobble.moving()));
     }
     void tick(float seconds, bool reducedMotion = false) {
@@ -161,16 +212,35 @@ template<class D, class T, class Config> class ValueControl {
             position_.tick(seconds);
             if (!position_.running()) animatingAssignment_ = false;
             if (!animated) return;
-            // A quick switch click can begin and end between frames.
-            // Keep the standard lens spring active during the thumb travel.
-            bool lifting = state_.pressed;
-            if constexpr (std::is_same_v<Config, SwitchConfig>)
-                lifting |= position_.running();
-            stepLensBubbleSpring(lift_, lifting, seconds);
+            if (tracking_) {
+                advanceSpring(glide_,seconds);
+                advanceSpring(edge_,seconds);
+                // Large value ranges can reach float precision before
+                // Spring1D's absolute settling tolerance.
+                float eps = 2.e-6f * std::max(1.f,std::abs(glide_.target));
+                if (std::abs(glide_.value-glide_.target)<eps && std::abs(glide_.velocity)<eps*100)
+                    glide_.snap(glide_.target);
+                if (!state_.pressed && !glide_.moving() && !edge_.moving()) tracking_=false;
+            }
+            if constexpr (std::is_same_v<Config, SwitchConfig>) {
+                if (crystalTracking) {
+                    // A tap may begin and end between display frames. Let it
+                    // lift during travel, but retract a drag on finger-up.
+                    bool rising = state_.pressed || (tracking_ && !control().dragged_ &&
+                        std::abs(glide_.target-glide_.value) > .48f);
+                    lift_.target = rising;
+                    lift_.response = rising ? .195f : .30f;
+                    lift_.dampingRatio = rising ? .78f : .86f;
+                    advanceSpring(lift_,seconds);
+                } else stepLensBubbleSpring(lift_,state_.pressed || position_.running(),seconds);
+            } else stepLensBubbleSpring(lift_,state_.pressed,seconds);
             gel_.step(seconds, pointerX_, state_.pressed, state_.pressed);
         } else {
             animatingAssignment_ = false;
             if (!state_.pressed) position_.snap(float(value()));
+            glide_.snap(glide_.target);
+            edge_.snap(0);
+            if (!state_.pressed) tracking_=false;
             lift_.snap(state_.pressed);
             gel_.reset();
         }
@@ -205,6 +275,17 @@ template<class D, class T, class Config> class ValueControl {
             downX_ = pointerX_;
             focus();
             gel_.reset();
+            if (crystalTracking && animated) {
+                glide_ = Spring1D(position(),config.spring.response,config.spring.damping);
+                tracking_ = true;
+                edge_.snap(0);
+                if constexpr (std::is_same_v<Config, SwitchConfig>) {
+                    // Overscroll should never outrun the knob on a reversal.
+                    edge_.response=glide_.response;
+                    edge_.dampingRatio=glide_.dampingRatio;
+                }
+                gel_.step(1.f/60,pointerX_,true,true);
+            }
         } else if (!held) return false;
         if (end && !state_.hovered && !tracksOutside) {
             cancel();
@@ -226,6 +307,7 @@ inline int arrowDirection(uint32_t key) {
 
 class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
     friend class detail::ValueControl<Slider, float, SliderConfig>;
+    Spring1D minimumPulse_{0,.27f,.53f}, maximumPulse_{0,.27f,.53f};
     float low_ = 0, high_ = 1, step_ = 0, grab_ = 0;
     bool accepts(float) const { return enabledHigh() > enabledLow(); }
     bool acceptsAlt() const { return altIncrement > 0; }
@@ -268,6 +350,13 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         offset += imageSpace(true);
         return vertical ? frame.bottom() - offset : rightToLeft ? frame.right() - offset : frame.x + offset;
     }
+    float overrun() const {
+        if (sliderStyle==Style::Thumbless) return 0;
+        float p = pointerX_-grab_;
+        float extra = p-clampf(p,center(enabledLow()),center(enabledHigh()));
+        float pull = GlassInteractionState::resisted(extra*.42f,14.f);
+        return !vertical && rightToLeft ? -pull : pull;
+    }
     float pointer(const InputEvent& e, float original) {
         if (e.type == InputEvent::MouseDown) {
             grab_ = axis(e) - center(original);
@@ -275,6 +364,10 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         }
         float pad = length() > 2 * half() ? half() : 0;
         float t = (axis(e) - grab_ - pad) / std::max(.001f, length() - 2 * pad);
+        // Screen-to-local conversion can leave a few ULPs at a limit,
+        // especially after grabbing a thumb with a fractional centre.
+        if (crystalTracking && t<=1.e-6f) return low_;
+        if (crystalTracking && t>=1-1.e-6f) return high_;
         return lerpf(low_, high_, clampf(t, 0, 1));
     }
     std::optional<float> key(const InputEvent& e) const {
@@ -301,6 +394,25 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
     }
 
   public:
+    bool needsAnimation() const {
+        return ValueControl::needsAnimation() || minimumPulse_.moving() || maximumPulse_.moving();
+    }
+    void tick(float seconds,bool reducedMotion=false) {
+        ValueControl::tick(seconds,reducedMotion);
+        if (!crystalTracking || !animated || reducedMotion || sliderStyle==Style::Thumbless) {
+            minimumPulse_.snap(0);
+            maximumPulse_.snap(0);
+            return;
+        }
+        // Contact begins at the actual limit, before any elastic overtravel.
+        bool held=state_.pressed && high_>low_;
+        minimumPulse_.target=held && value()<=low_ && !minimumValueImage.empty();
+        maximumPulse_.target=held && value()>=high_ && !maximumValueImage.empty();
+        if (seconds>0) {
+            advanceSpring(minimumPulse_,seconds);
+            advanceSpring(maximumPulse_,seconds);
+        }
+    }
     enum class Style { Default, Thumbless };
     Style sliderStyle = Style::Default;
     bool rightToLeft = false;
@@ -414,13 +526,38 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
         Rect track = trackRect();
         float displayed = clampf(position(), enabledLow(), enabledHigh());
         float x = screen(center(displayed));
+        // Stretch the painted rail without changing layout or pointer mapping.
+        float lowEnd=screen(0), highEnd=screen(length());
+        float lowPull=0, highPull=0;
+        bool elastic=crystalTracking && sliderStyle!=Style::Thumbless && !drawTrack && !drawThumb;
+        if (elastic) {
+            float pull=edgeOffset()*(vertical ? -.87f : .87f);
+            float direction=highEnd>=lowEnd ? 1.f : -1.f;
+            if (pull*direction<0 && enabledLow()==low_) lowPull=pull;
+            if (pull*direction>0 && enabledHigh()==high_) highPull=pull;
+            lowEnd+=lowPull;
+            highEnd+=highPull;
+            float inset=.19f*config.trackHeight*clampf(std::abs(lowPull+highPull)/11.f,0,1);
+            track=vertical ? track.inset(inset,0) : track.inset(0,inset);
+            if (vertical) {
+                track.y=std::min(lowEnd,highEnd);
+                track.h=std::abs(highEnd-lowEnd);
+            } else {
+                track.x=std::min(lowEnd,highEnd);
+                track.w=std::abs(highEnd-lowEnd);
+            }
+        }
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         for (bool minimum : {true,false}) {
             auto slot = valueImageRect(minimum);
+            float pulse=minimum ? minimumPulse_.value : maximumPulse_.value;
+            float shift=(minimum ? lowPull : highPull)*.17f;
+            if (vertical) slot.y+=shift;
+            else slot.x+=shift;
             if (slot.w > 0) putTextCmd(c, out, minimum ? minimumValueImage : maximumValueImage,
                 slot.center().x, slot.center().y, slot.w, FontWeight::Regular,
                 ink((minimum ? minimumValueImageTintColor : maximumValueImageTintColor).value_or(theme.textSecondary)),
-                1, overlay ? 2 : 1);
+                1, overlay ? 2 : 1, {}, 1+.22f*pulse);
         }
         if (drawTrack) drawTrack(c, out, track, state());
         else {
@@ -428,9 +565,22 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
             auto bg = config.trackColor.value_or(toolbarInk(c, c.darkMode ? .16f : .12f));
             rects.push_back(makeRectCmd(c, track, radius, ink(bg)));
             auto neutral = trackConfiguration ? std::optional<float>(trackConfiguration->neutralValue) : neutralValue;
-            float start = screen(neutral ? center(*neutral) : 0);
+            float start = neutral ? screen(center(*neutral)) : lowEnd;
             if (neutral || displayed > low_) {
-                float end = !neutral && displayed >= high_ ? screen(length()) : x;
+                float end = !neutral && displayed >= high_ ? highEnd : x;
+                // Carry the fill through the rounded cap over the last few
+                // points of travel, avoiding a half-thumb jump at either end.
+                if (elastic && !neutral && high_>low_) {
+                    float reach=std::min(9.f,(length()-2*half())*.25f);
+                    if (reach>0) {
+                        auto weight=[&](float v) {
+                            float t=clampf(1-std::abs(screen(center(v))-x)/reach,0,1);
+                            return t*t*(3-2*t);
+                        };
+                        end=lerpf(end,lowEnd,weight(low_));
+                        end=lerpf(end,highEnd,weight(high_));
+                    }
+                }
                 float first = std::min(start, end), span = std::abs(end - start);
                 Rect fill = vertical ? Rect{track.x, first, track.w, span} : Rect{first, track.y, span, track.h};
                 if (span > 0) rects.push_back(makeRectCmd(c, fill, radius,
@@ -449,6 +599,10 @@ class Slider : public detail::ValueControl<Slider, float, SliderConfig> {
                 auto s = state();
                 s.enabled &= tickValue(i) >= enabledLow() && tickValue(i) <= enabledHigh();
                 auto mark = tickRect(i);
+                float t=high_>low_ ? (tickValue(i)-low_)/(high_-low_) : 0;
+                float shift=.48f*lerpf(lowPull,highPull,t);
+                if (vertical) mark.y+=shift;
+                else mark.x+=shift;
                 if (drawTick) { drawTick(c, out, mark, s, i); continue; }
                 auto color = config.tickColor.value_or(theme.textSecondary);
                 if (!s.enabled) color.w *= .42f;
@@ -480,12 +634,21 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
     bool selected() const { return value(); }
     bool normalize(bool x) const { return x; }
     bool dragged_ = false;
+    bool fading_ = false;
+    Spring1D trackTint_{0,.50f,.95f};
     float thumbPad(Rect r) const { return std::min(r.w / 2, config.knobWidth / 2 + 2); }
     float dragPosition(float target) const {
         if (!dragged_) return target;
         const auto r = bounds();
         const float pad = thumbPad(r), travel = r.w - 2 * pad;
         return travel > 0 ? clampf((pointerX_ - r.x - pad) / travel, 0, 1) : target;
+    }
+    float overrun() const {
+        if (!dragged_) return 0;
+        auto r=bounds();
+        float pad=thumbPad(r);
+        float extra=pointerX_-clampf(pointerX_,r.x+pad,r.right()-pad);
+        return GlassInteractionState::resisted(extra*.55f,10.f);
     }
     bool pointer(const InputEvent& e, bool original) {
         if (e.type == InputEvent::MouseDown) dragged_ = false;
@@ -501,6 +664,25 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
     }
 
   public:
+    bool needsAnimation() const {
+        return ValueControl::needsAnimation() || (fading_ && trackTint_.moving());
+    }
+    void tick(float seconds, bool reducedMotion = false) {
+        ValueControl::tick(seconds,reducedMotion);
+        if (!fading_ || seconds<=0) return;
+        if (reducedMotion || !animated || !crystalTracking) {
+            fading_=false;
+            return;
+        }
+        // A held switch keeps its previous colour through the middle.
+        // On release or cancellation, fade to the committed model value.
+        float t=position();
+        if (!state_.pressed) trackTint_.target=float(value());
+        else if (t>.76f) trackTint_.target=1;
+        else if (t<.22f) trackTint_.target=0;
+        advanceSpring(trackTint_,seconds);
+        if (!state_.pressed && !trackTint_.moving() && t==float(value())) fading_=false;
+    }
     Rect bounds() const {
         return {frame.x, frame.y, frame.w > 0 ? frame.w : config.trackWidth,
                 frame.h > 0 ? frame.h : config.trackHeight};
@@ -511,17 +693,18 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
         float t = clampf(position(), 0, 1);
         auto theme = themeFor(c);
         auto color = lerp4(config.offTrackColor.value_or(theme.controlOffIdle),
-                           config.onTrackColor.value_or(theme.systemGreen), t);
+                           config.onTrackColor.value_or(theme.systemGreen), fading_ ? clampf(trackTint_.value,0,1) : t);
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         if (drawTrack) drawTrack(c, out, r, state());
         else rects.push_back(makeRectCmd(c, r, resolveCornerRadius(config.trackRadius, r.h), ink(color)));
-        if (config.showOnOffLabels) {
+        float labelAlpha=crystalTracking ? clampf(1.f-1.6f*lift(),0,1) : 1;
+        if (config.showOnOffLabels && labelAlpha>0) {
             if (t > 0.15f) {
                 const float barH = std::max(6.f, r.h * 0.38f);
                 const float barX = r.x + std::max(7.f, (r.w - config.knobWidth) * 0.45f);
                 rects.push_back(makeRectCmd(
                     c, {barX - 0.75f, r.center().y - barH * 0.5f, 1.5f, barH}, 0.75f,
-                    Vec4::rgba(1.f, 1.f, 1.f, 0.85f * t)));
+                    Vec4::rgba(1.f, 1.f, 1.f, 0.85f * t * labelAlpha)));
             }
             if (t < 0.85f) {
                 const float ringD = std::max(6.f, r.h * 0.36f);
@@ -529,7 +712,7 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
                 rects.push_back(makeRectCmd(
                     c, {ringX - ringD * 0.5f, r.center().y - ringD * 0.5f, ringD, ringD}, ringD * 0.5f,
                     {}, Vec4::rgba(c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f, c.darkMode ? 1.f : 0.f,
-                                   (c.darkMode ? 0.42f : 0.28f) * (1.f - t)), 1.35f));
+                                   (c.darkMode ? 0.42f : 0.28f) * (1.f - t) * labelAlpha), 1.35f));
             }
         }
         float pad = thumbPad(r);
@@ -630,6 +813,16 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     bool dragging_ = false;
     bool accepts(float x) const { return isSegmentEnabled(hit(layout(), x)); }
     bool commits() const { return candidate_ >= 0; }
+    float dragPosition(float target) const {
+        if (!crystalTracking || trackingMode!=TrackingMode::SelectOne || !dragging_ || candidate_<0)
+            return target;
+        auto slots=layout();
+        for (size_t i=1;i<slots.size();++i) {
+            float a=slots[i-1].center().x, b=slots[i].center().x;
+            if (b>a && pointerX_<=b) return float(i-1)+clampf((pointerX_-a)/(b-a),0,1);
+        }
+        return float(slots.size()-1);
+    }
     int pointer(const InputEvent& e, int original) {
         if (e.type == InputEvent::MouseDown || !tracksOutside || trackingMode != TrackingMode::SelectOne)
             dragging_ = false;
@@ -666,7 +859,16 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
         s.focused &= c.showButtonFocusRings;
         Rect thumb = scaled(slot.inset(std::min({2.f, slot.w / 4, slot.h / 4})));
         if (drawThumb) drawThumb(c, out, thumb, s);
-        else if (config.useGlassThumb) {
+        else if (crystalTracking && config.useGlassThumb && trackingMode==TrackingMode::SelectOne &&
+                 config.thumbGlass.variant.value_or(GlassVariant::LensKnob)==GlassVariant::LensKnob) {
+            float t=lift();
+            auto color=config.activeColor.value_or(toolbarInk(c,c.darkMode?.15f:.07f));
+            color.w *= 1-t;
+            auto& dst=overlay ? out.uiOverlayRects : out.uiMainRects;
+            if (color.w>.001f) dst.push_back(makeRectCmd(c,thumb,resolveCornerRadius(config.thumbRadius,thumb.h),ink(color)));
+            detail::paintSelectionLens(c,out,thumb,{std::max(56.f,slot.w+13.5f),slot.h+9.f},t,wobble(),
+                                       state_.enabled?1.f:.42f,&config.thumbGlass);
+        } else if (config.useGlassThumb) {
             GlassEffect effect;
             effect.overlay = overlay;
             effect.radius = config.thumbRadius;
@@ -779,7 +981,12 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
             track.radius = config.outerRadius;
             track.style = config.trackGlass;
             if (config.trackColor) track.style.fillColor = ink(*config.trackColor);
-            track.draw(c, out, r, group);
+            auto trackState=group;
+            if (crystalTracking) {
+                trackState.hovered=trackState.pressed=false;
+                trackState.focused &= c.showButtonFocusRings;
+            }
+            track.draw(c, out, r, trackState);
             for (size_t i = 1; i < labels.size(); ++i) {
                 if (isSegmentSelected(i) || isSegmentSelected(i - 1) || slots[i].w <= 0) continue;
                 Rect line{slots[i].x - .5f, r.y + r.h / 4, 1, r.h / 2};

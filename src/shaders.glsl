@@ -201,6 +201,10 @@ layout(std140) uniform GlassCmdGPU {
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
     vec4 ambientRimTint;
+    float lensContentScale;
+    float lensAxisScale;
+    float lensSoftness;
+    float contactExposure;
 } cmd;
 
 float sdSquircleBox(vec2 p, vec2 b, float r) {
@@ -246,12 +250,21 @@ float evalGlassGroupSDF(vec2 pt) {
             float dBase = q.y - hh * 0.5;
             float raw = (side < 0.0 && dBase < 0.0) ? -min(dEdge, -dBase) : (dBase > 0.0 && q.x < hw ? dBase : dEdge);
             di = raw - min(4.0, hh * 0.42);
+        } else if (rs.x >= ph.z-0.5 && abs(ph.z-ph.w)<0.001 && abs(sx-sy)>0.0001) {
+            di = (length(p / vec2(sx,sy)) - ph.z) * min(sx,sy);
         } else {
             vec2 b = vec2(ph.z * sx, ph.w * sy);
             float r = min(rs.x * min(sx, sy), min(b.x, b.y));
             di = sdSquircleBox(p, b, r);
         }
-        d = (i == 0u) ? di : smin(d, di, cmd.mergeSmoothness);
+        if (i == 0u) d = di;
+        else if (cmd.toolbarSurface == 7u && cmd.mergeSmoothness > 0.001) {
+            // Search cancel: extend only the field towards the near
+            // side of the button. The button keeps its exact ellipse.
+            float reach = cmd.mergeSmoothness;
+            float t = clamp(1.0 - di / reach, 0.0, 1.0);
+            d = min(di, d - (reach / 3.0) * t * t * t);
+        } else d = smin(d, di, cmd.mergeSmoothness);
     }
     return d;
 }
@@ -435,7 +448,8 @@ void main() {
     bool menu = cmd.menuSurface != 0u;
     bool floatingPanel = cmd.menuSurface == 2u;
     bool selectedTab = cmd.tabContact > 0.0;
-    float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
+    bool cancelSurface = cmd.toolbarSurface == 7u;
+    float aa = (controlPill || popover || menu || selectedTab || cancelSurface) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
     vec4 outsideCol = vec4(0.0);
     if (d > -aa) {
@@ -526,8 +540,36 @@ void main() {
 
         if (cmd.shapeCount == 1u) {
             vec2 fromCenter = pt - cmd.shapes[0].posHalf.xy;
-            float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
-            refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            if (cmd.lensContentScale > 0.0) {
+                // Inverse mapping along the rail must stay monotone. Ease
+                // compression out towards the tips without sampling past
+                // the lens and folding a second copy of the rail into view.
+                vec2 extent = cmd.shapes[0].posHalf.zw * cmd.shapes[0].radScaleStretch.zw;
+                extent *= cmd.shapes[0].radScaleStretch.y;
+                bool alongX = extent.x >= extent.y;
+                float axial = alongX ? fromCenter.x : fromCenter.y;
+                float z = clamp(axial / max(1.0, max(extent.x, extent.y)), -1.0, 1.0);
+                float longitudinal = cmd.lensAxisScale > 0.0 ? cmd.lensAxisScale : cmd.lensContentScale;
+                float k = min(0.48, 1.0 / longitudinal - 1.0);
+                float along = k * (1.0 - z*z);
+                float across = (1.0 / cmd.lensContentScale - 1.0) * smoothstep(0.0, H, distIn);
+                vec2 warp = alongX ? vec2(along, across) : vec2(across, along);
+                // Spread refraction over the curved end, with no secondary
+                // reflection of the text in the last few pixels.
+                float cap = alongX ? abs(n.x) : abs(n.y);
+                // Round buttons bend around their entire perimeter. Blend
+                // continuously into the long-bar profile during a squash.
+                float roundness = smoothstep(0.58, 0.94, min(extent.x,extent.y) / max(1.0,max(extent.x,extent.y)));
+                cap += (1.0-cap)*roundness;
+                warp += (vec2(across,across)-warp)*roundness;
+                float shoulder = max(0.0, 1.0 - distIn / (2.65*H));
+                float bend = shoulder * sqrt(shoulder) * cap * 0.79;
+                refractPt = fromCenter * warp * lensFade - n * bend * cmd.refractionAmount;
+                bevelSlope = bend;
+            } else {
+                float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
+                refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            }
         }
         // Logical +Y is DOWN, OpenGL texture +V is UP -> negate Y when converting pt offset to UV offset
         vec2 baseUV = vTexUV + vec2(refractPt.x, -refractPt.y) / viewport;
@@ -553,7 +595,7 @@ void main() {
         }
 
         float echoBand = pow(max(0.0, abs(n.x)), 1.4) * exp(-pow((distIn - 5.1 * sH) / (1.8 * sH), 2.0)) * lensFade;
-        if (echoBand > 0.01) {
+        if (cmd.lensContentScale <= 0.0 && echoBand > 0.01) {
             vec2 echoUV = clamp(vTexUV + vec2(-n.x, n.y) * (2.5 * sH) / viewport, vec2(0.0005), vec2(0.9995));
             vec2 eDisp = vec2(-n.x, n.y) * (0.42 * cmd.dispersion) / viewport;
             vec3 echoCol = vec3(
@@ -567,6 +609,20 @@ void main() {
             glassCol = mix(glassCol, echoCol, echoBand * contrastGate * 0.55);
         }
 
+        // A brief soft transition between the opaque thumb and the
+        // clear lens. Use the same refracted coordinates on both sides.
+        if (cmd.lensSoftness > 0.05) {
+            vec2 stepUV = cmd.lensSoftness / viewport;
+            vec3 soft = glassCol * 4.0;
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    if (i == 0 && j == 0) continue;
+                    vec2 uv = clamp(baseUV + vec2(float(i),float(j))*stepUV, vec2(0.0,0.0), vec2(1.0,1.0));
+                    soft += texture(sharpTex, uv).rgb * ((i == 0 || j == 0) ? 2.0 : 1.0);
+                }
+            }
+            glassCol = soft / 16.0;
+        }
         glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
@@ -626,6 +682,7 @@ void main() {
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
         float dispVis = clamp(cmd.dispersion / 0.85, 0.0, 1.6) * lensFade;
+        if (cmd.lensContentScale > 0.0) dispVis *= 0.20;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;
@@ -744,7 +801,7 @@ void main() {
         envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
         rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
     }
-    if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
+    if (dark && (selectedTab || (cmd.toolbarSurface != 0u && !cancelSurface))) {
         // Horizontal highlights taper off before the vertical cap.
         float lip = distIn / 0.85;
         spec = cmd.rimHighlightAmount * (exp(-lip * lip) + 0.30 * exp(-distIn / 2.7))
@@ -847,6 +904,23 @@ void main() {
         glassCol += min(vec3(emission), max(vec3(0.0), vec3(ceiling) - glassCol));
     }
 
+    // Keep the touch highlight inside the moving button even when its
+    // distance field is united with a longer, unlit search field or tab bar.
+    if (cmd.contactExposure > 0.0 && cmd.shapeCount > 0u) {
+        uint k = min(cmd.shapeCount,8u)-1u;
+        vec2 centre = cmd.shapes[k].posHalf.xy;
+        vec2 radii = cmd.shapes[k].posHalf.zw * cmd.shapes[k].radScaleStretch.y * cmd.shapes[k].radScaleStretch.zw;
+        float inset = (1.0-length((pt-centre)/max(radii,vec2(0.5,0.5)))) * min(radii.x,radii.y);
+        float weight = cancelSurface ? smoothstep(-aa,aa,inset) : smoothstep(-1.0,2.1,inset);
+        glassCol += (vec3(1.0,1.0,1.0)-glassCol) * (0.25*weight*min(1.0,cmd.contactExposure*4.0));
+        glassCol += vec3(1.0,1.0,1.0) * (weight*cmd.contactExposure);
+    } else if (cmd.contactExposure < 0.0 && cmd.shapeCount > 0u) {
+        float dx = (pt.x - cmd.pointerX) / 63.0;
+        float inside = cmd.shapes[0].posHalf.z*cmd.shapes[0].radScaleStretch.y - abs(pt.x - cmd.shapes[0].posHalf.x);
+        float mask = smoothstep(0.0,5.0,inside);
+        float light = (0.50 + 0.50*exp(-dx*dx)) * (-cmd.contactExposure);
+        glassCol += vec3(1.0,1.0,1.0) * (mask*light);
+    }
     vec4 insideCol = vec4(glassCol, 1.0);
     vec4 outCol;
     outCol.a = insideMask + outsideCol.a * (1.0 - insideMask);

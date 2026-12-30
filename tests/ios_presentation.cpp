@@ -185,6 +185,45 @@ static void search() {
     search.setEnabled(false);
     assert(!search.contains(search.layout().search.center()));
 }
+static void searchGlass() {
+    Renderer renderer;
+    for (bool rtl : {false,true}) {
+        ios::SearchBar bar;
+        bar.frame={20,80,362,49};
+        bar.showsCancelButton=true;
+        bar.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        DrawList dl;
+        auto draw=[&](int frames, bool reduced=false) -> const auto& {
+            for(int i=0;i<frames;++i) bar.tick(1.f/60,reduced);
+            dl.clear();
+            bar.draw({.reducedMotion=reduced},dl,renderer);
+            return bar.overlay ? dl.glassOverlay : dl.glassMain;
+        };
+        assert(draw(1).size()==2);
+        auto layout=bar.layout();
+        auto x=layout.cancel.center();
+        assert(bar.input(pointer(E::MouseDown,x)));
+        auto& pressed=draw(24);
+        assert(pressed.size()==1 && pressed[0].shapeCount==2 && pressed[0].mergeSmoothness>=14);
+        assert(pressed[0].toolbarSurface==GlassCmdGPU::searchCancel);
+        assert(dl.texts.back().text=="sf:xmark" && dl.texts.back().drawScale==1.f);
+        assert(dl.glassTopLens.empty() && bar.layout().cancel==layout.cancel);
+        Vec2 away=x+Vec2{rtl ? -80.f : 80.f,0};
+        bar.input(pointer(E::MouseMove,away));
+        assert(draw(40).size()==2);
+        bar.input(pointer(E::MouseMove,x));
+        assert(draw(40).size()==1);
+        bar.input(pointer(E::MouseUp,away));
+        assert(draw(90).size()==2);
+        assert(bar.input(pointer(E::MouseDown,layout.field.center())));
+        assert(draw(24).size()==1);
+        assert(dl.glassOverlay.front().toolbarSurface==GlassCmdGPU::searchCancel);
+        assert(bar.layout().field==layout.field);
+        assert(draw(1,true).size()==2);
+        bar.input(E::signal(E::Cancel));
+        assert(draw(90).size()==2);
+    }
+}
 static void dialogs() {
     GlassApp app;
     app.window.trafficLights.visible=false;
@@ -380,5 +419,6 @@ int main() {
     popovers();
     dialogs();
     search();
+    searchGlass();
     host();
 }

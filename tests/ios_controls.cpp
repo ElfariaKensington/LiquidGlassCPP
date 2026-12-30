@@ -394,11 +394,198 @@ static void pages() {
     assert(!out.glassMain.empty() && out.uiMainRects.size()>=7);
 }
 
+static void keyTravel() {
+    ios::Button key;
+    key.frame={0,0,80,80};
+    key.configuration.title="2";
+    key.input(pointer(E::MouseDown,40,40));
+    for (int i=0;i<36;++i) key.tick(1.f/60);
+    DrawList dl;
+    key.draw({},dl);
+    auto press=dl.glassMain.at(0).shapes[0];
+    assert(dl.glassTopLens.size()==1 && dl.glassTopLens.front().lensContentScale==.89f);
+    assert(press.scale>1.15f && press.scale<1.20f);
+    key.input(pointer(E::MouseMove,40,144));
+    for (int i=0;i<36;++i) key.tick(1.f/60);
+    dl.clear(); key.draw({},dl);
+    auto pull=dl.glassMain.at(0).shapes[0];
+    assert(pull.cy>61 && pull.cy<65 && pull.scale*pull.stretchX<1.02f);
+    assert(pull.scale*pull.stretchY>1.30f && pull.scale*pull.stretchY<1.39f);
+    assert(dl.texts.at(0).drawScaleY>dl.texts.at(0).drawScale);
+    key.input(E::signal(E::Cancel));
+    for (int i=0;i<180 && key.needsAnimation();++i) key.tick(1.f/60);
+    assert(!key.needsAnimation() && !key.state().pressed);
+}
+
+static void switchTiming() {
+    for (int hz : {30,60,120}) {
+        ios::Switch sw;
+        sw.frame={20,20,0,0};
+        sw.config.offTrackColor=Vec4::hex(0);
+        sw.config.onTrackColor=Vec4::hex(0xffffff);
+        DrawList out;
+        auto frames=[&](int count) {
+            for (int i=0;i<count;++i) sw.tick(1.f/hz);
+            out.clear();
+            sw.draw({},out);
+            return out.uiMainRects.at(0).fillColor.x;
+        };
+        auto center=[&] { return out.glassOverlay.at(0).shapes[0].cx; };
+        int commits=0;
+        sw.onCommit=[&](bool){ ++commits; };
+        sw.input(pointer(E::MouseDown,41,34));
+        frames(hz/5);
+        assert(out.glassOverlay.at(0).lensContentScale==.76f);
+        sw.input(pointer(E::MouseMove,63,34));
+        // At 100 ms the knob is moving, but the track is still grey.
+        assert(frames(hz/10)<.01f);
+        assert(center()>49 && center()<55);
+        float halfway=frames(hz/5);
+        assert(center()>61 && halfway>.3f && halfway<.8f);
+        assert(frames(hz/2)>.98f);
+        assert(out.glassOverlay.at(0).lensSoftness<.01f);
+        sw.input(pointer(E::MouseMove,52,34));
+        assert(frames(hz/2)>.98f && std::abs(center()-52)<.2f);
+        sw.input(pointer(E::MouseMove,63,34));
+        frames(hz/2);
+        sw.input(pointer(E::MouseMove,41,34));
+        assert(frames(hz/10)>.99f && center()>49 && center()<55);
+        sw.input(E::signal(E::Cancel));
+        frames(hz/10);
+        assert(out.glassOverlay.at(0).lensSoftness>1.f);
+        assert(frames(2*hz)<.001f && !sw.isOn() && commits==0);
+        assert(!sw.needsAnimation() && out.glassOverlay.empty());
+        // A click entirely between two frames must still lift the lens.
+        sw.input(pointer(E::MouseDown,41,34));
+        sw.input(pointer(E::MouseUp,41,34));
+        frames(hz/10);
+        assert(out.glassOverlay.size()==1 && sw.isOn() && commits==1);
+        assert(frames(2*hz)>.99f && !sw.needsAnimation());
+        sw.setOn(false);
+        assert(frames(0)==0);
+        sw.input(pointer(E::MouseDown,41,34));
+        sw.input(pointer(E::MouseUp,41,34));
+        sw.tick(1.f/hz,true);
+        assert(frames(0)==1 && !sw.needsAnimation() && out.glassOverlay.empty());
+    }
+    lg::Switch desktop;
+    desktop.animated=true;
+    desktop.input(pointer(E::MouseDown,17,12));
+    for (int i=0;i<30;++i) desktop.tick(1.f/60);
+    DrawList dl;
+    desktop.draw({},dl);
+    assert(dl.glassOverlay.at(0).lensContentScale==0);
+}
+
+static void sliderLimits() {
+    for (int axis : {0,1,2}) for (int hz : {30,60,120}) {
+        ios::Slider slider;
+        slider.vertical=axis==2;
+        slider.showsFocusRing=false;
+        slider.rightToLeft=axis==1;
+        slider.frame=slider.vertical ? Rect{20,20,44,280} : Rect{20,20,280,44};
+        slider.minimumValueImage="min";
+        slider.maximumValueImage="max";
+        slider.setValue(.5f,false);
+        DrawList out;
+        auto move=[&](E::Type type,Vec2 point) {
+            assert(slider.input(pointer(type,point.x,point.y)));
+            for (int i=0;i<hz;++i) slider.tick(1.f/hz);
+            out.clear();
+            slider.draw({},out);
+        };
+        auto track=slider.trackRect();
+        auto mid=slider.thumbRect(.5f).center();
+        move(E::MouseDown,mid);
+        for (int end : {1,0}) {
+            auto tip=slider.thumbRect(float(end)).center();
+            move(E::MouseMove,tip);
+            assert(slider.value()==end && slider.trackRect()==track);
+            assert(out.texts.at(end).drawScale>1.20f && out.texts.at(1-end).drawScale==1);
+            assert(out.uiMainRects.size()==size_t(1+end));
+            if (end) {
+                auto fill=out.uiMainRects.at(1);
+                assert(fill.w==track.w && fill.h==track.h);
+            }
+            move(E::MouseMove,tip+(tip-mid)*.75f);
+            auto rail=out.uiMainRects.front();
+            assert(slider.value()==end && slider.trackRect()==track);
+            assert(slider.vertical ? rail.w<track.w && rail.h>track.h : rail.h<track.h && rail.w>track.w);
+            move(E::MouseMove,mid);
+            assert(out.texts.at(end).drawScale==1);
+        }
+        move(E::MouseMove,slider.thumbRect(0).center());
+        slider.tick(1.f/hz,true);
+        out.clear();
+        slider.draw({.reducedMotion=true},out);
+        assert(out.texts.at(0).drawScale==1);
+        slider.input(E::signal(E::Cancel));
+        for (int i=0;i<4*hz && slider.needsAnimation();++i) slider.tick(1.f/hz);
+        assert(!slider.needsAnimation() && slider.value()==.5f);
+    }
+}
+
+static void lensTravel() {
+    for (int hz : {30,60,120}) {
+        ios::Slider slider;
+        slider.frame={20,20,280,44};
+        slider.setValue(.5f,false);
+        slider.input(pointer(E::MouseDown,160,42));
+        for (int i=0;i<hz/2;++i) slider.tick(1.f/hz);
+        slider.input(pointer(E::MouseMove,-70,42));
+        for (int i=0;i<hz;++i) slider.tick(1.f/hz);
+        DrawList out;
+        slider.draw({},out);
+        assert(slider.value()==0 && out.glassOverlay.size()==1);
+        auto s=out.glassOverlay.front().shapes[0];
+        assert(s.cx<slider.thumbRect(0).center().x && s.cx>=slider.frame.x-1);
+        assert(out.uiMainRects.front().x<slider.trackRect().x);
+        assert(slider.trackRect().x==slider.frame.x);
+        assert(out.glassOverlay.front().lensContentScale==.96f);
+        assert(s.hy>17 && out.glassOverlay.front().blurMix==0);
+        slider.input(E::signal(E::FocusLost));
+        for (int i=0;i<hz*4 && slider.needsAnimation();++i) slider.tick(1.f/hz);
+        assert(slider.value()==.5f && !slider.needsAnimation());
+        out.clear(); slider.draw({},out);
+        assert(out.glassOverlay.empty());
+        assert(out.uiMainRects.front().x==slider.trackRect().x);
+    }
+    ios::Switch sw;
+    sw.frame={20,20,0,0};
+    sw.input(pointer(E::MouseDown,40,34));
+    sw.input(pointer(E::MouseMove,100,34));
+    for (int i=0;i<60;++i) sw.tick(1.f/60);
+    DrawList out;
+    sw.draw({},out);
+    auto lens=out.glassOverlay.at(0);
+    assert(lens.shapes[0].hx>29 && lens.shapes[0].hy>18);
+    assert(lens.shapes[0].cx+lens.shapes[0].hx>sw.bounds().right());
+    assert(std::abs(lens.refractionHeight-38*.102f)<.01f && lens.blurMix==0);
+    sw.input(E::signal(E::Cancel));
+    assert(!sw.isOn());
+    ios::SegmentedControl seg;
+    seg.labels={"A","B","C"};
+    seg.frame={0,0,300,36};
+    seg.input(pointer(E::MouseDown,50,18));
+    seg.input(pointer(E::MouseMove,119,18));
+    for (int i=0;i<60;i++) seg.tick(1.f/60);
+    out.clear();
+    seg.draw({},out);
+    assert(out.glassTopLens.size()==1 && std::abs(out.glassTopLens[0].shapes[0].cx-119)<.1f);
+    assert(out.glassTopLens.front().lensContentScale==.91f);
+    seg.input(E::signal(E::Cancel));
+    assert(seg.value()==0);
+}
+
 int main() {
     materials();
     retainedEffects();
     buttons();
     primaryMenu();
     values();
+    keyTravel();
+    switchTiming();
+    sliderLimits();
+    lensTravel();
     pages();
 }

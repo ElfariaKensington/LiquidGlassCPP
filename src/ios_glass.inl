@@ -22,6 +22,33 @@ inline Rect enclosing(Rect a, Rect b) {
     float x = std::min(a.x, b.x), y = std::min(a.y, b.y);
     return {x, y, std::max(a.right(), b.right()) - x, std::max(a.bottom(), b.bottom()) - y};
 }
+// Join the two painted capsules, including the return spring after the
+// pointer is up. Their layout rectangles and hit regions never move.
+inline bool mergeSearchGlass(GlassCmdGPU& base, const GlassShapeGPU& b, float scale=1.f) {
+    if (base.shapeCount!=1) return false;
+    const auto& a=base.shapes[0];
+    auto extent=[](const GlassShapeGPU& s) {
+        return Vec2{s.hx*s.scale*s.stretchX,s.hy*s.scale*s.stretchY};
+    };
+    auto u=extent(a), v=extent(b);
+    float radii=std::min(u.x,u.y)+std::min(v.x,v.y);
+    float dx=std::max(0.f,std::abs(a.cx-b.cx)-u.x-v.x+radii);
+    float dy=std::max(0.f,std::abs(a.cy-b.cy)-u.y-v.y+radii);
+    float gap=std::hypot(dx,dy)-radii;
+    // The cubic smooth minimum bridges a gap up to one third of k.
+    // Taper its remaining influence before restoring separate shadows.
+    float k=std::min(15.f*scale,5.f*(7.f*scale-gap));
+    if (k<=.001f) return false;
+    base.shapes[1]=b;
+    base.shapeCount=2;
+    base.mergeSmoothness=k;
+    return true;
+}
+inline bool mergeCancelGlass(GlassCmdGPU& field, const GlassShapeGPU& cancel, float scale=1.f) {
+    if (!mergeSearchGlass(field,cancel,scale)) return false;
+    field.toolbarSurface=GlassCmdGPU::searchCancel;
+    return true;
+}
 inline void combine(ControlState& to, ControlState from) {
     to.selected |= from.selected;
     to.focused |= from.focused;
@@ -147,6 +174,7 @@ public:
     void draw(const ElementContext& c, DrawList& out) const {
         auto copy=surface_;
         copy.frame=bounds();
+        copy.touchSizing=true;
         copy.effect=effect;
         material.apply(copy.effect);
         copy.effect.radius=shape.radius(frame);

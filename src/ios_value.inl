@@ -14,8 +14,12 @@ public:
         config.trackHeight = 28;
         config.knobWidth = 38;
         config.knobHeight = 24;
-        config.lensWidth = 54;
-        config.lensHeight = 36;
+        crystalTracking = true;
+        config.spring={.44f,.93f,1,1};
+        config.lensGlass.lensContentScale = .76f;
+        config.lensGlass.dispersion = .32f;
+        config.lensWidth = 59;
+        config.lensHeight = 38;
         hitTest = [](Rect r, Vec2 p) { return r.inset(0, std::min(0.f, (r.h-44)/2)).contains(p); };
     }
     bool isOn() const { return value(); }
@@ -45,8 +49,11 @@ public:
         config.trackHeight = 6;
         config.thumbWidth = 38;
         config.thumbHeight = 24;
-        config.lensWidth = 52;
-        config.lensHeight = 34;
+        crystalTracking = true;
+        config.spring={.095f,.64f,1,1};
+        config.lensGlass.lensContentScale = .96f;
+        config.lensWidth = 58;
+        config.lensHeight = 36;
         hitTest = [](Rect r, Vec2 p) {
             return r.inset(std::min(0.f,(r.w-44)/2), std::min(0.f,(r.h-44)/2)).contains(p);
         };
@@ -64,9 +71,12 @@ public:
         allowsEmptySelection = true;
         config.height = 36;
         config.useGlassThumb = true;
-        config.thumbGlass.variant = GlassVariant::ControlPill;
+        crystalTracking = true;
+        config.spring={.28f,.72f,1,1};
+        config.thumbGlass.variant = GlassVariant::LensKnob;
         config.thumbGlass.effectIsInteractive = true;
-        config.trackGlass.variant = GlassVariant::Regular;
+        config.thumbGlass.lensContentScale = .91f;
+        config.trackGlass.variant = GlassVariant::ControlPill;
         hitTest = [](Rect r, Vec2 p) { return r.inset(0, std::min(0.f, (r.h-44)/2)).contains(p); };
     }
 };
@@ -283,7 +293,10 @@ public:
         if (drawTrack) drawTrack(c,out,r,state());
         else if (backgroundStyle == BackgroundStyle::Prominent ||
                  (backgroundStyle == BackgroundStyle::Automatic && state_.pressed))
+        {
             glassEffect(c, out, r, Glass::regular().interactive(), {}, {}, state(), overlay, config.glass);
+            detail::paintContactLens(c,out,(overlay ? out.glassOverlay : out.glassMain).back(),lift());
+        }
         const auto theme = themeFor(c);
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         const int first = firstPage();

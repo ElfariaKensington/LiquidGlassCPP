@@ -297,9 +297,98 @@ static void menus() {
     assert(highlights==0 && !menu.needsAnimation());
 }
 
+static void crystalGlide() {
+    ios::TabBar bar;
+    bar.frame={20,640,362,63};
+    bar.setTabs({{"a","A","sf:heart"},{"b","B","sf:globe"},{"c","C","sf:circle"},
+                 {.id="d",.title="Find",.role=ios::Tab::Role::Search}});
+    int changes=0, searches=0;
+    bar.onChange=[&](auto){++changes;};
+    bar.onSearch=[&]{++searches;};
+    auto plan=bar.layout();
+    auto a=plan.find("a")->frame.center(), b=plan.find("b")->frame.center();
+    auto find=plan.find("d")->frame.center();
+    assert(bar.input(event(E::MouseDown,a)));
+    for (int i=0;i<40;i++) bar.tick(1.f/60);
+    assert(bar.input(event(E::MouseMove,(a+b)*.5f+Vec2{0,80})));
+    for (int i=0;i<50;i++) bar.tick(1.f/60);
+    DrawList dl;
+    bar.draw({},dl);
+    assert(dl.glassTopLens.size()==1 && bar.value()=="a" && changes==0);
+    assert(dl.glassTopLens.front().lensContentScale==.89f);
+    assert(dl.glassTopLens.front().lensAxisScale==1.f);
+    assert(dl.texts[0].x<a.x && bar.layout().find("a")->frame==plan.find("a")->frame);
+    auto body=dl.glassTopLens.front().shapes[0];
+    assert(std::abs(body.cx-(a.x+b.x)*.5f)<.1f && body.cy==a.y && body.hy>bar.frame.h/2);
+    assert(dl.glassTopLens.front().blurMix==0 && dl.glassTopLens.front().refractionAmount>8);
+#ifdef __APPLE__
+    assert(dl.textTints.size()>=2 && dl.texts[0].tint && dl.texts[2].tint);
+    DrawList both;
+    detail::appendCommands(both,dl);
+    detail::appendCommands(both,dl);
+    auto second=both.texts[dl.texts.size()].tint;
+    assert(second==dl.textTints.size()+dl.texts.front().tint);
+    assert(both.textTints[second-1].frame==dl.textTints.front().frame);
+#endif
+    bar.input(event(E::Cancel));
+    settle(bar);
+    dl.clear(); bar.draw({},dl);
+    assert(dl.glassTopLens.empty() && bar.value()=="a" && !changes);
+    bar.glassStyle.hdrMaxHeadroom=1.38f;
+    bar.input(event(E::MouseDown,find));
+    ElementContext hdr;
+    hdr.displayHeadroom=2.1f;
+    for(int i=0;i<9;++i) bar.tick(1.f/60);
+    dl.clear(); bar.draw(hdr,dl);
+    assert(dl.glassOverlay.size()==1 && dl.glassOverlay.front().shapeCount==2);
+    assert(dl.glassOverlay.front().mergeSmoothness>=14.f);
+    auto flash=dl.glassOverlay.front().contactExposure;
+    assert(flash>.31f && flash<.38f);
+    auto face=dl.glassOverlay.front().shapes[1];
+    assert(std::abs(2*face.hx*face.scale-79)<2);
+    auto checkSearch=[&](float opacity) {
+        for (int i=0;i<30;++i) bar.tick(1.f/60);
+        dl.clear(); bar.draw({},dl);
+        assert(dl.glassTopLens.empty());
+        auto& icon=dl.texts.back();
+        assert(icon.text=="sf:magnifyingglass");
+        assert(std::abs(icon.color.w-themeFor({}).textPrimary.w*opacity)<.001f);
+        assert(bar.value()=="a" && !changes && !searches);
+    };
+    checkSearch(.19f);
+    assert(dl.glassOverlay.front().contactExposure==0);
+    dl.clear(); bar.draw(hdr,dl);
+    float held=dl.glassOverlay.front().contactExposure;
+    assert(held>.18f && held<.25f && held<flash);
+    bar.input(event(E::MouseMove,find-Vec2{12,0}));
+    checkSearch(1.f);
+    bar.input(event(E::MouseMove,b));
+    checkSearch(1.f);
+    bar.input(event(E::MouseUp,b));
+    assert(!changes && !searches && bar.value()=="a");
+    for (int i=0;i<3;++i) bar.tick(1.f/60);
+    dl.clear(); bar.draw(hdr,dl);
+    assert(dl.glassOverlay.size()==1 && dl.glassOverlay.front().shapeCount==2);
+    assert(dl.glassOverlay.front().mergeSmoothness>=14.f);
+    settle(bar);
+    dl.clear(); bar.draw(hdr,dl);
+    assert(dl.glassOverlay.size()==2 && dl.glassOverlay.front().shapeCount==1);
+    bar.input(event(E::MouseDown,a));
+    bar.input(event(E::MouseMove,b));
+    bar.tick(.1f,true);
+    dl.clear(); bar.draw({.reducedMotion=true},dl);
+    assert(dl.glassTopLens.empty() && bar.value()=="a");
+    bar.input(event(E::MouseUp,b));
+    assert(changes==1 && bar.value()=="b");
+    settle(bar);
+    tap(bar,plan.find("d")->frame);
+    assert(searches==1 && changes==2);
+}
+
 int main() {
     policies();
     tabs();
+    crystalGlide();
     toolbars();
     spacesAndRoles();
     menus();

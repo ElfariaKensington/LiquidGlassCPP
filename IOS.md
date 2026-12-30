@@ -33,6 +33,16 @@ ctest --test-dir build -C Release --output-on-failure
 
 The capture command exercises taps, drag feedback, keyboard search, menus, alerts, anchored popovers, safe areas, compact layouts and tablet sidebars. It renders to PNG with the desktop backend. Use an actual iOS device or simulator to check UIKit event delivery, the software keyboard, system materials and VoiceOver. For multi-configuration generators the executable is usually under `Release`.
 
+### Glass Controls demo
+
+Build the `GlassControls` target with the same project and SDK as `GlassPhone`. Run `./build/GlassControls` on macOS, or use `./build/GlassControls --capture ./captures` for the portable interaction checks. Press and drag **Bold Text** through its midpoint and back. The thumb follows the drag while the track keeps its previous colour until the thumb nears an end. Drag from **Keypad** toward **Places** to inspect the moving ink and refraction. Releasing commits the selection. Escape cancels the gesture.
+
+`GlassStyleOverride::lensContentScale` sets the apparent size of content seen through a raised crystal lens. For example, `toggle.config.lensGlass.lensContentScale = .76f` shows a 28-point track at roughly 21 points inside the lens. A value of 1 keeps the interior at actual size. The bevel still bends the edges. The slider, segmented control and tab bar use gentler reductions. Tab symbols lift separately from the rail. The rail compresses across its height while the symbol centres keep their spacing along the bar. The **Search** button and its field controls use a single glass surface. Dragging outside the button and releasing cancels the action. Other touch buttons use an additional lens over the raised surface. On **Tint**, the endpoint symbol grows at each limit. Pulling past the limit stretches and thins the painted track without changing the value range or hit area. Rebuild the library and bundle the matching shaders together, since the GPU command layout includes the scale.
+
+In the compact demo, hold the magnifier, drag past its edge and release to cancel. Tap to collapse the tab strip and open the editable field. Slide along the field to move the highlight, or drag the close button away and let go to keep the query. The brightness pulse uses extended sRGB and respects the display’s available headroom. The PNG captures are SDR.
+
+The macOS demo uses the physical keyboard by default. Launch with `--preview-keyboard` to show clickable keys and three local place suggestions in the compact layout. The microphone, globe and list icons are illustrative. No audio is recorded. The iOS build uses the system keyboard. Reduce Motion skips the opening sequence.
+
 ## First control
 
 Register controls once, lay them out in logical points and invalidate any other parts affected by an action. This standalone application changes the button’s title and glass tint on each tap.

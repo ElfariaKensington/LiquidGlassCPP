@@ -211,7 +211,8 @@ class Button : public GlassButton {
         const float baseSize = (cfg.height() < 36 ? 13.f : cfg.height() < 52 ? 16.f : 17.f) *
                                std::max(.1f, cfg.fontScale);
         auto ink = cfg.baseForegroundColor.value_or(cfg.prominent ? Vec4::hex(0xffffff) : themeFor(c).textPrimary);
-        float alpha = !state.enabled || !c.windowActive ? .4f : state.pressed ? .78f : 1.f;
+        bool circle = std::abs(r.w-r.h)<1 && cfg.cornerStyle==ButtonConfiguration::CornerStyle::Capsule;
+        float alpha = !state.enabled || !c.windowActive ? .4f : state.pressed ? (circle ? touchSymbolOpacity() : .78f) : 1.f;
         ButtonConfiguration::TextAttributes title{baseSize, FontWeight::Semibold, ink};
         ButtonConfiguration::TextAttributes subtitle{baseSize * .78f, FontWeight::Regular, internal::opacity(ink,.78f)};
         if (cfg.titleTextAttributesTransformer) cfg.titleTextAttributesTransformer(title);
@@ -307,7 +308,7 @@ public:
     std::function<void(Configuration&, ControlState)> configurationUpdateHandler;
     Menu menu;
     float menuWidth = 248;
-    Button() { config.label.clear(); }
+    Button() { config.label.clear(); touchSizing = true; }
     explicit Button(Configuration cfg) : Button() { configuration = std::move(cfg); }
     Rect bounds() const {
         Rect r = frame;

@@ -101,17 +101,20 @@ endif()
 
 if((LG_IOS AND LG_BUILD_DEMO) OR LG_BUILD_IOS_EXAMPLE)
     add_executable(GlassPhone examples/ios/main.cpp)
-    target_link_libraries(GlassPhone PRIVATE LiquidGlass)
-    if(LG_IOS)
-        lg_ios_application(GlassPhone)
-    else()
-        if(MSVC)
-            target_compile_options(GlassPhone PRIVATE /utf-8)
+    add_executable(GlassControls examples/ios/controls.cpp)
+    foreach(target IN ITEMS GlassPhone GlassControls)
+        target_link_libraries(${target} PRIVATE LiquidGlass)
+        if(LG_IOS)
+            lg_ios_application(${target})
+        else()
+            if(MSVC)
+                target_compile_options(${target} PRIVATE /utf-8)
+            endif()
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:${target}>/")
         endif()
-        add_custom_command(TARGET GlassPhone POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:GlassPhone>/")
-    endif()
+    endforeach()
 endif()
 
 if(LG_BUILD_DEMO AND NOT LG_IOS)

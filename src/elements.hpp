@@ -462,6 +462,105 @@ inline void drawPopoverButton(const ElementContext& ctx, DrawList& out, const Th
                    state.pressed ? tc.borderedClicked : tc.borderedIdle, tc.textPrimary, clip, overlay, 6, cfg, state);
 }
 
+// Keep the desktop demo and the retained iOS controls on the same crystal
+// pass. The caller owns tracking, point sizes, and the per-control gel state.
+namespace detail {
+// All raised touch controls share the tab lens profile. The short side
+// sets the rim depth, so the same optics fit a circular key or a wide bar.
+inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float diameter) {
+    lens.refractionAmount = diameter*.148f*c.optRefract;
+    lens.refractionHeight = diameter*.102f;
+    lens.shadowOffsetY = diameter*.12f;
+    lens.shadowBlur = diameter*.24f;
+    lens.bleedAmount = 0;
+    lens.lensContentScale = .89f;
+    lens.lensAxisScale = 1;
+}
+
+inline void fadeBubble(GlassCmdGPU& lens,float lift) {
+    lens.refractionAmount *= lift;
+    lens.dispersion *= lift;
+    lens.rimHighlightAmount *= lift;
+    lens.shadowAlpha *= lift;
+}
+
+// Refract the completed control, including its symbol and any neighbouring
+// content inside the moving rim. Never move the original hit target.
+inline void paintContactLens(const ElementContext& c, DrawList& out,
+                             const GlassCmdGPU& surface, float lift) {
+    if (lift<=.02f || c.reducedMotion || !c.windowActive || surface.shapeCount!=1 ||
+        surface.transparency>=1 || surface.refractionHeight<0) return;
+    auto s=surface.shapes[0];
+    float d=2*std::min(s.hx,s.hy)*s.scale;
+    if (d<1) return;
+    Rect box{s.cx-s.hx,s.cy-s.hy,2*s.hx,2*s.hy};
+    auto lens=makeGlassCmd(c,box,s.radius,GlassVariant::LensKnob,{},surface.clipRect);
+    lens.shapes[0]=s;
+    configureBubble(lens,c,d);
+    // The lower material already casts a shadow.
+    lens.shadowAlpha=0;
+    lens.transparency=surface.transparency;
+    fadeBubble(lens,clampf(lift,0,1));
+    out.glassTopLens.push_back(lens);
+}
+
+inline void paintCrystalThumb(const ElementContext& c, DrawList& out, Rect r, float lift,
+                              float wobble, bool toggle, Vec4 clip = {}, bool overlay = false,
+                              Vec4 color = Vec4::hex(0xffffff), const GlassStyleOverride* style = nullptr,
+                              bool vertical = false) {
+    const float radius = std::min(r.w,r.h)*.5f;
+    if (lift > .02f) {
+        float wob = toggle ? clampf(wobble,-.14f,.22f) : clampf(wobble,-.16f,.24f);
+        float sx = lift > .08f ? 1 + wob*lift : 1;
+        float sy = 1/std::sqrt(std::max(.75f,sx));
+        if (vertical) std::swap(sx,sy);
+        auto variant = style ? style->variant.value_or(GlassVariant::LensKnob) : GlassVariant::LensKnob;
+        auto lens = makeGlassCmd(c,r,radius,variant,{},clip,0,0,0,1,sx,sy);
+        if (variant==GlassVariant::LensKnob && style && style->lensContentScale) {
+            configureBubble(lens,c,2*radius);
+            if (toggle) lens.lensAxisScale=0; // Contract the short switch rail on both axes.
+        } else if (toggle && variant == GlassVariant::LensKnob) {
+            lens.refractionAmount = 6*c.optRefract;
+            lens.refractionHeight = 4.8f;
+        }
+        if (style) applyGlassOverride(lens,*style,variant==GlassVariant::LensKnob && c.windowActive);
+        if (lens.lensContentScale > 0) lens.lensSoftness = 5.f*(1-lift);
+        fadeBubble(lens,lift);
+        (overlay && style ? out.glassTopLens : out.glassOverlay).push_back(lens);
+    }
+    if (lift < .96f) {
+        auto& dst = (overlay || lift > .02f) ? out.uiOverlayRects : out.uiMainRects;
+        color.w *= 1-lift;
+        auto edge = toggle ? Vec4{} : Vec4::rgba(0,0,0,.1f*color.w);
+        auto shadow = Vec4::rgba(0,0,0,(toggle?.12f:.16f)*color.w);
+        dst.push_back(makeRectCmd(c,r,radius,color,edge,toggle?0.f:.5f,shadow,
+                                  toggle?6.f:5.f,toggle?.5f:1.5f,clip));
+    }
+}
+
+// Sample the completed bar, including its labels and symbols. Height and
+// width are supplied by the host so the 36 pt and 64 pt bars share optics.
+inline Rect paintSelectionLens(const ElementContext& ctx, DrawList& out, Rect thumb, Vec2 size,
+                               float lt, float wobble, float alpha = 1,
+                               const GlassStyleOverride* style = nullptr) {
+    float lw = lerpf(thumb.w,size.x,lt), lh = lerpf(thumb.h,size.y,lt);
+    float vx = 1 + clampf(wobble,-.14f,.20f)*lt;
+    float vy = 1/std::sqrt(std::max(.75f,vx));
+    auto center = thumb.center();
+    Rect body{center.x-lw/2,center.y-lh/2,lw,lh};
+    if (lt > .02f && alpha > 0) {
+        auto lc = makeGlassCmd(ctx,body,lh/2,GlassVariant::LensKnob,{},{},0,0,0,1,vx,vy);
+        configureBubble(lc,ctx,lh);
+        if (!style || !style->lensContentScale) lc.lensAxisScale=lc.lensContentScale=0;
+        if (style) applyGlassOverride(lc,*style,ctx.windowActive);
+        fadeBubble(lc,lt);
+        lc.transparency = 1 - (1-lc.transparency)*alpha;
+        out.glassTopLens.push_back(lc);
+    }
+    return {center.x-lw*vx/2,center.y-lh*vy/2,lw*vx,lh*vy};
+}
+} // namespace detail
+
 // --- Crystal Lens Switch (uses canonical default LiquidGelWobble) ---
 inline void drawLensSwitch(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                            const Rect& sr, float animT, float lensT, Vec4 clip = {}) {
@@ -475,25 +574,7 @@ inline void drawLensSwitch(const ElementContext& ctx, DrawList& out, const Theme
     float knobH = lerpf(20.0f, 31.0f, lt);
     float kcx = lerpf(sr.x + 2.0f + 16.0f, sr.right() - 2.0f - 16.0f, t);
     Rect knobR = {kcx - knobW * 0.5f, sr.center().y - knobH * 0.5f, knobW, knobH};
-    if (lt > 0.02f) {
-        float wob = clampf(effWob, -0.14f, 0.22f);
-        float vx = (lt > 0.08f) ? (1.0f + wob * lt) : 1.0f;
-        float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
-        GlassCmdGPU lc = makeGlassCmd(ctx, knobR, knobH * 0.5f, GlassVariant::LensKnob, {}, clip,
-                                      0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount = 6.0f * ctx.optRefract * lt;
-        lc.refractionHeight = 4.8f;
-        lc.dispersion *= lt;
-        lc.rimHighlightAmount *= lt;
-        lc.shadowAlpha *= lt;
-        out.glassOverlay.push_back(lc);
-    }
-    if (lt < 0.96f) {
-        float wa = 1.0f - lt;
-        auto& dst = (lt > 0.02f) ? out.uiOverlayRects : out.uiMainRects;
-        dst.push_back(makeRectCmd(ctx, knobR, knobH * 0.5f, Vec4::rgba(1, 1, 1, wa),
-                                  {}, 0.0f, Vec4::rgba(0, 0, 0, 0.12f * wa), 6.0f, 0.5f, clip));
-    }
+    detail::paintCrystalThumb(ctx,out,knobR,lt,effWob,true,clip);
 }
 
 // Maps pointer X into [0, 1] matching drawLensSlider's flush-inset knob travel range.
@@ -543,25 +624,7 @@ inline void drawLensSlider(const ElementContext& ctx, DrawList& out, const Theme
     float effWob = defaultLiquidGelValue(ctx, lt > 0.08f);
     float lw = lerpf(28.0f, 44.0f, lt), lh = lerpf(18.0f, 28.0f, lt);
     Rect knobR = {kx - lw * 0.5f, tr.center().y - lh * 0.5f, lw, lh};
-    if (lt > 0.02f) {
-        float wob = clampf(effWob, -0.16f, 0.24f);
-        float vx = (lt > 0.08f) ? (1.0f + wob * lt) : 1.0f;
-        float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
-        GlassCmdGPU lc = makeGlassCmd(ctx, knobR, lh * 0.5f, GlassVariant::LensKnob, {}, clip,
-                                      0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount *= lt;
-        lc.dispersion *= lt;
-        lc.rimHighlightAmount *= lt;
-        lc.shadowAlpha *= lt;
-        out.glassOverlay.push_back(lc);
-    }
-    if (lt < 0.96f) {
-        float wa = 1.0f - lt;
-        auto& dst = (overlay || lt > 0.02f) ? out.uiOverlayRects : out.uiMainRects;
-        dst.push_back(makeRectCmd(ctx, knobR, lh * 0.5f, Vec4::rgba(1, 1, 1, wa),
-                                  Vec4::rgba(0, 0, 0, 0.10f * wa), 0.5f,
-                                  Vec4::rgba(0, 0, 0, 0.16f * wa), 5.0f, 1.5f, clip));
-    }
+    detail::paintCrystalThumb(ctx,out,knobR,lt,effWob,false,clip,overlay);
 }
 
 // --- Toolbar Segmented Liquid Glass Pill with Exact Calibrated macOS 27 LiftLayer Crystal Lens ---
@@ -589,27 +652,9 @@ inline void drawToolbarSegmented(const ElementContext& ctx, DrawList& out, const
         putTextCmd(ctx, out, labels[i], sr.center().x, sr.center().y, 13.0f,
                    sel ? FontWeight::Semibold : FontWeight::Medium, tc.textPrimary, 1, 2);
     }
-    if (lt > 0.02f) {
-        // Exact 2x Retina measured native macOS 27.3 LiftLayer: 45.0pt body, 0.148*h refract, 0.102*h bevel height
-        float targetW = std::max(72.0f, sw + 21.5f);
-        float lw = lerpf(sw, targetW, lt);
-        float lh = lerpf(r.h - 8.0f, 45.0f, lt);
-        float wob = clampf(defaultLiquidGelValue(ctx, lt > 0.08f), -0.14f, 0.20f);
-        float vx = 1.0f + wob * lt;
-        float vy = 1.0f / std::sqrt(std::max(0.75f, vx));
-        Rect lR = {thumbR.center().x - lw * 0.5f, r.center().y - lh * 0.5f, lw, lh};
-        GlassCmdGPU lc = makeGlassCmd(ctx, lR, lh * 0.5f, GlassVariant::LensKnob,
-                                      {}, {}, 0.0f, 0.0f, 0.0f, 1.0f, vx, vy);
-        lc.refractionAmount   = lh * 0.148f * ctx.optRefract * lt;
-        lc.refractionHeight   = lh * 0.102f;
-        lc.rimHighlightAmount *= lt;
-        lc.dispersion         *= lt;
-        lc.shadowAlpha        *= lt;
-        lc.shadowOffsetY      = lh * 0.12f;
-        lc.shadowBlur         = lh * 0.24f;
-        lc.bleedAmount        = 0.0f;
-        out.glassTopLens.push_back(lc);
-    }
+    if (lt > .02f)
+        detail::paintSelectionLens(ctx,out,thumbR,{std::max(72.f,sw+21.5f),45.f},lt,
+                                   defaultLiquidGelValue(ctx,lt > .08f));
 }
 
 // --- Glass & Native Segmented Controls ---

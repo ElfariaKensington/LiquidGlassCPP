@@ -488,17 +488,25 @@ inline void Toolbar::draw(const ElementContext& parent, DrawList& out, Renderer*
     auto foreground = foregroundColor.value_or(theme.textPrimary);
     bool rtl = direction == LayoutDirection::RightToLeft;
     auto activeSlot = !active.empty() && active[0]==':' ? plan.find(active.substr(1)) : nullptr;
+    SurfaceMotion motion;
     for (size_t i=0; i<plan.groups.size(); ++i) {
         auto& group = plan.groups[i];
-        if (!group.hidden) paintSurface(c,out,group.frame,activeSlot && activeSlot->group==i,{},group.tint);
+        if (group.hidden) continue;
+        bool responding = activeSlot && activeSlot->group==i;
+        auto pose = paintSurface(c,out,group.frame,responding,{},group.tint);
+        if (responding) motion = pose;
     }
     for (auto& slot : plan.slots) {
         auto& item = *find(slot.id);
-        auto r = slot.frame;
+        auto pose = activeSlot && activeSlot->group==slot.group ? motion : SurfaceMotion{};
+        auto r = pose.translated(slot.frame);
+        detail::ControlContent content(out);
         auto id = key(item.id);
         ControlState s{.selected=item.selected,.hovered=id==hovered_,.pressed=id==held_,
                        .focused=state_.focused && id==focusId_,.enabled=state_.enabled && item.isEnabled()};
-        paintContact(c,out,r.inset(3),id,s.selected,s);
+        const auto& group=plan.groups[slot.group];
+        bool single = !group.hidden && group.frame==slot.frame && material.style!=Glass::Style::Identity;
+        paintContact(c,out,r.inset(3),id,s.selected,s,!single);
         if (item.content) item.content(c,out,r,s);
         else {
             auto color = item.style == Style::Prominent ? Vec4::hex(0xffffff) :
@@ -511,16 +519,20 @@ inline void Toolbar::draw(const ElementContext& parent, DrawList& out, Renderer*
                                           FontWeight::Medium,color,1,2,internal::clip(r));
         }
         item.badge.draw(c,out,{rtl ? r.x+5 : r.right()-5,r.y+4},renderer);
+        pose.apply(content,out);
     }
     auto special = [&](Rect r, const std::string& id, const std::string& image, const std::string& label) {
         if (!internal::visible(r)) return;
-        paintSurface(c,out,r,active==id);
-        paintContact(c,out,r.inset(3),id,false,state_);
+        auto pose = paintSurface(c,out,r,active==id);
+        r = pose.translated(r);
+        detail::ControlContent content(out);
+        paintContact(c,out,r.inset(3),id,false,state_,material.style==Glass::Style::Identity);
         bool hasText = !label.empty() && !plan.vertical;
         float center = !hasText ? r.center().x : rtl ? r.right()-19 : r.x+19;
         putTextCmd(c,out,image,center,r.center().y,imageSize,FontWeight::Semibold,foreground,1,2,internal::clip(r));
         if (hasText) putTextCmd(c,out,internal::fit(renderer,label,r.w-40,fontSize,FontWeight::Medium),
             rtl ? r.right()-32 : r.x+32,r.center().y,fontSize,FontWeight::Medium,foreground,rtl?2:0,2,internal::clip(r));
+        pose.apply(content,out);
     };
     special(plan.more,more,"sf:ellipsis",{});
     special(plan.back,back,rtl ? "sf:chevron.right" : "sf:chevron.left",backButtonTitle);

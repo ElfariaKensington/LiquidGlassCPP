@@ -64,7 +64,58 @@ class TabBar : public internal::BarControl {
     bool sidebarAvailable_ = false, dragging_ = false;
     Animated<float> prominence_{1}, accessoryReveal_{1};
     Animated<Rect> selection_{Rect{}};
+    // Express travel in slots so a resize or an RTL layout never leaves
+    // an absolute screen coordinate in the spring.
+    Spring1D travel_{0,.21f,.76f}, lift_{0,.42f,.82f};
+    LiquidGelWobble gel_;
+    bool gliding_ = false, horizontal_ = true;
+    float grab_ = 0, pointer_ = 0;
     static constexpr float movement = 4;
+    float axis(Vec2 p) const { return horizontal_ ? p.x : p.y; }
+    float pitch(Rect box) const { return std::max(1.f,horizontal_ ? box.w : box.h); }
+    float location(const TabBarLayout& plan,Rect box) const {
+        return (axis(box.center())-axis(plan.track.center()))/pitch(box);
+    }
+    void beginGlide(const TabBarLayout& plan, Vec2 p) {
+        auto slot = plan.find(preview());
+        if (!slot || slot->prominent || !material.isInteractive || material.style==Glass::Style::Identity ||
+            !internal::visible(slot->frame)) return;
+        horizontal_ = plan.placement!=TabBarPlacement::Sidebar;
+        auto current = plan.find(value());
+        auto from = current && !current->prominent ? current : slot;
+        if (!gliding_) travel_.snap(location(plan,from->frame));
+        selection_.stop();
+        pointer_=axis(p);
+        grab_=pointer_-axis(slot->frame.center());
+        travel_.target=location(plan,slot->frame);
+        gel_.reset();
+        gel_.step(1.f/60,pointer_,true,true);
+        gliding_=true;
+    }
+    void glide(const TabBarLayout& plan,Vec2 p) {
+        auto origin=plan.find(held_.substr(1));
+        if (!gliding_ || !origin || origin->prominent) return;
+        pointer_=axis(p);
+        auto box=origin->frame;
+        float half=pitch(box)/2;
+        float center=axis(plan.track.center());
+        float limit=std::max(0.f,pitch(plan.track)/2-half);
+        float raw=pointer_-grab_-center;
+        float bounded=clampf(raw,-limit,limit);
+        float edge=GlassInteractionState::resisted((raw-bounded)*.35f,8.f);
+        travel_.target=(bounded+edge)/pitch(box);
+    }
+    void returnGlide() {
+        if (!gliding_) return;
+        auto plan=layout();
+        auto slot=plan.find(value());
+        if (slot && !slot->prominent && horizontal_==(plan.placement!=TabBarPlacement::Sidebar)) {
+            travel_.target=location(plan,slot->frame);
+        } else {
+            gliding_=false;
+            lift_.snap(0);
+        }
+    }
     static std::string key(const std::string& id) { return ":" + id; }
     static bool isTab(const std::string& id) { return !id.empty() && id[0] == ':'; }
     bool eligible(const Tab& t) const {
@@ -125,6 +176,7 @@ class TabBar : public internal::BarControl {
         cancelTracking();
         preview_.clear();
         dragging_ = false;
+        returnGlide();
     }
     void change(const std::string& id, bool animated) {
         if (id == selected_) return;
@@ -133,6 +185,11 @@ class TabBar : public internal::BarControl {
         selected_ = id;
         auto after = layout();
         auto to = slotFrame(after, selected_);
+        if (gliding_) {
+            returnGlide();
+            if (!animated) { gliding_=false; lift_.snap(0); }
+            if (gliding_) return;
+        }
         selection_.snap(from);
         selection_.animateTo(to, {.duration=.28f,.curve=Animation::spring(1.05f,.82f)},
                              !animated || reduced_ || !internal::visible(from) || !internal::visible(to));
@@ -195,6 +252,7 @@ public:
     std::function<void(std::string)> onChange, onReselect, onPreview;
     std::function<void()> onSearch;
     std::function<void(bool)> onSidebarAvailabilityChange;
+    GlassStyleOverride lensGlass{.lensContentScale=.89f};
     float height = 62, spacing = 8, minimumItemWidth = 54, sidebarRowHeight = 52;
     float labelSize = 10.5f, imageSize = 21;
     int maximumVisibleTabs = 5;
@@ -237,6 +295,8 @@ public:
         contextMenu.closeImmediately();
         reset();
         selection_.stop();
+        gliding_=false;
+        lift_.snap(0);
         tabs_ = std::move(tabs);
         focusId_.clear();
         if (!available(selected_)) {
@@ -392,10 +452,27 @@ public:
     void setHidden(bool hide) { if (hide) reset(); BarControl::setHidden(hide); }
     void setEnabled(bool value) { if (!value) reset(); BarControl::setEnabled(value); }
     bool needsAnimation() const {
-        return BarControl::needsAnimation() || selection_.running() || prominence_.running() || accessoryReveal_.running();
+        return (gliding_ && (travel_.moving() || lift_.moving() || lift_.target!=float(state_.pressed && !reduced_)
+                || (state_.pressed && (gel_.wobble.moving() || std::abs(gel_.dragVelX)>.01f)))) ||
+               BarControl::needsAnimation() || selection_.running() || prominence_.running() || accessoryReveal_.running();
     }
     void tick(float seconds, bool reducedMotion = false) {
         BarControl::tick(seconds,reducedMotion);
+        if (gliding_) {
+            if (reducedMotion) {
+                travel_.snap(travel_.target);
+                lift_.snap(0);
+                gel_.reset();
+            } else {
+                travel_.step(seconds);
+                lift_.target=state_.pressed;
+                lift_.response=state_.pressed ? .28f : .31f;
+                lift_.dampingRatio=.82f;
+                lift_.step(seconds);
+                gel_.step(seconds,pointer_,state_.pressed,state_.pressed);
+            }
+            if (!state_.pressed && !lift_.moving() && !travel_.moving()) gliding_=false;
+        }
         if (reducedMotion) {
             selection_.stop();
             prominence_.snap(1);
@@ -443,14 +520,34 @@ public:
         if (e.type == E::MouseDown) {
             if (id.empty() || (hitTest && !hitTest(bounds(),p))) return false;
             press(id,p);
-            if (isTab(id)) preview_ = id.substr(1);
+            if (isTab(id)) {
+                preview_ = id.substr(1);
+                if (auto slot=plan.find(preview_); slot && slot->prominent) {
+                    auto item=find(slot->id);
+                    touch_.searchContact=item && item->role==Tab::Role::Search;
+                    gliding_=false;
+                    lift_.snap(0);
+                    preview_.clear();
+                } else beginGlide(plan,p);
+            }
             return true;
         }
-        if (state_.pressed && isTab(held_) && tracksOutside && e.type != E::PointerLeave) {
+        // The circular button beside the rail captures its own gesture.
+        // Pulling it over a tab cannot transfer the press to that tab.
+        if (state_.pressed && !preview_.empty() && isTab(held_) && tracksOutside && e.type != E::PointerLeave) {
             bool side = plan.placement == TabBarPlacement::Sidebar;
             float d = side ? e.y-touch_.pressOrigin.y : e.x-touch_.pressOrigin.x;
             dragging_ |= std::abs(d) > movement;
-            if (dragging_ && !isTab(id)) {
+            if (dragging_ && gliding_) {
+                glide(plan,p);
+                // Detached Search has its own capture. A horizontal drag
+                // originating on the strip cannot accidentally open it.
+                auto r=plan.track;
+                auto u=axis(p)-grab_;
+                auto projected=side ? Vec2{r.center().x,clampf(u,r.y+.01f,r.bottom()-.01f)}
+                                    : Vec2{clampf(u,r.x+.01f,r.right()-.01f),r.center().y};
+                id=target(plan,projected);
+            } else if (dragging_ && !isTab(id)) {
                 Rect r = bounds();
                 id = target(plan,side ? Vec2{r.center().x,clampf(e.y,r.y,r.bottom())}
                                       : Vec2{clampf(e.x,r.x,r.right()),r.center().y});
@@ -462,6 +559,7 @@ public:
             release(id,p,bounds());
             preview_.clear();
             dragging_ = false;
+            returnGlide();
             if (commit) { focusId_ = id; invoke(id,plan); }
             return true;
         }
@@ -488,9 +586,19 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
     bool rtl = direction == LayoutDirection::RightToLeft;
     auto active = activeSurface();
     auto selected = plan.find(preview());
-    auto activeSlot = isTab(active) ? plan.find(active.substr(1)) : nullptr;
-    paintSurface(c,out,plan.track,(activeSlot && !activeSlot->prominent) || active == more,
-                 side ? GlassShape::rect(26) : GlassShape::capsule());
+    const bool glideActive=gliding_ && !c.reducedMotion && c.windowActive && horizontal_!=side;
+    const float lift=glideActive ? clampf(lift_.value,0,1) : 0;
+    Rect track=plan.track;
+    if (!side && internal::visible(track)) {
+        float grow=std::min(7.f,spacing*.85f)*lift;
+        track=track.inset(-grow,-lift);
+    }
+    // Spread only the painted items as the rail expands. Slot frames
+    // and capture coordinates stay unchanged for both layout directions.
+    float spread=track.w/std::max(1.f,plan.track.w);
+    auto trackIndex=out.glassOverlay.size();
+    paintSurface(c,out,track,false,side ? GlassShape::rect(26) : GlassShape::capsule());
+    SurfaceMotion detached;
     if (side) {
         auto paint=[&](const std::string& id,Rect box) {
             auto* item=sidebarPart(id);
@@ -523,29 +631,56 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
     }
     for (auto& slot : plan.slots) if (slot.prominent) {
         detail::PaintRange mark(out);
-        paintSurface(c,out,slot.frame,key(slot.id)==active);
+        auto tab=find(slot.id);
+        bool contactLens=!tab || tab->role!=Tab::Role::Search;
+        detached=paintSurface(c,out,slot.frame,key(slot.id)==active,{},{},contactLens);
         mark.apply(out,prominence_.value(),{});
-    }
-    if (selected) {
-        Rect bubble = selection_.running() && !state_.pressed && !c.reducedMotion ?
-                      selection_.value() : selected->frame;
-        float inset = std::min({5.f, bubble.w*.15f, bubble.h*.15f});
-        bubble = bubble.inset(inset);
-        if (internal::visible(bubble)) {
-            auto tint = selectionColor.value_or(toolbarInk(c,c.darkMode ? .16f : .085f));
-            float alpha = selected->opacity;
-            if (state_.pressed && isTab(held_)) {
-                auto lens = makeGlassCmd(c,bubble,std::min(bubble.w,bubble.h)/2,GlassVariant::LensKnob,
-                                          {},{},true,true);
-                lens.tintColor = internal::opacity(tint,.6f);
-                lens.fillColor = internal::opacity(tint,.6f);
-                lens.shadowAlpha = .1f;
-                lens.transparency = 1-alpha;
-                out.glassOverlay.push_back(lens);
-            } else {
-                out.uiOverlayRects.push_back(makeRectCmd(c,bubble,std::min(bubble.w,bubble.h)/2,
-                                              internal::opacity(tint,alpha)));
+        // Let the two surfaces meet without moving their hit targets.
+        if (!side && out.glassOverlay.size()==trackIndex+2 && prominence_.value()>=.999f &&
+            internal::visible(track) && !internal::visible(plan.accessory) && !internal::visible(exitingAccessory_)) {
+            auto& base=out.glassOverlay[trackIndex];
+            auto& button=out.glassOverlay.back();
+            if (base.shapeCount==1 && button.shapeCount==1) {
+                float contact=std::max(lift,button.pressAmount);
+                bool joined=false;
+                if (!contactLens && lift<=.001f) {
+                    const auto& face=button.shapes[0];
+                    if (!c.reducedMotion && (button.pressAmount>.001f || face.scale>1.025f ||
+                        std::abs(face.cx-slot.frame.center().x)>.1f))
+                        joined=internal::mergeSearchGlass(base,face);
+                } else if (contact>.001f) {
+                    base.shapes[1]=button.shapes[0];
+                    base.shapeCount=2;
+                    base.mergeSmoothness=15.f*contact;
+                    joined=true;
+                }
+                if (joined) {
+                    base.contactExposure=button.contactExposure;
+                    if (!contactLens && button.pressAmount>.001f) base.hdrPressShine=button.hdrPressShine;
+                    base.pointerX=button.pointerX;
+                    base.pointerY=button.pointerY;
+                    base.pressAmount=button.pressAmount;
+                    out.glassOverlay.pop_back();
+                }
             }
+        }
+    }
+    Rect mask{};
+    if (selected && !selected->prominent) {
+        Rect slot = selection_.running() && !state_.pressed && !c.reducedMotion ?
+                    selection_.value() : selected->frame;
+        if (glideActive) {
+            if (side) slot.y=plan.track.center().y+(travel_.value-.5f)*slot.h;
+            else slot.x=plan.track.center().x+(travel_.value-.5f)*slot.w;
+        }
+        float inset=std::min({5.f,slot.w*.15f,slot.h*.15f});
+        Rect mark=slot.inset(inset);
+        if (internal::visible(mark)) {
+            auto tint=selectionColor.value_or(toolbarInk(c,c.darkMode ? .14f : .06f));
+            if (lift<.99f) out.uiOverlayRects.push_back(makeRectCmd(c,mark,std::min(mark.w,mark.h)/2,
+                                            internal::opacity(tint,selected->opacity*(1-lift))));
+            float h=slot.h+10, w=slot.w+(side?2.f:22.f);
+            mask=detail::paintSelectionLens(c,out,mark,{w,h},lift,gel_.wobble.value*.5f,selected->opacity,&lensGlass);
         }
     }
     for (auto& slot : plan.slots) {
@@ -553,26 +688,41 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
         auto box = slot.frame;
         if (!tab || !internal::visible(box) || slot.opacity <= 0) continue;
         auto id = key(slot.id);
-        ControlState s{.selected=preview() == slot.id,.hovered=id==hovered_,.pressed=state_.pressed && preview()==slot.id,
+        ControlState s{.selected=preview() == slot.id,.hovered=id==hovered_,
+                       .pressed=state_.pressed && (slot.prominent ? held_==id : !preview_.empty() && preview()==slot.id),
                        .focused=state_.focused && focusId_==id,.enabled=state_.enabled && tab->enabled};
         detail::PaintRange mark(out);
-        if (!s.selected || (c.showButtonFocusRings && s.focused))
-            paintContact(c,out,box.inset(5),id,false,s);
+        if (slot.prominent) box=detached.translated(box);
+        else if (!side && lift>0) box.x+=(box.center().x-plan.track.center().x)*(spread-1);
+        if (c.showButtonFocusRings && s.focused)
+            paintContact(c,out,box.inset(5),id,false,s,false);
+        detail::ControlContent content(out);
         if (tab->content) tab->content(c,out,box,s);
         else {
             auto image = s.selected && !tab->selectedImage.empty() ? tab->selectedImage : tab->image;
             if (image.empty() && tab->role == Tab::Role::Search) image = "sf:magnifyingglass";
-            Vec4 ink = s.selected ? tab->tintColor.value_or(tintColor.value_or(theme.accentBlue))
-                                  : foregroundColor.value_or(theme.textPrimary);
+            auto tint=tab->tintColor.value_or(tintColor.value_or(theme.accentBlue));
+            auto normal=foregroundColor.value_or(theme.textPrimary);
+            bool follows=internal::visible(mask) && !slot.prominent && s.enabled;
+            Vec4 ink = s.selected ? tint : normal;
+            bool search=tab->role==Tab::Role::Search;
+            if (slot.prominent && s.pressed)
+                ink.w*=search ? touch_.contactInk(.19f) : touch_.symbolOpacity();
+#ifdef __APPLE__
+            if (follows) ink=normal;
+#endif
+            const auto firstText=out.texts.size();
             bool showTitle = image.empty() || (showsLabels && !slot.prominent &&
                 (side || (minimization.progress() < .6f && box.h >= 45)));
             float font = side ? 16 : labelSize;
             float iconSize = std::min({imageSize,box.w*.72f,box.h*.65f});
+            float iconScale=slot.prominent && !search && !c.reducedMotion && !reduced_
+                ? 1+.10f*touch_.effectivePress(active==id) : 1.f;
             float iconX = side ? (rtl ? box.right()-28 : box.x+28) : box.center().x;
             float iconY = box.center().y - (!side && showTitle ? font*.7f : 0);
             if (!image.empty()) putTextCmd(c,out,image,iconX,iconY,iconSize,
                                            s.selected ? FontWeight::Semibold : FontWeight::Medium,
-                                           ink,1,2,internal::clip(box));
+                                           ink,1,2,internal::clip(box),iconScale);
             if (showTitle) {
                 bool subtitle = side && !tab->subtitle.empty();
                 float textX = side ? (rtl ? box.right()-50 : box.x+50) : box.center().x;
@@ -584,9 +734,29 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 if (subtitle) putTextCmd(c,out,internal::fit(renderer,tab->subtitle,room,12,FontWeight::Regular),
                     textX,textY+17,12,FontWeight::Regular,theme.textSecondary,rtl ? 2 : 0,2,internal::clip(box));
             }
+            if (follows) {
+                float distance=std::abs(axis(box.center())-axis(mask.center()));
+                // The selected symbol lifts independently of the refracted rail.
+                // Taper the lift as the rim crosses neighbouring labels.
+                float emphasis=clampf((.78f-distance/pitch(box))/.4f,0,1);
+                emphasis=emphasis*emphasis*(3-2*emphasis);
+                float zoom=1+lift*(.045f+.14f*emphasis);
+                float cross=zoom*(1+.12f*lift*emphasis);
+                content.transform(out,box.center(),side ? Vec2{cross,zoom} : Vec2{zoom,cross});
+#ifdef __APPLE__
+                // Apply the same rounded, moving ink mask as desktop sidebar
+                // items before the upper crystal layer refracts the glyphs.
+                if (firstText<out.texts.size() && out.textTints.size()<UINT16_MAX) {
+                    out.textTints.push_back({mask,tint,std::min(mask.w,mask.h)/2});
+                    for (auto i=firstText;i<out.texts.size();++i)
+                        out.texts[i].tint=uint16_t(out.textTints.size());
+                }
+#endif
+            }
             tab->badge.draw(c,out,{side ? (rtl ? box.x+18 : box.right()-18) : iconX+iconSize*.64f,
                                     side ? box.center().y : iconY-iconSize*.41f},renderer);
         }
+        if (slot.prominent) detached.apply(content,out);
         mark.apply(out,slot.opacity*(s.enabled ? 1.f : .42f)*(slot.prominent ? prominence_.value() : 1.f),{});
     }
     if (internal::visible(plan.more)) {

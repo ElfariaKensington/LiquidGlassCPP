@@ -186,6 +186,27 @@ struct GlassInteractionState {
     bool hovered = false;
     bool pressed = false;
     bool ticked = false;
+    bool dragged = false;
+    bool searchContact = false;
+    float contactTime = 0;
+    float contactInk(float dim) const {
+        return captured && !dragged ? dim : 1.f;
+    }
+    void lightContact(GlassCmdGPU& cmd) const {
+        if (!searchContact || effectivePress(true)<=.001f || cmd.hdrPressShine<=0 || cmd.darkMode) return;
+        // A brief flash decays into a lower sustained exposure. The
+        // merged surface has a single rim and no secondary lens.
+        float t=clampf((contactTime-.19f)/.34f,0,1);
+        float peak=1.96f-.43f*t*t*(3-2*t);
+        float rise=clampf((contactTime-.012f)/.070f,0,1);
+        float exposure=1+(peak-1)*rise*rise*(3-2*rise)*effectivePress(true);
+        cmd.contactExposure=toolbarGlassCeiling(cmd,exposure)-1;
+        cmd.hdrPressShine=0;
+        cmd.hdrHoverShine=0;
+    }
+    float symbolOpacity() const {
+        return captured && !dragged ? 1.f-.78f*effectivePress(true) : 1.f;
+    }
     Vec2 pressOrigin{};
     Vec2 pointer{};
     std::optional<Vec2> shinePoint;
@@ -201,11 +222,15 @@ struct GlassInteractionState {
         shinePoint.reset();
     }
     void onPointerDown(Vec2 pt) {
+        dragged = false;
+        contactTime = 0;
+        searchContact=false;
         captured = hovered = pressed = true;
         pressOrigin = pointer = pt;
         shinePoint = pt;
     }
     void onPointerMove(Vec2 pt, bool inside, Rect bounds = {}) {
+        if (captured && std::hypot(pt.x-pressOrigin.x,pt.y-pressOrigin.y)>5.f) dragged=true;
         if (inside) {
             shinePoint = pt;
         } else if (hovered && bounds.w > 0 && bounds.h > 0 && bounds.contains(pointer)) {
@@ -260,6 +285,7 @@ struct GlassInteractionState {
               float pressScale = liquidPressScale, float hoverScale = 1.015f,
               DragStretchStyle style = DragStretchStyle::Liquid) {
         ticked = true;
+        if (searchContact && captured && dt>0) contactTime=std::min(.55f,contactTime+dt);
         bool effHover = enabled && hovered;
         bool effPress = enabled && captured;
         hoverSpring.target = effHover ? 1.0f : 0.0f;
@@ -292,7 +318,8 @@ struct GlassInteractionState {
              liftOnHover ? 1.015f : 1.f, style);
     }
     bool moving() const {
-        return hoverSpring.moving() || pressSpring.moving() || scaleSpring.moving() ||
+        return (searchContact && captured && contactTime<.55f) ||
+               hoverSpring.moving() || pressSpring.moving() || scaleSpring.moving() ||
                offsetSpring.x.moving() || offsetSpring.y.moving() ||
                stretchSpring.x.moving() || stretchSpring.y.moving();
     }
@@ -324,7 +351,7 @@ struct GlassInteractionState {
         Vec2 stretch{1,1};
         Vec2 contentScale() const { return stretch * scale; }
     };
-    Pose pose(Rect bounds, bool active, DragStretchStyle style) const {
+    Pose pose(Rect bounds, bool active, DragStretchStyle style, bool touch = false, bool contactLens = true, bool originalTouch = false) const {
         if (!active) return {};
         Pose p{effectiveOffset(true, true, style), effectiveScale(true, true, style),
                effectiveStretch(true, true, style)};
@@ -332,6 +359,34 @@ struct GlassInteractionState {
         // Limit growth in points as well as percent. A long field should
         // still stretch vertically without expanding across adjacent items.
         const float longest = std::max({1.f, bounds.w, bounds.h});
+        // The circular touch targets (dial pad, search and close) keep
+        // their content attached as they travel and squash in both axes.
+        if (touch && longest<=96 && std::abs(bounds.w-bounds.h)<2) {
+            if (originalTouch) {
+                float gain = longest>72 ? .69f : longest>55 ? 1.25f : 1.60f;
+                p.scale = 1 + (p.scale-1)*gain;
+                p.offset = p.offset * (longest>72 ? 1.7f : 1.35f);
+                return p;
+            }
+            if (searchContact && !contactLens && (captured || pressSpring.moving() || scaleSpring.moving())) {
+                // Both the magnifier and the smaller close control expand
+                // by sixteen points. Keep the whole glyph on the same ellipse.
+                p.scale=1+(p.scale-1)*80.f/longest;
+                p.offset=p.offset*(longest>55 ? 1.15f : 1.42f);
+                p.stretch=detail::directionalStretch(p.offset/11.f,.112f,.135f);
+                return p;
+            }
+            float gain = longest>72 ? .86f : longest>55 ? 1.25f : 1.60f;
+            p.scale = 1 + (p.scale-1)*gain;
+            p.offset = p.offset * (longest>72 ? 2.45f : !contactLens ? 1.35f : longest>55 ? 1.66f : 2.26f);
+            if (longest>72) {
+                // A large round key narrows across the pull while its face
+                // and label elongate together along the drag direction.
+                if (p.stretch.x<1) p.stretch.x=1-(1-p.stretch.x)*1.95f;
+                if (p.stretch.y<1) p.stretch.y=1-(1-p.stretch.y)*1.95f;
+            }
+            return p;
+        }
         p.scale = 1.f + (p.scale - 1.f) * std::min(1.f, 30.f / longest);
         auto limit = [](float factor, float extent) {
             return 1.f + (factor - 1.f) * (40.f / std::max(40.f, extent));
@@ -349,6 +404,7 @@ class InteractiveGlass {
     bool enabled_ = true;
 public:
     GlassEffect effect;
+    bool touchSizing = false;
     DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
     Rect frame{};
     std::function<bool(Rect, Vec2)> hitTest;
@@ -393,7 +449,7 @@ public:
         if (frame.w <= 0 || frame.h <= 0) return;
         const bool active = enabled_ && ctx.windowActive &&
             effect.style.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
-        const auto pose = motion_.pose(frame, active && !ctx.reducedMotion, dragStretchStyle);
+        const auto pose = motion_.pose(frame, active && !ctx.reducedMotion, dragStretchStyle,touchSizing);
         Rect r{frame.x + pose.offset.x, frame.y + pose.offset.y, frame.w, frame.h};
         detail::ControlContent content(out);
         auto& layer = effect.overlay ? out.glassOverlay : out.glassMain;
@@ -411,6 +467,8 @@ public:
         shape.scale = pose.scale;
         shape.stretchX = pose.stretch.x;
         shape.stretchY = pose.stretch.y;
+        if (touchSizing && active && dragStretchStyle==DragStretchStyle::Liquid)
+            detail::paintContactLens(ctx,out,cmd,cmd.pressAmount);
     }
 };
 
@@ -460,6 +518,9 @@ class GlassButton {
     bool overlay = false; // Draw into overlay glass/rects and tier-2 text when hosted in sheets/popovers.
     bool interactiveMotion = true; // Touch-down bounce + elastic drag pull/stretch.
     DragStretchStyle dragStretchStyle = DragStretchStyle::Liquid;
+    bool touchSizing = false;
+    bool originalTouch = false; // Original single-surface button motion.
+    bool contactLens = true; // Use a separate refracting surface above the label.
     bool nativeGlassCapsule = false; // Authentic macOS 27 .glass capsule (steady hover, crisp rim/shadow, press darken).
     bool emphasized = false; // Accent-tinted primary .glass capsule when nativeGlassCapsule is true.
     std::optional<Vec4> backgroundColor, borderColor;
@@ -518,6 +579,9 @@ class GlassButton {
     bool input(const InputEvent& e) { return routePress(e,[this] { return performClick(); }); }
 
   protected:
+    float touchSymbolOpacity() const { return contactLens ? .10f+.90f*interaction_.symbolOpacity() : interaction_.contactInk(.55f); }
+    bool isLifted() const { return captured_ || interaction_.pressSpring.value>.01f ||
+                                   interaction_.scaleSpring.value>1.025f; }
     bool needsPressAnimation(bool repeat) const {
         return interaction_.moving() || (repeat && state_.pressed && repeatInterval > 0);
     }
@@ -527,6 +591,7 @@ class GlassButton {
         interaction_.hovered = state_.hovered;
         interaction_.pressed = state_.pressed;
         interaction_.captured = captured_;
+        interaction_.searchContact=touchSizing && !contactLens;
         interaction_.stepControl(seconds, state_.enabled, reducedMotion, dragStretchStyle, !nativeGlassCapsule);
         if (!repeat || !state_.pressed || seconds <= 0 || repeatInterval <= 0) return;
         untilRepeat_ -= seconds;
@@ -603,7 +668,7 @@ class GlassButton {
             cfg.glass.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
         const bool liquid = dragStretchStyle == DragStretchStyle::Liquid;
         const bool motion = active && interactiveMotion && !ctx.reducedMotion;
-        const auto pose = interaction_.pose(r, motion, dragStretchStyle);
+        const auto pose = interaction_.pose(r, motion, dragStretchStyle, touchSizing, contactLens, originalTouch);
         const float scale = nativeGlassCapsule && !liquid
             ? (motion && captured_ ? .985f : 1.f) : pose.scale;
         const Vec2 stretch = pose.stretch;
@@ -671,6 +736,7 @@ class GlassButton {
                         (cfg.glass.tintColor && cfg.glass.tintColor->w > 0.001f);
                     applyGlassButtonMaterial(ctx, cmd, &cfg.glass, hasAccentTint);
                     interaction_.applyShinePoint(cmd);
+                    if (motion && !contactLens) interaction_.lightContact(cmd);
                     if (!nativeGlassCapsule) {
                         cmd.hoverAmount = interaction_.effectiveHover(active);
                         cmd.pressAmount = interaction_.effectivePress(active);
@@ -739,6 +805,8 @@ class GlassButton {
         if (liquid)
             content.transform(out, visualR.center(), pose.contentScale(), clip,
                               paintedGlass ? &glassLayer[firstGlass] : nullptr);
+        if (paintedGlass && touchSizing && contactLens && !originalTouch && liquid && motion)
+            detail::paintContactLens(ctx,out,glassLayer[firstGlass],interaction_.effectivePress(true));
     }
 };
 

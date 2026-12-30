@@ -161,6 +161,10 @@ protected:
     static constexpr const char* expand = "#expand";
     std::string activeSurface() const {
         if (state_.pressed) return held_;
+        // The release spring belongs to the original surface, even when
+        // the pointer has crossed another button during the drag.
+        if (!returning_.empty() && (touch_.pressSpring.moving() ||
+            touch_.offsetSpring.x.moving() || touch_.offsetSpring.y.moving())) return returning_;
         return hovered_.empty() ? returning_ : hovered_;
     }
     void cancelTracking() {
@@ -171,6 +175,7 @@ protected:
         touch_.reset();
     }
     void press(const std::string& id, Vec2 p) {
+        if (activeSurface() != id) touch_ = {};
         returning_.clear();
         touch_.onPointerDown(p);
         state_.pressed = state_.hovered = true;
@@ -200,11 +205,23 @@ protected:
         float w = std::min(viewport_.x, std::max(100.f,menuWidth));
         contextMenu.presentFrom(anchor,viewport_.x,viewport_.y,w,true,above);
     }
-    void paintSurface(const ElementContext& c, DrawList& out, Rect r, bool active,
-                      GlassShape shape = {}, std::optional<Vec4> tint = {}) const {
-        if (!visible(r) || material.style == Glass::Style::Identity) return;
+    // Only the rendered group moves. Layout, hit targets and menu anchors
+    // stay in resting coordinates for the entire gesture.
+    struct SurfaceMotion {
+        Vec2 center{};
+        GlassInteractionState::Pose pose{};
+        Rect translated(Rect r) const {
+            return {r.x+pose.offset.x,r.y+pose.offset.y,r.w,r.h};
+        }
+        void apply(const detail::ControlContent& content, DrawList& out) const {
+            content.transform(out,center,pose.contentScale());
+        }
+    };
+    SurfaceMotion paintSurface(const ElementContext& c, DrawList& out, Rect r, bool active,
+                              GlassShape shape = {}, std::optional<Vec4> tint = {}, bool contactLens = true) const {
+        if (!visible(r) || material.style == Glass::Style::Identity) return {};
         bool responds = active && material.isInteractive && state_.enabled && c.windowActive;
-        auto pose = touch_.pose(r,responds && !c.reducedMotion,dragStretchStyle);
+        auto pose = touch_.pose(r,responds && !c.reducedMotion,dragStretchStyle,true,contactLens);
         r.x += pose.offset.x;
         r.y += pose.offset.y;
         ControlState s{.hovered=responds && touch_.hovered, .pressed=responds && touch_.pressed,
@@ -213,7 +230,7 @@ protected:
         if (tint) style.tintColor = tint;
         else if (!style.tintColor) style.tintColor = glassStyle.tintColor;
         glassEffect(c,out,r,style,shape,{},s,true,glassStyle);
-        if (!responds) return;
+        if (!responds) return {};
         auto& surface = out.glassOverlay.back();
         touch_.applyShinePoint(surface);
         surface.hoverAmount = touch_.effectiveHover(true);
@@ -221,12 +238,16 @@ protected:
         surface.shapes[0].scale = pose.scale;
         surface.shapes[0].stretchX = pose.stretch.x;
         surface.shapes[0].stretchY = pose.stretch.y;
+        if (!contactLens && !reduced_ && !c.reducedMotion) touch_.lightContact(surface);
+        if (contactLens && !reduced_ && dragStretchStyle==DragStretchStyle::Liquid)
+            detail::paintContactLens(c,out,surface,surface.pressAmount);
+        return {r.center(),pose};
     }
     void paintContact(const ElementContext& c, DrawList& out, Rect rect, const std::string& id,
-                      bool selected, ControlState s) const {
+                      bool selected, ControlState s, bool highlight = true) const {
         if (!visible(rect) || !s.enabled) return;
-        bool held = state_.pressed && held_ == id;
-        bool hovered = hovered_ == id;
+        bool held = highlight && state_.pressed && held_ == id;
+        bool hovered = highlight && hovered_ == id && (!state_.pressed || held);
         bool focused = c.showButtonFocusRings && state_.focused && focusId_ == id;
         if (selected || held || hovered || focused) {
             Vec4 ink = selectionColor.value_or(toolbarInk(c,c.darkMode ? .16f : .08f));

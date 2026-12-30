@@ -65,6 +65,10 @@ struct GlassCmdGPU {
     uint menuSurface; float tabContact; uint toolbarSurface; float transparency;
     float hdrRestingExposure; float hdrRestingRimStrength; float hdrDisplayHeadroom; float hdrRestingSheenOpacity;
     float4 ambientRimTint;
+    float lensContentScale;
+    float lensAxisScale;
+    float lensSoftness;
+    float contactExposure;
 };
 
 struct UIRectCmdGPU {
@@ -173,7 +177,9 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
             bool isCapsule = (s.radius >= min(s.hx, s.hy) - 0.5);
             float r = isCapsule ? min(scaledHalf.x, scaledHalf.y)
                                 : min(s.radius * min(sx, sy), min(scaledHalf.x, scaledHalf.y));
-            if (cmd.toolbarSurface == 2u && isCapsule && r > 0.0 && scaledHalf.x > r) {
+            if (isCapsule && abs(s.hx-s.hy)<0.001 && abs(sx-sy)>0.0001) {
+                di = (length(local / float2(sx,sy)) - s.hx) * min(sx,sy);
+            } else if (cmd.toolbarSurface == 2u && isCapsule && r > 0.0 && scaledHalf.x > r) {
                 // Blend the horizontal lip into the rounded cap over half a radius.
                 float straight = scaledHalf.x - r;
                 float x = abs(local.x) - straight;
@@ -184,7 +190,14 @@ static inline float evalGlassGroupSDF(float2 pt, constant GlassCmdGPU& cmd) {
                 di = sdSquircleBox(local, scaledHalf, r);
             }
         }
-        d = (i == 0) ? di : smin(d, di, cmd.mergeSmoothness);
+        if (i == 0) d = di;
+        else if (cmd.toolbarSurface == 7u && cmd.mergeSmoothness > 0.001) {
+            // Search cancel: extend only the field towards the near
+            // side of the button. The button keeps its exact ellipse.
+            float reach = cmd.mergeSmoothness;
+            float t = clamp(1.0 - di / reach, 0.0, 1.0);
+            d = min(di, d - (reach / 3.0) * t * t * t);
+        } else d = smin(d, di, cmd.mergeSmoothness);
     }
     return d;
 }
@@ -613,7 +626,8 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         brightButton = smoothstep(0.78, 0.96, backdropLuma);
     }
     bool selectedTab = cmd.tabContact > 0.0;
-    float aa = (controlPill || popover || menu || selectedTab) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
+    bool cancelSurface = cmd.toolbarSurface == 7u;
+    float aa = (controlPill || popover || menu || selectedTab || cancelSurface) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
     // 1. Outside Elevation Shadow + EXACT 0.5pt (1-Retina-px) Outer Hairline + Focus Ring
     float4 outsideCol = float4(0.0);
@@ -728,12 +742,38 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float bevelSlope = s * s * sqrt(max(0.0, s));
         float2 refractPt = -n * bevelSlope * cmd.refractionAmount;
 
-        // Subtle convex interior magnification (Apple LiftLayer lifted text scale; clamped inside d > 5.5pt
-        // so underlying pill top/bottom edges at d=4.75pt stay aligned with adjacent Grid pill borders!)
         if (cmd.shapeCount == 1u) {
             float2 fromCenter = pt - float2(cmd.shapes[0].cx, cmd.shapes[0].cy);
-            float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
-            refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            if (cmd.lensContentScale > 0.0) {
+                // Inverse mapping along the rail must stay monotone. Ease
+                // compression out towards the tips without sampling past
+                // the lens and folding a second copy of the rail into view.
+                float2 extent = float2(cmd.shapes[0].hx * cmd.shapes[0].stretchX, cmd.shapes[0].hy * cmd.shapes[0].stretchY);
+                extent *= cmd.shapes[0].scale;
+                bool alongX = extent.x >= extent.y;
+                float axial = alongX ? fromCenter.x : fromCenter.y;
+                float z = clamp(axial / max(1.0, max(extent.x, extent.y)), -1.0, 1.0);
+                float longitudinal = cmd.lensAxisScale > 0.0 ? cmd.lensAxisScale : cmd.lensContentScale;
+                float k = min(0.48, 1.0 / longitudinal - 1.0);
+                float along = k * (1.0 - z*z);
+                float across = (1.0 / cmd.lensContentScale - 1.0) * smoothstep(0.0, H, distIn);
+                float2 warp = alongX ? float2(along, across) : float2(across, along);
+                // Spread refraction over the curved end, with no secondary
+                // reflection of the text in the last few pixels.
+                float cap = alongX ? abs(n.x) : abs(n.y);
+                // Round buttons bend around their entire perimeter. Blend
+                // continuously into the long-bar profile during a squash.
+                float roundness = smoothstep(0.58, 0.94, min(extent.x,extent.y) / max(1.0,max(extent.x,extent.y)));
+                cap += (1.0-cap)*roundness;
+                warp += (float2(across,across)-warp)*roundness;
+                float shoulder = max(0.0, 1.0 - distIn / (2.65*H));
+                float bend = shoulder * sqrt(shoulder) * cap * 0.79;
+                refractPt = fromCenter * warp * lensFade - n * bend * cmd.refractionAmount;
+                bevelSlope = bend;
+            } else {
+                float magMask = smoothstep(5.2 * sH, 10.5 * sH, distIn);
+                refractPt -= fromCenter * 0.042 * lensFade * magMask;
+            }
         }
         float2 baseUV = sourceUV + refractPt / viewport;
 
@@ -764,7 +804,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         // Reflects subtle pill hairlines (d~7.5pt -> d~5.0pt on curved L/R caps, creating native concentric double arc)
         // while strictly gating out high-contrast text edges so dragged glyphs never double-ghost!
         float echoBand = pow(abs(n.x), 1.4) * exp(-pow((distIn - 5.1 * sH) / (1.8 * sH), 2.0)) * lensFade;
-        if (echoBand > 0.01) {
+        if (cmd.lensContentScale <= 0.0 && echoBand > 0.01) {
             float2 echoUV = clamp(sourceUV - n * (2.5 * sH) / viewport, float2(0.0005), float2(0.9995));
             float2 eDisp = (-n * 0.42 * cmd.dispersion) / viewport;
             float3 echoCol = float3(
@@ -778,6 +818,20 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             glassCol = mix(glassCol, echoCol, echoBand * contrastGate * 0.55);
         }
 
+        // A brief soft transition between the opaque thumb and the
+        // clear lens. Use the same refracted coordinates on both sides.
+        if (cmd.lensSoftness > 0.05) {
+            float2 stepUV = cmd.lensSoftness / viewport;
+            float3 soft = glassCol * 4.0;
+            for (int j = -1; j <= 1; ++j) {
+                for (int i = -1; i <= 1; ++i) {
+                    if (i == 0 && j == 0) continue;
+                    float2 uv = clamp(baseUV + float2(float(i),float(j))*stepUV, float2(0.0,0.0), float2(1.0,1.0));
+                    soft += flattenPremul(sharpTex.sample(lensSamp, uv), vbg) * ((i == 0 || j == 0) ? 2.0 : 1.0);
+                }
+            }
+            glassCol = soft / 16.0;
+        }
         glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
@@ -853,6 +907,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
         float dispVis = clamp(cmd.dispersion / 0.85, 0.0, 1.6) * lensFade;
+        if (cmd.lensContentScale > 0.0) dispVis *= 0.20;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;
@@ -1014,7 +1069,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
         rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
     }
-    if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
+    if (dark && (selectedTab || (cmd.toolbarSurface != 0u && !cancelSurface))) {
         // Horizontal highlights taper off before the vertical cap.
         float lip = distIn / (toolbarButton ? 0.84 : 0.85);
         spec = cmd.rimHighlightAmount * (exp(-lip * lip) + 0.30 * exp(-distIn / 2.7))
@@ -1191,6 +1246,23 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
     }
 
+    // Keep the touch highlight inside the moving button even when its
+    // distance field is united with a longer, unlit search field or tab bar.
+    if (cmd.contactExposure > 0.0 && cmd.shapeCount > 0u) {
+        uint k = min(cmd.shapeCount,8u)-1u;
+        float2 centre = float2(cmd.shapes[k].cx,cmd.shapes[k].cy);
+        float2 radii = float2(cmd.shapes[k].hx*cmd.shapes[k].stretchX,cmd.shapes[k].hy*cmd.shapes[k].stretchY)*cmd.shapes[k].scale;
+        float inset = (1.0-length((pt-centre)/max(radii,float2(0.5,0.5)))) * min(radii.x,radii.y);
+        float weight = cancelSurface ? smoothstep(-aa,aa,inset) : smoothstep(-1.0,2.1,inset);
+        glassCol += (float3(1.0,1.0,1.0)-glassCol) * (0.25*weight*min(1.0,cmd.contactExposure*4.0));
+        glassCol += float3(1.0,1.0,1.0) * (weight*cmd.contactExposure);
+    } else if (cmd.contactExposure < 0.0 && cmd.shapeCount > 0u) {
+        float dx = (pt.x - cmd.pointerX) / 63.0;
+        float inside = cmd.shapes[0].hx*cmd.shapes[0].scale - abs(pt.x - cmd.shapes[0].cx);
+        float mask = smoothstep(0.0,5.0,inside);
+        float light = (0.50 + 0.50*exp(-dx*dx)) * (-cmd.contactExposure);
+        glassCol += float3(1.0,1.0,1.0) * (mask*light);
+    }
     if (glassBgA < 0.995 && !isDetachedPopup) {
         float transmitK = clamp(max(0.0, cmd.faceWhite - cmd.faceBlack)
                                 * (1.0 - clamp(cmd.fillColor.a, 0.0, 1.0))

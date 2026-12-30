@@ -8,10 +8,13 @@ enum class SearchBarPlacement { Automatic, Integrated, Stacked, IntegratedCenter
 class SearchBar : public SearchField {
     enum class Part { None, Field, Search, Cancel, Bookmark, Results, Scopes };
     Part captured_ = Part::None;
+    Spring1D fieldLift_{0,.20f,.82f};
+    float fieldTime_=0, contactX_=0;
     Button search_, cancel_, bookmark_, results_;
     bool scrolled_ = false;
     static void configure(Button& button, const char* symbol) {
         button.overlay = true;
+        button.contactLens = false;
         button.configuration.image = symbol;
         button.configuration.symbolSize = 18;
         button.configuration.symbolWeight = FontWeight::Medium;
@@ -52,6 +55,8 @@ class SearchBar : public SearchField {
     }
     void stopTracking() {
         captured_ = Part::None;
+        fieldLift_.snap(0);
+        fieldTime_=0;
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_}) b->blur();
         scopes.blur();
     }
@@ -81,6 +86,7 @@ public:
         config.glass.effectIsInteractive = true;
         configure(search_,"sf:magnifyingglass");
         configure(cancel_,"sf:xmark");
+        cancel_.configuration.background.hdrMaxHeadroom=1.38f;
         configure(bookmark_,"sf:bookmark");
         configure(results_,"sf:list.bullet");
         scopes.overlay = true;
@@ -195,7 +201,11 @@ public:
             return false;
         }
         if (part==Part::Scopes) return scopes.input(e);
-        if (part==Part::Field) return SearchField::input(e,seconds);
+        if (part==Part::Field) {
+            if (e.type==E::MouseDown) fieldTime_=0;
+            if (e.type!=E::PointerLeave) contactX_=e.x;
+            return SearchField::input(e,seconds);
+        }
         auto* b=button(part);
         if (!b) return false;
         b->input(e);
@@ -212,21 +222,81 @@ public:
     }
     void tick(float seconds,bool reducedMotion = false) {
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_}) b->tick(seconds,reducedMotion);
+        if (seconds>0) {
+            bool held=captured_==Part::Field && config.glass.effectIsInteractive.value_or(true);
+            fieldLift_.target=held && !reducedMotion;
+            fieldLift_.response=held ? .17f : .32f;
+            if (reducedMotion) fieldLift_.snap(0);
+            else fieldLift_.step(seconds);
+            if(held) fieldTime_=std::min(.55f,fieldTime_+seconds);
+        }
         scopes.tick(seconds,reducedMotion);
         SearchField::tick(seconds);
     }
     bool needsAnimation() const {
-        return search_.needsAnimation() || cancel_.needsAnimation() || bookmark_.needsAnimation() ||
+        return fieldLift_.moving() || (fieldLift_.target>0 && fieldTime_<.55f) ||
+               search_.needsAnimation() || cancel_.needsAnimation() || bookmark_.needsAnimation() ||
                results_.needsAnimation() || scopes.needsAnimation() || searchPending();
     }
     void draw(const ElementContext& c, DrawList& out, Renderer& renderer) {
         arrange();
         auto l = layout();
+        auto& surfaces=overlay ? out.glassOverlay : out.glassMain;
+        auto first=surfaces.size();
         if (internal::visible(l.field)) SearchField::draw(c,out,renderer);
+        bool single=surfaces.size()==first+1 && surfaces[first].shapeCount==1;
+        float lift=clampf(fieldLift_.value,0,1);
+        if(single && (lift>0 || captured_==Part::Field) && config.glass.effectIsInteractive.value_or(true)) {
+            auto& field=surfaces[first];
+            if (c.reducedMotion || !c.windowActive) lift=0;
+            field.shapes[0].scale=1+.044f*lift;
+            if(lift>0 && field.hdrPressShine>0 && !c.darkMode){
+                // The long surface collects a narrow highlight at the finger.
+                // Keep the text editor, caret and selection in layout space.
+                float flash=clampf((.54f-fieldTime_)/.22f,0,1);
+                field.pointerX=clampf(contactX_,l.field.x,l.field.right());
+                field.pointerY=l.field.center().y;
+                field.contactExposure=1-toolbarGlassCeiling(field,1+(.22f+.10f*flash)*lift);
+                field.hdrPressShine=0;
+            }
+        }
         if (internal::visible(l.prompt)) putTextCmd(c,out,internal::fit(&renderer,prompt,l.prompt.w,13,FontWeight::Regular),
             l.prompt.center().x,l.prompt.center().y,13,FontWeight::Regular,themeFor(c).textSecondary,1,overlay?2:1);
+        auto firstIcon=out.texts.size();
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_})
             if (internal::visible(b->frame)) b->draw(c,out,&renderer);
+        if (single && internal::visible(l.cancel) && surfaces.size()==first+2 &&
+            !internal::visible(l.bookmark) && !internal::visible(l.results) && !c.reducedMotion) {
+            auto& field=surfaces[first];
+            auto& button=surfaces.back();
+            // The close symbol grows with the press, never the idle layout.
+            if(button.pressAmount>0 && firstIcon<out.texts.size()) {
+                auto& icon=out.texts[firstIcon];
+                float zoom=1+button.pressAmount/6.f;
+                // Rasterize the symbol at its displayed size. Only an
+                // anisotropic pull needs a residual texture transform.
+                float sx=icon.drawScale*zoom;
+                float sy=icon.drawScaleY>0 ? icon.drawScaleY*zoom : sx;
+                float size=std::round(icon.sizePt*std::max(sx,sy));
+                if (size>0) {
+                    icon.drawScale=sx/std::max(sx,sy);
+                    icon.drawScaleY=sy/std::max(sx,sy);
+                    icon.sizePt=size;
+                    icon.snapToPixels=true;
+                }
+            }
+            const auto& face=button.shapes[0];
+            bool moving=lift>.001f || button.pressAmount>.001f || face.scale>1.025f ||
+                        std::abs(face.cx-l.cancel.center().x)>.1f;
+            if (button.shapeCount==1 && moving && internal::mergeCancelGlass(field,face)) {
+                if(button.pressAmount>lift) {
+                    field.contactExposure=button.contactExposure;
+                    field.hdrRestingSheenOpacity=0;
+                    field.hdrRestingRimStrength=0;
+                }
+                surfaces.pop_back();
+            }
+        }
         if (internal::visible(l.scopes)) scopes.draw(c,out);
     }
 };
