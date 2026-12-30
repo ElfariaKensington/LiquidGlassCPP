@@ -64,7 +64,7 @@ struct GlassStyleOverride {
 };
 
 inline void applyGlassOverride(GlassCmdGPU& cmd, const GlassStyleOverride& ov, bool isLens = false) {
-    if (ov.lensContentScale) cmd.lensContentScale = clampf(*ov.lensContentScale, .5f, 2.f);
+    if (isLens && ov.lensContentScale) cmd.lensContentScale = clampf(*ov.lensContentScale, .5f, 2.f);
     if (ov.opacity) cmd.transparency = 1.f - clampf(*ov.opacity, 0, 1);
     if (ov.hoverRimBias) cmd.hoverRimBias = std::clamp(*ov.hoverRimBias, 0.f, 1.f);
     if (ov.effectIsInteractive == false) {

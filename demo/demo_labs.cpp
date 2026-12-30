@@ -537,6 +537,7 @@ void LiquidGlassDemoApp::drawControlsScene(const lg::ElementContext& ctx, lg::Dr
         if (i == 0) { bgCmd.rimHighlightAmount = 0.76f; bgCmd.dispersion = 0.85f; bgCmd.fillColor = lg::Vec4::rgba(0.04f, 0.06f, 0.14f, 0.22f); }
         if (i == 1 && !darkMode_) { bgCmd.fillColor = lg::Vec4::rgba(1, 1, 1, 0.46f); }
         out.glassOverlay.push_back(bgCmd);
+        lg::detail::paintContactLens(ctx, out, bgCmd, bgCmd.pressAmount);
         lg::Vec4 tCol = bspecs[i].whiteText ? lg::Vec4::rgba(1, 1, 1, 0.99f) : tc.textPrimary;
         float tw = renderer.measureTextWidth(bspecs[i].lbl, 12.5f, lg::FontWeight::Semibold);
         float gapIc = 6.0f, icW = 14.0f;

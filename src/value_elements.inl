@@ -147,10 +147,8 @@ template<class D, class T, class Config> class ValueControl {
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
                                     c.showButtonFocusRings && state_.focused, 1, sx, sy);
             applyGlassOverride(cmd, style, variant == GlassVariant::LensKnob && c.windowActive);
-            cmd.refractionAmount *= t;
-            cmd.dispersion *= t;
-            cmd.rimHighlightAmount *= t;
-            cmd.shadowAlpha *= t;
+            if (cmd.lensContentScale > 0) cmd.lensSoftness = 5.f * (1-t);
+            detail::fadeBubble(cmd, t);
             out.glassOverlay.push_back(cmd);
         }
         if (t < .96f) {

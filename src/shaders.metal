@@ -832,6 +832,9 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             }
             glassCol = soft / 16.0;
         }
+        // Refract the underlying HDR highlight without clipping it during SDR rim shading.
+        float3 highlight = max(glassCol - 1.0, float3(0.0,0.0,0.0));
+        glassCol -= highlight;
         glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
@@ -930,7 +933,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
         }
 
-        glassCol = clamp(glassCol, 0.0, 1.0);
+        glassCol = clamp(glassCol, 0.0, 1.0) + highlight;
         float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
         if (lensBgA < 0.995 && !isDetachedPopup) {
             float lensTransmitK = 1.0 - clamp(cmd.fillColor.a * lensFade, 0.0, 1.0);

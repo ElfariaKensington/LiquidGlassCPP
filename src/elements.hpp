@@ -228,6 +228,24 @@ inline void placeGlassShine(GlassCmdGPU& cmd, Vec2 p) {
     cmd.pointerX = p.x;
     cmd.pointerY = p.y;
 }
+
+// The short side of every lifted bubble sets the depth of the refracting rim.
+inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float diameter) {
+    lens.refractionAmount = diameter*.148f*c.optRefract;
+    lens.refractionHeight = diameter*.102f;
+    lens.shadowOffsetY = diameter*.12f;
+    lens.shadowBlur = diameter*.24f;
+    lens.bleedAmount = 0;
+    lens.lensContentScale = .89f;
+    lens.lensAxisScale = 1;
+}
+
+inline void fadeBubble(GlassCmdGPU& lens,float lift) {
+    lens.refractionAmount *= lift;
+    lens.dispersion *= lift;
+    lens.rimHighlightAmount *= lift;
+    lens.shadowAlpha *= lift;
+}
 } // namespace detail
 
 inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float radius,
@@ -312,12 +330,34 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
             cmd.hdrRestingRimStrength = shine.rim;
         }
     }
+    if (isLens) detail::configureBubble(cmd, ctx, 2 * maxR * scale);
     if (ctx.custom) {
         applyGlassOverride(cmd, ctx.custom->globalGlass, isLens);
     }
     if (cmd.hoverAmount > 0 || cmd.pressAmount > 0) detail::placeGlassShine(cmd, ctx.mouse);
     return cmd;
 }
+
+namespace detail {
+// Refract the completed control, including its symbol and any neighbouring
+// content inside the moving rim. Never move the original hit target.
+inline void paintContactLens(const ElementContext& c, DrawList& out,
+                             const GlassCmdGPU& surface, float lift) {
+    if (lift<=.02f || c.reducedMotion || !c.windowActive || surface.shapeCount!=1 ||
+        surface.transparency>=1 || surface.refractionHeight<0 || surface.lensContentScale>0) return;
+    auto s=surface.shapes[0];
+    float d=2*std::min(s.hx,s.hy)*s.scale;
+    if (d<1) return;
+    Rect box{s.cx-s.hx,s.cy-s.hy,2*s.hx,2*s.hy};
+    auto lens=makeGlassCmd(c,box,s.radius,GlassVariant::LensKnob,{},surface.clipRect,0,0,0,s.scale);
+    lens.shapes[0]=s;
+    // The lower material already casts a shadow.
+    lens.shadowAlpha=0;
+    lens.transparency=surface.transparency;
+    fadeBubble(lens,clampf(lift,0,1));
+    out.glassTopLens.push_back(lens);
+}
+} // namespace detail
 
 // Uniform SDR-at-rest white tint shared by all glass buttons across the app.
 inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
@@ -403,6 +443,7 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
     if (!btnLayer.empty()) {
         const bool tinted = (variant == GlassVariant::Tinted) || (tint.w > 0.001f);
         applyGlassButtonMaterial(ctx, btnLayer.back(), nullptr, tinted);
+        detail::paintContactLens(ctx, out, btnLayer.back(), btnLayer.back().pressAmount);
     }
     int tier = overlay ? 2 : 1;
     if (!sfIcon.empty()) {
@@ -496,45 +537,6 @@ inline void drawPopoverButton(const ElementContext& ctx, DrawList& out, const Th
 // Keep the desktop demo and the retained iOS controls on the same crystal
 // pass. The caller owns tracking, point sizes, and the per-control gel state.
 namespace detail {
-// All raised touch controls share the tab lens profile. The short side
-// sets the rim depth, so the same optics fit a circular key or a wide bar.
-inline void configureBubble(GlassCmdGPU& lens, const ElementContext& c, float diameter) {
-    lens.refractionAmount = diameter*.148f*c.optRefract;
-    lens.refractionHeight = diameter*.102f;
-    lens.shadowOffsetY = diameter*.12f;
-    lens.shadowBlur = diameter*.24f;
-    lens.bleedAmount = 0;
-    lens.lensContentScale = .89f;
-    lens.lensAxisScale = 1;
-}
-
-inline void fadeBubble(GlassCmdGPU& lens,float lift) {
-    lens.refractionAmount *= lift;
-    lens.dispersion *= lift;
-    lens.rimHighlightAmount *= lift;
-    lens.shadowAlpha *= lift;
-}
-
-// Refract the completed control, including its symbol and any neighbouring
-// content inside the moving rim. Never move the original hit target.
-inline void paintContactLens(const ElementContext& c, DrawList& out,
-                             const GlassCmdGPU& surface, float lift) {
-    if (lift<=.02f || c.reducedMotion || !c.windowActive || surface.shapeCount!=1 ||
-        surface.transparency>=1 || surface.refractionHeight<0) return;
-    auto s=surface.shapes[0];
-    float d=2*std::min(s.hx,s.hy)*s.scale;
-    if (d<1) return;
-    Rect box{s.cx-s.hx,s.cy-s.hy,2*s.hx,2*s.hy};
-    auto lens=makeGlassCmd(c,box,s.radius,GlassVariant::LensKnob,{},surface.clipRect);
-    lens.shapes[0]=s;
-    configureBubble(lens,c,d);
-    // The lower material already casts a shadow.
-    lens.shadowAlpha=0;
-    lens.transparency=surface.transparency;
-    fadeBubble(lens,clampf(lift,0,1));
-    out.glassTopLens.push_back(lens);
-}
-
 inline void paintCrystalThumb(const ElementContext& c, DrawList& out, Rect r, float lift,
                               float wobble, bool toggle, Vec4 clip = {}, bool overlay = false,
                               Vec4 color = Vec4::hex(0xffffff), const GlassStyleOverride* style = nullptr,
@@ -547,13 +549,6 @@ inline void paintCrystalThumb(const ElementContext& c, DrawList& out, Rect r, fl
         if (vertical) std::swap(sx,sy);
         auto variant = style ? style->variant.value_or(GlassVariant::LensKnob) : GlassVariant::LensKnob;
         auto lens = makeGlassCmd(c,r,radius,variant,{},clip,0,0,0,1,sx,sy);
-        if (variant==GlassVariant::LensKnob && style && style->lensContentScale) {
-            configureBubble(lens,c,2*radius);
-            if (toggle) lens.lensAxisScale=0; // Contract the short switch rail on both axes.
-        } else if (toggle && variant == GlassVariant::LensKnob) {
-            lens.refractionAmount = 6*c.optRefract;
-            lens.refractionHeight = 4.8f;
-        }
         if (style) applyGlassOverride(lens,*style,variant==GlassVariant::LensKnob && c.windowActive);
         if (lens.lensContentScale > 0) lens.lensSoftness = 5.f*(1-lift);
         fadeBubble(lens,lift);
@@ -581,8 +576,6 @@ inline Rect paintSelectionLens(const ElementContext& ctx, DrawList& out, Rect th
     Rect body{center.x-lw/2,center.y-lh/2,lw,lh};
     if (lt > .02f && alpha > 0) {
         auto lc = makeGlassCmd(ctx,body,lh/2,GlassVariant::LensKnob,{},{},0,0,0,1,vx,vy);
-        configureBubble(lc,ctx,lh);
-        if (!style || !style->lensContentScale) lc.lensAxisScale=lc.lensContentScale=0;
         if (style) applyGlassOverride(lc,*style,ctx.windowActive);
         fadeBubble(lc,lt);
         lc.transparency = 1 - (1-lc.transparency)*alpha;
@@ -1922,6 +1915,7 @@ inline Rect drawSidebarToggleButton(const ElementContext& ctx, DrawList& out, co
     const bool tintedToggle = (variant == GlassVariant::Tinted) || (tb.glass.tintColor && tb.glass.tintColor->w > 0.001f);
     applyGlassButtonMaterial(ctx, g, &tb.glass, tintedToggle);
     out.glassOverlay.push_back(g);
+    detail::paintContactLens(ctx, out, g, g.pressAmount);
 
     if (tb.customRender) {
         SidebarCustomContext sc{out, r, {}, 2, ctx.darkMode, floatingT > 0.5f, false, inBtn, effPress > 0.5f};

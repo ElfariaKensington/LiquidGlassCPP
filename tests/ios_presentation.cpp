@@ -207,11 +207,15 @@ static void searchGlass() {
         assert(pressed.size()==1 && pressed[0].shapeCount==2 && pressed[0].mergeSmoothness>=14);
         assert(pressed[0].toolbarSurface==GlassCmdGPU::searchCancel);
         assert(dl.texts.back().text=="sf:xmark" && dl.texts.back().drawScale==1.f);
-        assert(dl.glassTopLens.empty() && bar.layout().cancel==layout.cancel);
+        assert(dl.glassTopLens.size()==1 && bar.layout().cancel==layout.cancel);
+        assert(dl.glassTopLens.front().lensContentScale==.89f);
         bar.input(pointer(E::MouseMove,x+Vec2{rtl ? 100.f : -100.f,0}));
         const auto& merged=draw(40).front();
         const auto& face=merged.shapes[1];
         assert(merged.shapeCount==2 && merged.contactExposure>0);
+        const auto& lens=dl.glassTopLens.at(0);
+        assert(dl.glassTopLens.size()==1 && lens.shapeCount==1);
+        assert(lens.shapes[0].cx==face.cx && lens.shapes[0].stretchX==face.stretchX);
         float edge=face.cx+(rtl ? 1 : -1)*face.hx*face.scale*face.stretchX;
         assert(std::abs(merged.pointerX-edge)<.01f && std::abs(merged.pointerY-face.cy)<.01f);
         Vec2 away=x+Vec2{rtl ? -80.f : 80.f,0};
@@ -230,10 +234,11 @@ static void searchGlass() {
             bar.input(pointer(E::MouseMove,drag));
             const auto& field=draw(10).front();
             const auto& shape=field.shapes[0];
+            assert(dl.glassTopLens.size()==1 && dl.glassTopLens[0].shapes[0].cx==shape.cx);
             assert(field.contactExposure<0 && std::abs(field.pointerX-drag.x)<.01f);
             assert(std::abs(field.pointerY-(shape.cy-shape.hy*shape.scale))<.01f);
         }
-        assert(draw(1,true).size()==2);
+        assert(draw(1,true).size()==2 && dl.glassTopLens.empty());
         bar.input(E::signal(E::Cancel));
         assert(draw(90).size()==2);
     }

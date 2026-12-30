@@ -252,7 +252,7 @@ public:
     std::function<void(std::string)> onChange, onReselect, onPreview;
     std::function<void()> onSearch;
     std::function<void(bool)> onSidebarAvailabilityChange;
-    GlassStyleOverride lensGlass{.lensContentScale=.89f};
+    GlassStyleOverride lensGlass;
     float height = 62, spacing = 8, minimumItemWidth = 54, sidebarRowHeight = 52;
     float labelSize = 10.5f, imageSize = 21;
     int maximumVisibleTabs = 5;
@@ -632,8 +632,8 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
     for (auto& slot : plan.slots) if (slot.prominent) {
         detail::PaintRange mark(out);
         auto tab=find(slot.id);
-        bool contactLens=!tab || tab->role!=Tab::Role::Search;
-        detached=paintSurface(c,out,slot.frame,key(slot.id)==active,{},{},contactLens);
+        bool searchMotion=tab && tab->role==Tab::Role::Search;
+        detached=paintSurface(c,out,slot.frame,key(slot.id)==active,{},{},searchMotion);
         mark.apply(out,prominence_.value(),{});
         // Let the two surfaces meet without moving their hit targets.
         if (!side && out.glassOverlay.size()==trackIndex+2 && prominence_.value()>=.999f &&
@@ -643,7 +643,7 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
             if (base.shapeCount==1 && button.shapeCount==1) {
                 float contact=std::max(lift,button.pressAmount);
                 bool joined=false;
-                if (!contactLens && lift<=.001f) {
+                if (searchMotion && lift<=.001f) {
                     const auto& face=button.shapes[0];
                     if (!c.reducedMotion && (button.pressAmount>.001f || face.scale>1.025f ||
                         std::abs(face.cx-slot.frame.center().x)>.1f))
@@ -656,7 +656,7 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 }
                 if (joined) {
                     base.contactExposure=button.contactExposure;
-                    if (!contactLens && button.pressAmount>.001f) base.hdrPressShine=button.hdrPressShine;
+                    if (searchMotion && button.pressAmount>.001f) base.hdrPressShine=button.hdrPressShine;
                     base.pointerX=button.pointerX;
                     base.pointerY=button.pointerY;
                     base.pressAmount=button.pressAmount;

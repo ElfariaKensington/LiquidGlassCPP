@@ -18,6 +18,25 @@ constexpr std::array<const char*,12> letters={"","A B C","D E F","G H I","J K L"
 // use the original circle, even when the visible surface overlaps a row.
 class Key final : public Button {
 public:
+    Key() {
+        originalTouch=true;
+        configuration.background.variant=GlassVariant::ControlPill;
+        configuration.background.shadowAlpha=.035f;
+        configuration.background.shadowBlur=6;
+        configuration.background.shadowOffsetY=2;
+        hitTest=[](Rect r,Vec2 p){return std::hypot(p.x-r.center().x,p.y-r.center().y)<=r.w/2;};
+    }
+    void legend(const char* symbol,const char* subtitle,bool numeric,float size=30,Weight weight=Weight::Regular) {
+        drawLabel=[this,symbol,subtitle,numeric,size,weight](const ElementContext& c,DrawList& out,Rect r,ControlState s){
+            float scale=r.h/80;
+            auto ink=themeFor(c).textPrimary;
+            if (s.pressed) ink.w*=.28f;
+            int tier=overlay ? 2 : 1;
+            auto p=r.center();
+            putTextCmd(c,out,symbol,p.x,p.y-(numeric?5.f:0)*scale,scale*(numeric?37:size),weight,ink,1,tier);
+            if (*subtitle) putTextCmd(c,out,subtitle,p.x,p.y+17*scale,10.f*scale,Weight::Bold,ink,1,tier);
+        };
+    }
     void draw(const ElementContext& c,DrawList& out,Renderer* renderer) {
         overlay=isLifted();
         Button::draw(c,out,renderer);
@@ -40,7 +59,8 @@ class Controls final : public GlassApp {
     ios::Slider& tint=add<ios::Slider>();
     ios::Switch &bold=add<ios::Switch>(), &dark=add<ios::Switch>();
     std::array<Button*,12> keys{};
-    Button &erase=add<Button>(), &clear=add<Button>();
+    Button &erase=add<Button>();
+    Key& clear=add<Key>();
     ios::PageControl& pages=add<ios::PageControl>();
     std::array<Button*,3> results{};
     ios::TabBar& tabs=add<ios::TabBar>();
@@ -198,7 +218,7 @@ class Controls final : public GlassApp {
         for (int i=0;i<12;i++)
             keys[i]->frame={area.center().x-keySide/2+(i%3-1)*dx,keyTop+(i/3)*dy,keySide,keySide};
         erase.frame={area.center().x-keySide/2,keyTop+4*dy,keySide,keySide};
-        clear.frame={erase.frame.center().x+dx-22,erase.frame.center().y-22,44,44};
+        clear.frame={erase.frame.x+dx,erase.frame.y,keySide,keySide};
         show(tabs.value());
     }
     void paint(const ElementContext& c,DrawList& out,Renderer& renderer) {
@@ -256,25 +276,8 @@ class Controls final : public GlassApp {
         for (int i=0;i<12;++i) {
             auto& b=add<Key>();
             keys[i]=&b;
-            b.originalTouch=true;
-            b.configuration.background.variant=GlassVariant::ControlPill;
-            b.configuration.background.shadowAlpha=.035f;
-            b.configuration.background.shadowBlur=6;
-            b.configuration.background.shadowOffsetY=2;
             b.config.onClick=[this,i]{ if (number.size()<24) edit(number+symbols[i]); };
-            b.drawLabel=[i,&b](const ElementContext& c,DrawList& out,Rect r,ControlState s){
-                float scale=r.h/80;
-                auto ink=themeFor(c).textPrimary;
-                if (s.pressed) ink.w*=.28f;
-                int tier=b.overlay ? 2 : 1;
-                auto p=r.center();
-                bool numeric=i<9||i==10;
-                putTextCmd(c,out,symbols[i],p.x,p.y-(numeric?5.f:0)*scale,scale*(numeric?37:30),
-                           Weight::Regular,ink,1,tier);
-                if (*letters[i]) putTextCmd(c,out,letters[i],p.x,p.y+17*scale,
-                                              10.f*scale,Weight::Bold,ink,1,tier);
-            };
-            b.hitTest=[](Rect r,Vec2 p){return std::hypot(p.x-r.center().x,p.y-r.center().y)<=r.w/2;};
+            b.legend(symbols[i],letters[i],i<9||i==10);
         }
         erase.configuration=ios::ButtonConfiguration::prominentGlass();
         erase.configuration.baseBackgroundColor=Vec4::hex(0x27c956);
@@ -284,7 +287,7 @@ class Controls final : public GlassApp {
             if (number.empty()) return;
             edit(number.substr(0,number.size()-1));
         };
-        clear.configuration.image="sf:xmark";
+        clear.legend("sf:xmark","",false,27,Weight::Semibold);
         clear.config.onClick=[this]{edit({});};
     }
     std::vector<AccessibilityNode> describe() {
@@ -379,7 +382,7 @@ public:
     }
     explicit Controls(bool previewKeyboard=false) {
         search.previewKeyboard=previewKeyboard;
-        window.title="Glass Controls 2.9.2";
+        window.title="Glass Controls 2.9.3";
         window.defaultWidth=402;
         window.defaultHeight=840;
         window.minWidth=320;
@@ -581,6 +584,16 @@ public:
             if (!number.empty()) return 7;
             tap(two); save("two");
             if (number!="2") return 8;
+            if (clear.frame.w!=keys[1]->frame.w || clear.frame.h!=keys[1]->frame.h) return 22;
+            auto x=clear.frame.center();
+            down(x); save("clear-press",24);
+            if (list.glassTopLens.size()!=1 || list.glassTopLens[0].lensContentScale!=.89f) return 23;
+            move(x+Vec2{1,-100}); save("clear-drag",24);
+            up(x+Vec2{1,-100}); run(60);
+            if (number!="2") return 24;
+            tap(clear.frame.center()); run(60);
+            if (!number.empty() || isVisible(clear)) return 25;
+            tap(two); run(60);
             tap(erase.frame.center());
             if (!number.empty()) return 9;
             Vec2 find=tab("search");

@@ -349,7 +349,8 @@ static void crystalGlide() {
     auto checkSearch=[&](float opacity) {
         for (int i=0;i<30;++i) bar.tick(1.f/60);
         dl.clear(); bar.draw({},dl);
-        assert(dl.glassTopLens.empty());
+        assert(dl.glassTopLens.size()==1 && dl.glassTopLens[0].lensContentScale==.89f);
+        assert(dl.glassTopLens[0].shapes[0].cx==dl.glassOverlay.back().shapes[dl.glassOverlay.back().shapeCount-1].cx);
         auto& icon=dl.texts.back();
         assert(icon.text=="sf:magnifyingglass");
         assert(std::abs(icon.color.w-themeFor({}).textPrimary.w*opacity)<.001f);

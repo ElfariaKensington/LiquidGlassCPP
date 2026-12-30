@@ -218,10 +218,10 @@ protected:
         }
     };
     SurfaceMotion paintSurface(const ElementContext& c, DrawList& out, Rect r, bool active,
-                              GlassShape shape = {}, std::optional<Vec4> tint = {}, bool contactLens = true) const {
+                              GlassShape shape = {}, std::optional<Vec4> tint = {}, bool searchMotion = false) const {
         if (!visible(r) || material.style == Glass::Style::Identity) return {};
         bool responds = active && material.isInteractive && state_.enabled && c.windowActive;
-        auto pose = touch_.pose(r,responds && !c.reducedMotion,dragStretchStyle,true,contactLens);
+        auto pose = touch_.pose(r,responds && !c.reducedMotion,dragStretchStyle,true,searchMotion);
         r.x += pose.offset.x;
         r.y += pose.offset.y;
         ControlState s{.hovered=responds && touch_.hovered, .pressed=responds && touch_.pressed,
@@ -238,8 +238,8 @@ protected:
         surface.shapes[0].stretchX = pose.stretch.x;
         surface.shapes[0].stretchY = pose.stretch.y;
         touch_.applyShinePoint(surface);
-        if (!contactLens && !reduced_ && !c.reducedMotion) touch_.lightContact(surface);
-        if (contactLens && !reduced_ && dragStretchStyle==DragStretchStyle::Liquid)
+        if (searchMotion && !reduced_ && !c.reducedMotion) touch_.lightContact(surface);
+        if (!reduced_ && dragStretchStyle==DragStretchStyle::Liquid)
             detail::paintContactLens(c,out,surface,surface.pressAmount);
         return {r.center(),pose};
     }

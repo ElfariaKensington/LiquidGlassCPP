@@ -15,7 +15,7 @@ class SearchBar : public SearchField {
     bool scrolled_ = false;
     static void configure(Button& button, const char* symbol) {
         button.overlay = true;
-        button.contactLens = false;
+        button.searchMotion = true;
         button.configuration.image = symbol;
         button.configuration.symbolSize = 18;
         button.configuration.symbolWeight = FontWeight::Medium;
@@ -252,6 +252,8 @@ public:
             if (c.reducedMotion || !c.windowActive) lift=0;
             field.shapes[0].scale=1+.044f*lift;
             detail::placeGlassShine(field,contact_);
+            // Refract the lifted field before union so the lens never covers the other control.
+            detail::paintContactLens(c,out,field,lift);
             if(lift>0 && field.hdrPressShine>0 && !c.darkMode){
                 // The long surface collects a narrow highlight at the finger.
                 // Keep the text editor, caret and selection in layout space.

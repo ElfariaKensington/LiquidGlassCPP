@@ -435,7 +435,7 @@ static void switchTiming() {
         sw.onCommit=[&](bool){ ++commits; };
         sw.input(pointer(E::MouseDown,41,34));
         frames(hz/5);
-        assert(out.glassOverlay.at(0).lensContentScale==.76f);
+        assert(out.glassOverlay.at(0).lensContentScale==.89f);
         sw.input(pointer(E::MouseMove,63,34));
         // At 100 ms the knob is moving, but the track is still grey.
         assert(frames(hz/10)<.01f);
@@ -474,7 +474,7 @@ static void switchTiming() {
     for (int i=0;i<30;++i) desktop.tick(1.f/60);
     DrawList dl;
     desktop.draw({},dl);
-    assert(dl.glassOverlay.at(0).lensContentScale==0);
+    assert(dl.glassOverlay.at(0).lensContentScale==.89f);
 }
 
 static void sliderLimits() {
@@ -541,7 +541,7 @@ static void lensTravel() {
         assert(s.cx<slider.thumbRect(0).center().x && s.cx>=slider.frame.x-1);
         assert(out.uiMainRects.front().x<slider.trackRect().x);
         assert(slider.trackRect().x==slider.frame.x);
-        assert(out.glassOverlay.front().lensContentScale==.96f);
+        assert(out.glassOverlay.front().lensContentScale==.89f);
         assert(s.hy>17 && out.glassOverlay.front().blurMix==0);
         slider.input(E::signal(E::FocusLost));
         for (int i=0;i<hz*4 && slider.needsAnimation();++i) slider.tick(1.f/hz);
@@ -572,7 +572,7 @@ static void lensTravel() {
     out.clear();
     seg.draw({},out);
     assert(out.glassTopLens.size()==1 && std::abs(out.glassTopLens[0].shapes[0].cx-119)<.1f);
-    assert(out.glassTopLens.front().lensContentScale==.91f);
+    assert(out.glassTopLens.front().lensContentScale==.89f);
     seg.input(E::signal(E::Cancel));
     assert(seg.value()==0);
 }
