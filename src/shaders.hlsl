@@ -1099,6 +1099,7 @@ struct TextVertOut {
     float4 pos   : SV_Position;
     float2 uv    : TEXCOORD0;
     float4 color : COLOR0;
+    float2 pt    : TEXCOORD1;
 };
 
 TextVertOut text_vert(TextVertIn inp) {
@@ -1108,15 +1109,29 @@ TextVertOut text_vert(TextVertIn inp) {
     o.pos = float4(nx, ny, 0.0, 1.0);
     o.uv  = inp.uv;
     o.color = inp.color;
+    o.pt = inp.pos;
     return o;
 }
+
+cbuffer TextTint : register(b0) {
+    float4 tt_frame;
+    float4 tt_color;
+    float4 tt_parameters;
+};
 
 Texture2D<float> atlasTex : register(t0);
 
 float4 text_frag(TextVertOut inp) : SV_Target {
     float a = atlasTex.Sample(linearClamp, inp.uv).r;
     if (a < 0.005) discard;
-    return float4(inp.color.rgb, inp.color.a * a);
+    float4 ink = inp.color;
+    if (tt_frame.z > 0.0) {
+        float2 halfSize = tt_frame.zw * 0.5;
+        float2 local = inp.pt - tt_frame.xy - halfSize;
+        float d = sdSquircleBox(local, halfSize, tt_parameters.x);
+        ink = lerp(inp.color, tt_color, 1.0 - smoothstep(-1.0, 1.0, d));
+    }
+    return float4(ink.rgb, ink.a * a);
 }
 
 float4 blit_frag(FullscreenOut inp) : SV_Target {

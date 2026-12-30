@@ -708,9 +708,7 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
             bool search=tab->role==Tab::Role::Search;
             if (slot.prominent && s.pressed)
                 ink.w*=search ? touch_.contactInk(.19f) : touch_.symbolOpacity();
-#ifdef __APPLE__
             if (follows) ink=normal;
-#endif
             const auto firstText=out.texts.size();
             bool showTitle = image.empty() || (showsLabels && !slot.prominent &&
                 (side || (minimization.progress() < .6f && box.h >= 45)));
@@ -743,7 +741,6 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 float zoom=1+lift*(.045f+.14f*emphasis);
                 float cross=zoom*(1+.12f*lift*emphasis);
                 content.transform(out,box.center(),side ? Vec2{cross,zoom} : Vec2{zoom,cross});
-#ifdef __APPLE__
                 // Apply the same rounded, moving ink mask as desktop sidebar
                 // items before the upper crystal layer refracts the glyphs.
                 if (firstText<out.texts.size() && out.textTints.size()<UINT16_MAX) {
@@ -751,7 +748,6 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                     for (auto i=firstText;i<out.texts.size();++i)
                         out.texts[i].tint=uint16_t(out.textTints.size());
                 }
-#endif
             }
             tab->badge.draw(c,out,{side ? (rtl ? box.x+18 : box.right()-18) : iconX+iconSize*.64f,
                                     side ? box.center().y : iconY-iconSize*.41f},renderer);

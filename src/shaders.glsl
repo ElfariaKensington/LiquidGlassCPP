@@ -1123,6 +1123,7 @@ layout(location = 2) in vec4 aColor;
 
 out vec2 vUV;
 out vec4 vColor;
+out vec2 vPt;
 
 layout(std140) uniform TextUniforms {
     float viewportW;
@@ -1137,19 +1138,45 @@ void main() {
     gl_Position = vec4(nx, ny, 0.0, 1.0);
     vUV = aUV;
     vColor = aColor;
+    vPt = aPos;
 }
 
 // === SHADER: text_frag ===
 #version 330 core
 in vec2 vUV;
 in vec4 vColor;
+in vec2 vPt;
 out vec4 fragColor;
 uniform sampler2D atlasTex;
+
+layout(std140) uniform TextTint {
+    vec4 frame;
+    vec4 color;
+    vec4 parameters;
+} tint;
+
+float sdSquircleBox(vec2 p, vec2 b, float r) {
+    float minB = min(b.x, b.y);
+    float rc = clamp(r, 0.0, minB);
+    vec2 q = abs(p) - (b - vec2(rc));
+    vec2 o = max(q, 0.0);
+    float outside = (rc > 0.001 && rc < minB - 0.5)
+        ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
+        : length(o);
+    return outside + min(max(q.x, q.y), 0.0) - rc;
+}
 
 void main() {
     float a = texture(atlasTex, vUV).r;
     if (a < 0.005) discard;
-    fragColor = vec4(vColor.rgb, vColor.a * a);
+    vec4 ink = vColor;
+    if (tint.frame.z > 0.0) {
+        vec2 halfSize = tint.frame.zw * 0.5;
+        vec2 local = vPt - tint.frame.xy - halfSize;
+        float d = sdSquircleBox(local, halfSize, tint.parameters.x);
+        ink = mix(vColor, tint.color, 1.0 - smoothstep(-1.0, 1.0, d));
+    }
+    fragColor = vec4(ink.rgb, ink.a * a);
 }
 
 // === SHADER: blit_frag ===

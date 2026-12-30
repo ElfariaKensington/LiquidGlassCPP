@@ -150,17 +150,13 @@ struct ElasticPanelDrag {
 namespace detail {
 struct OverlaySurfaceStart {
     size_t glass = 0, rects = 0, texts = 0, images = 0;
-#ifdef __APPLE__
     size_t textTints = 0;
-#endif
     uint8_t basePriority = 0;
 };
 
 inline OverlaySurfaceStart beginOverlaySurface(const DrawList& out) {
     return {out.glassOverlay.size(), out.uiOverlayRects.size(), out.texts.size(), out.images.size(),
-#ifdef __APPLE__
             out.textTints.size(),
-#endif
             out.currentOverlayPriority()};
 }
 
@@ -253,7 +249,6 @@ inline void finishOverlaySurface(DrawList& out, const OverlaySurfaceStart& start
         }
         if (hasFade) t.color.w *= opacity;
     }
-#ifdef __APPLE__
     if (hasTransform && start.textTints < out.textTints.size()) {
         std::vector<bool> transformed(out.textTints.size() - start.textTints, false);
         for (size_t i = start.texts; i < out.texts.size(); ++i) {
@@ -268,7 +263,6 @@ inline void finishOverlaySurface(DrawList& out, const OverlaySurfaceStart& start
             }
         }
     }
-#endif
     for (size_t i = start.images; i < out.images.size(); ++i) {
         auto& img = out.images[i];
         if (img.style.layer != ImageLayer::Overlay || escapes(out.overlayPriorityAtImage(i))) continue;

@@ -206,11 +206,8 @@ struct DrawList {
         bool toolbarCoverage = false; // Grayscale coverage for small Retina toolbar labels
         bool snapToPixels = true; // Disable for continuously translated scroll content.
         float drawScaleY = 0.0f; // Optional vertical GPU quad scale (<= 0 inherits drawScale)
-#ifdef __APPLE__
         uint16_t tint = 0; // One-based index into the owning draw list.
-#endif
     };
-#ifdef __APPLE__
     struct TextTint {
         Rect frame;
         Vec4 color;
@@ -226,7 +223,6 @@ struct DrawList {
         }
         texts.back().tint = uint16_t(textTints.size());
     }
-#endif
     std::vector<TextCall> texts;
     std::vector<ImageCall> images;
 
@@ -362,9 +358,7 @@ struct DrawList {
         uiOverlayRects.clear();
         glassTopLens.clear();
         texts.clear();
-#ifdef __APPLE__
         textTints.clear();
-#endif
         images.clear();
         textCursor = false;
         cursorShape = CursorShape::Arrow;

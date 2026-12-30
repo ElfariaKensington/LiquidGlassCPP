@@ -193,6 +193,10 @@ struct TextUniformsCB {
     float viewportW, viewportH, pad0, pad1;
 };
 
+struct TextTintCB {
+    Vec4 frame, color, parameters;
+};
+
 struct PresentParamsCB {
     float hdrEnabled, sdrWhiteScale, pad0, pad1;
 };
@@ -332,6 +336,7 @@ struct MetalRenderer::Impl {
     ComPtr<ID3D11Buffer> cbGlass;
     ComPtr<ID3D11Buffer> cbUIRect;
     ComPtr<ID3D11Buffer> cbText;
+    ComPtr<ID3D11Buffer> cbTextTint;
     ComPtr<ID3D11Buffer> cbPresent;
     ComPtr<ID3D11Buffer> vbText;
     size_t vbTextCap = 0;
@@ -881,7 +886,9 @@ struct MetalRenderer::Impl {
         return textCache.emplace(key, run).first->second;
     }
 
-    void encodeTexts(std::span<const DrawList::TextCall> texts, int tier, float vpW, float vpH) {
+    void encodeTexts(std::span<const DrawList::TextCall> texts,
+                     std::span<const DrawList::TextTint> tints,
+                     int tier, float vpW, float vpH, Vec2 tintOffset = {}) {
         std::vector<const DrawList::TextCall*> filtered;
         for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
         if (filtered.empty()) return;
@@ -894,10 +901,13 @@ struct MetalRenderer::Impl {
         TextUniformsCB tu{vpW, vpH, 0.0f, 0.0f};
         updateCB(cbText.Get(), &tu, sizeof(tu));
         ctx->VSSetConstantBuffers(0, 1, cbText.GetAddressOf());
+        ctx->PSSetConstantBuffers(0, 1, cbTextTint.GetAddressOf());
         ctx->PSSetShaderResources(0, 1, atlasSRV.GetAddressOf());
         ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
 
-        auto flushVerts = [&](const std::vector<TextVertexGPU>& verts) {
+        std::vector<TextVertexGPU> verts;
+        verts.reserve(filtered.size() * 6);
+        auto flushVerts = [&]() {
             if (verts.empty()) return;
             if (verts.size() > vbTextCap) {
                 vbTextCap = std::max<size_t>(verts.size() * 2, 1024);
@@ -916,52 +926,73 @@ struct MetalRenderer::Impl {
             UINT stride = sizeof(TextVertexGPU), offset = 0;
             ctx->IASetVertexBuffers(0, 1, vbText.GetAddressOf(), &stride, &offset);
             ctx->Draw((UINT)verts.size(), 0);
+            verts.clear();
+        };
+        auto uploadTint = [&](uint16_t tintIdx) {
+            TextTintCB tt{};
+            if (tintIdx > 0 && tintIdx <= tints.size()) {
+                const auto& m = tints[tintIdx - 1];
+                tt.frame = {m.frame.x - tintOffset.x, m.frame.y - tintOffset.y, m.frame.w, m.frame.h};
+                tt.color = m.color;
+                tt.parameters = {m.radius, 0.0f, 0.0f, 0.0f};
+            }
+            updateCB(cbTextTint.Get(), &tt, sizeof(tt));
+        };
+        auto sameClip = [](const Vec4& a, const Vec4& b) {
+            bool aOn = (a.z > 0.0f && a.w > 0.0f);
+            bool bOn = (b.z > 0.0f && b.w > 0.0f);
+            if (!aOn && !bOn) return true;
+            if (aOn != bOn) return false;
+            return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
         };
 
-        auto emitGroup = [&](const std::vector<const DrawList::TextCall*>& group, const Vec4& clip) {
-            D3D11_RECT sc{0, 0, pixelW, pixelH};
-            if (clip.z > 0.0f && clip.w > 0.0f) {
-                int sx = std::clamp((int)std::floor(clip.x * scale), 0, pixelW);
-                int sy = std::clamp((int)std::floor(clip.y * scale), 0, pixelH);
-                int ex = std::clamp((int)std::ceil((clip.x + clip.z) * scale), 0, pixelW);
-                int ey = std::clamp((int)std::ceil((clip.y + clip.w) * scale), 0, pixelH);
-                if (ex <= sx || ey <= sy) return;
-                sc = {sx, sy, ex, ey};
-            }
-            ctx->RSSetScissorRects(1, &sc);
-            std::vector<TextVertexGPU> verts;
-            verts.reserve(group.size() * 6);
-            for (const auto* tc : group) {
-                const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
-                float scDrawX = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
-                float scDrawY = (tc->drawScaleY > 0.01f) ? tc->drawScaleY : scDrawX;
-                float w = r.widthPt * scDrawX;
-                float h = r.heightPt * scDrawY;
-                float x0 = tc->x;
-                if (tc->align == 1) x0 -= w * 0.5f;
-                else if (tc->align == 2) x0 -= w;
-                float y0 = tc->y - h * 0.5f;
-                float x1 = x0 + w, y1 = y0 + h;
-                float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
-                verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
-                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
-                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
-                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
-                verts.push_back({x1, y1, r.u1, r.v1, cr, cg, cb, ca});
-                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
-            }
-            flushVerts(verts);
-        };
-
-        std::vector<const DrawList::TextCall*> unclipped;
+        bool stateInit = false;
+        uint16_t activeTint = 0;
+        Vec4 activeClip{0, 0, 0, 0};
+        bool clipValid = true;
         for (const auto* tc : filtered) {
-            if (tc->clipRect.z <= 0.0f || tc->clipRect.w <= 0.0f) {
-                unclipped.push_back(tc);
-            } else {
-                emitGroup({tc}, tc->clipRect);
+            if (!stateInit || tc->tint != activeTint || !sameClip(tc->clipRect, activeClip)) {
+                flushVerts();
+                if (!stateInit || tc->tint != activeTint) {
+                    activeTint = tc->tint;
+                    uploadTint(activeTint);
+                }
+                if (!stateInit || !sameClip(tc->clipRect, activeClip)) {
+                    activeClip = tc->clipRect;
+                    D3D11_RECT sc{0, 0, pixelW, pixelH};
+                    clipValid = true;
+                    if (activeClip.z > 0.0f && activeClip.w > 0.0f) {
+                        int sx = std::clamp((int)std::floor(activeClip.x * scale), 0, pixelW);
+                        int sy = std::clamp((int)std::floor(activeClip.y * scale), 0, pixelH);
+                        int ex = std::clamp((int)std::ceil((activeClip.x + activeClip.z) * scale), 0, pixelW);
+                        int ey = std::clamp((int)std::ceil((activeClip.y + activeClip.w) * scale), 0, pixelH);
+                        if (ex <= sx || ey <= sy) clipValid = false;
+                        else sc = {sx, sy, ex, ey};
+                    }
+                    if (clipValid) ctx->RSSetScissorRects(1, &sc);
+                }
+                stateInit = true;
             }
+            if (!clipValid) continue;
+            const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
+            float scDrawX = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
+            float scDrawY = (tc->drawScaleY > 0.01f) ? tc->drawScaleY : scDrawX;
+            float w = r.widthPt * scDrawX;
+            float h = r.heightPt * scDrawY;
+            float x0 = tc->x;
+            if (tc->align == 1) x0 -= w * 0.5f;
+            else if (tc->align == 2) x0 -= w;
+            float y0 = tc->y - h * 0.5f;
+            float x1 = x0 + w, y1 = y0 + h;
+            float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
+            verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
+            verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+            verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
+            verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+            verts.push_back({x1, y1, r.u1, r.v1, cr, cg, cb, ca});
+            verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
         }
-        if (!unclipped.empty()) emitGroup(unclipped, {0, 0, 0, 0});
+        flushVerts();
         D3D11_RECT full{0, 0, pixelW, pixelH};
         ctx->RSSetScissorRects(1, &full);
         unbindSRVs();
@@ -1178,6 +1209,7 @@ bool MetalRenderer::init(void* nativeWindowHandle, float scaleFactor) {
     if (!impl_->cbImage) return false;
     impl_->cbUIRect   = impl_->makeCB(sizeof(UIRectCmdGPU));
     impl_->cbText     = impl_->makeCB(sizeof(TextUniformsCB));
+    impl_->cbTextTint = impl_->makeCB(sizeof(TextTintCB));
     impl_->cbPresent  = impl_->makeCB(sizeof(PresentParamsCB));
 
     // Dynamic R8 text/icon atlas
@@ -1345,7 +1377,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
         impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
-        impl_->encodeTexts(texts, tier, vpW, vpH);
+        impl_->encodeTexts(texts, list.textTints, tier, vpW, vpH);
     };
     auto backdrop = [&](bool last, detail::GlassInput input) {
         // Overflow windows sample the unadorned backdrop, even without main glass.
@@ -1565,7 +1597,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         impl_->bindFullViewport(pw, ph);
         impl_->drawLayer(mainRects, allImages, ImageLayer::Main, {0, 0, b.w, b.h});
     }
-    impl_->encodeTexts(allTexts, 1, b.w, b.h);
+    impl_->encodeTexts(allTexts, popup.textTints, 1, b.w, b.h, {b.x, b.y});
 
     auto passes = detail::overlayPasses(popup, detail::splitIntoDepthLayers);
     for (const auto& pass : passes) {
@@ -1591,7 +1623,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         impl_->bindFullViewport(pw, ph);
         if (!ovRects.empty() || !ovImages.empty())
             impl_->drawLayer(ovRects, ovImages, ImageLayer::Overlay, {0, 0, b.w, b.h}, pass.rectOffset);
-        impl_->encodeTexts(ovTexts, 2, b.w, b.h);
+        impl_->encodeTexts(ovTexts, popup.textTints, 2, b.w, b.h, {b.x, b.y});
     }
 
     impl_->unbindSRVs();

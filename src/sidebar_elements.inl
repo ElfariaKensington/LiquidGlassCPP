@@ -292,14 +292,7 @@ inline void drawSidebarRow(const ElementContext& ctx, DrawList& out, const Theme
         if (!item.enabled || !control.enabled) color = tc.textDisabled;
         putTextCmd(ctx, out, value, align ? slot.center().x : slot.x, y, size, weight, color, align, 2, visible);
         if (!follows || !tint || mask.bottom() <= slot.y || mask.y >= slot.bottom()) return;
-#ifdef __APPLE__
         out.tintLastText({mask, *tint, state.tintRadius});
-#else
-        auto& call = out.texts.back();
-        float h = std::max(1.f, call.sizePt);
-        float overlap = std::min(mask.bottom(), y + h / 2) - std::max(mask.y, y - h / 2);
-        call.color = lerp4(color, *tint, clampf(overlap / h, 0, 1));
-#endif
     };
     Vec4 label = style.labelColor.value_or(state.floating ? tc.textPrimary : tc.textSecondary);
     Vec4 icon = style.iconColor.value_or(label);

@@ -247,6 +247,7 @@ struct CachedTextRun {
 
 struct BlurParamsUBO { float texelSizeX, texelSizeY, offset, pad0; };
 struct TextUniformsUBO { float viewportW, viewportH, pad0, pad1; };
+struct TextTintUBO { Vec4 frame, color, parameters; };
 
 } // namespace
 
@@ -264,6 +265,7 @@ struct MetalRenderer::Impl {
     GLuint uboGlass = 0;
     GLuint uboUIRect = 0;
     GLuint uboText = 0;
+    GLuint uboTextTint = 0;
 
     GLuint progBackdrop = 0;
     GLuint progKawaseDown = 0;
@@ -710,7 +712,9 @@ struct MetalRenderer::Impl {
         return textCache.emplace(key, run).first->second;
     }
 
-    void encodeTexts(std::span<const DrawList::TextCall> texts, int tier, float vpW, float vpH) {
+    void encodeTexts(std::span<const DrawList::TextCall> texts,
+                     std::span<const DrawList::TextTint> tints,
+                     int tier, float vpW, float vpH, Vec2 tintOffset = {}) {
         std::vector<const DrawList::TextCall*> filtered;
         for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
         if (filtered.empty()) return;
@@ -722,11 +726,14 @@ struct MetalRenderer::Impl {
         gl.BindBuffer(GL_UNIFORM_BUFFER, uboText);
         gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(tu), &tu);
         gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboText);
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 1, uboTextTint);
         gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, atlasTex);
         gl.BindVertexArray(vaoText);
 
-        auto flush = [&](const std::vector<TextVertexGPU>& verts) {
+        std::vector<TextVertexGPU> verts;
+        verts.reserve(filtered.size() * 6);
+        auto flush = [&]() {
             if (verts.empty()) return;
             gl.BindBuffer(GL_ARRAY_BUFFER, vboText);
             if (verts.size() > vboTextCap) {
@@ -735,44 +742,70 @@ struct MetalRenderer::Impl {
             }
             gl.BufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(verts.size() * sizeof(TextVertexGPU)), verts.data());
             glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
+            verts.clear();
+        };
+        auto uploadTint = [&](uint16_t tintIdx) {
+            TextTintUBO tt{};
+            if (tintIdx > 0 && tintIdx <= tints.size()) {
+                const auto& m = tints[tintIdx - 1];
+                tt.frame = {m.frame.x - tintOffset.x, m.frame.y - tintOffset.y, m.frame.w, m.frame.h};
+                tt.color = m.color;
+                tt.parameters = {m.radius, 0.0f, 0.0f, 0.0f};
+            }
+            gl.BindBuffer(GL_UNIFORM_BUFFER, uboTextTint);
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(tt), &tt);
+        };
+        auto sameClip = [](const Vec4& a, const Vec4& b) {
+            bool aOn = (a.z > 0.0f && a.w > 0.0f);
+            bool bOn = (b.z > 0.0f && b.w > 0.0f);
+            if (!aOn && !bOn) return true;
+            if (aOn != bOn) return false;
+            return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
         };
 
-        auto emitGroup = [&](const std::vector<const DrawList::TextCall*>& group, const Vec4& clip) {
-            if (clip.z > 0.0f && clip.w > 0.0f) {
-                if (!setScissorBounds(clip.x, clip.y, clip.x + clip.z, clip.y + clip.w, {0, 0, 0, 0})) return;
-            } else {
-                glDisable(GL_SCISSOR_TEST);
-            }
-            std::vector<TextVertexGPU> verts;
-            verts.reserve(group.size() * 6);
-            for (const auto* tc : group) {
-                const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
-                float scDrawX = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
-                float scDrawY = (tc->drawScaleY > 0.01f) ? tc->drawScaleY : scDrawX;
-                float w = r.widthPt * scDrawX;
-                float h = r.heightPt * scDrawY;
-                float x0 = tc->x;
-                if (tc->align == 1) x0 -= w * 0.5f;
-                else if (tc->align == 2) x0 -= w;
-                float y0 = tc->y - h * 0.5f;
-                float x1 = x0 + w, y1 = y0 + h;
-                float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
-                verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
-                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
-                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
-                verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
-                verts.push_back({x1, y1, r.u1, r.v1, cr, cg, cb, ca});
-                verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
-            }
-            flush(verts);
-        };
-
-        std::vector<const DrawList::TextCall*> unclipped;
+        bool stateInit = false;
+        uint16_t activeTint = 0;
+        Vec4 activeClip{0, 0, 0, 0};
+        bool clipValid = true;
         for (const auto* tc : filtered) {
-            if (tc->clipRect.z <= 0.0f || tc->clipRect.w <= 0.0f) unclipped.push_back(tc);
-            else emitGroup({tc}, tc->clipRect);
+            if (!stateInit || tc->tint != activeTint || !sameClip(tc->clipRect, activeClip)) {
+                flush();
+                if (!stateInit || tc->tint != activeTint) {
+                    activeTint = tc->tint;
+                    uploadTint(activeTint);
+                }
+                if (!stateInit || !sameClip(tc->clipRect, activeClip)) {
+                    activeClip = tc->clipRect;
+                    if (activeClip.z > 0.0f && activeClip.w > 0.0f) {
+                        clipValid = setScissorBounds(activeClip.x, activeClip.y,
+                                                     activeClip.x + activeClip.z, activeClip.y + activeClip.w, {0, 0, 0, 0});
+                    } else {
+                        glDisable(GL_SCISSOR_TEST);
+                        clipValid = true;
+                    }
+                }
+                stateInit = true;
+            }
+            if (!clipValid) continue;
+            const auto& r = getOrRasterizeText(tc->text, tc->sizePt, tc->weight);
+            float scDrawX = (tc->drawScale > 0.01f) ? tc->drawScale : 1.0f;
+            float scDrawY = (tc->drawScaleY > 0.01f) ? tc->drawScaleY : scDrawX;
+            float w = r.widthPt * scDrawX;
+            float h = r.heightPt * scDrawY;
+            float x0 = tc->x;
+            if (tc->align == 1) x0 -= w * 0.5f;
+            else if (tc->align == 2) x0 -= w;
+            float y0 = tc->y - h * 0.5f;
+            float x1 = x0 + w, y1 = y0 + h;
+            float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
+            verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
+            verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+            verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
+            verts.push_back({x1, y0, r.u1, r.v0, cr, cg, cb, ca});
+            verts.push_back({x1, y1, r.u1, r.v1, cr, cg, cb, ca});
+            verts.push_back({x0, y1, r.u0, r.v1, cr, cg, cb, ca});
         }
-        if (!unclipped.empty()) emitGroup(unclipped, {0, 0, 0, 0});
+        flush();
         glDisable(GL_SCISSOR_TEST);
     }
 
@@ -809,6 +842,7 @@ struct MetalRenderer::Impl {
     }
 
     ~Impl() {
+        if (uboTextTint) gl.DeleteBuffers(1, &uboTextTint);
         if (uboImage) gl.DeleteBuffers(1,&uboImage);
         if (progImage) gl.DeleteProgram(progImage);
         destroyAllTargets();
@@ -867,9 +901,9 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
         return false;
     }
 
-    auto bindUBO = [&](GLuint prog, const char* blockName) {
+    auto bindUBO = [&](GLuint prog, const char* blockName, GLuint binding = 0) {
         GLuint idx = gl.GetUniformBlockIndex(prog, blockName);
-        if (idx != GL_INVALID_INDEX) gl.UniformBlockBinding(prog, idx, 0);
+        if (idx != GL_INVALID_INDEX) gl.UniformBlockBinding(prog, idx, binding);
     };
     bindUBO(impl_->progBackdrop,   "BackdropUniforms");
     bindUBO(impl_->progKawaseDown, "BlurParams");
@@ -877,7 +911,8 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     bindUBO(impl_->progGlass,      "GlassCmdGPU");
     bindUBO(impl_->progImage,      "ImageUniforms");
     bindUBO(impl_->progUIRect,     "UIRectCmdGPU");
-    bindUBO(impl_->progText,       "TextUniforms");
+    bindUBO(impl_->progText,       "TextUniforms", 0);
+    bindUBO(impl_->progText,       "TextTint", 1);
 
     auto setTexUnit = [&](GLuint prog, const char* name, int unit) {
         gl.UseProgram(prog);
@@ -912,6 +947,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->uboImage    = impl_->makeUBO(sizeof(detail::ImageUniforms));
     impl_->uboUIRect   = impl_->makeUBO(sizeof(UIRectCmdGPU));
     impl_->uboText     = impl_->makeUBO(sizeof(TextUniformsUBO));
+    impl_->uboTextTint = impl_->makeUBO(sizeof(TextTintUBO));
 
     glGenTextures(1, &impl_->atlasTex);
     glBindTexture(GL_TEXTURE_2D, impl_->atlasTex);
@@ -1016,7 +1052,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
         impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
-        impl_->encodeTexts(texts, tier, vpW, vpH);
+        impl_->encodeTexts(texts, list.textTints, tier, vpW, vpH);
     };
     auto backdrop = [&](bool last, detail::GlassInput) {
         // Overflow windows sample the unadorned backdrop, even without main glass.
@@ -1196,7 +1232,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         impl_->bindFullViewport(pw, ph);
         impl_->drawLayer(mainRects, allImages, ImageLayer::Main, {0, 0, b.w, b.h});
     }
-    impl_->encodeTexts(allTexts, 1, b.w, b.h);
+    impl_->encodeTexts(allTexts, popup.textTints, 1, b.w, b.h, {b.x, b.y});
 
     auto passes = detail::overlayPasses(popup, detail::splitIntoDepthLayers);
     for (const auto& pass : passes) {
@@ -1222,7 +1258,7 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
         impl_->bindFullViewport(pw, ph);
         if (!ovRects.empty() || !ovImages.empty())
             impl_->drawLayer(ovRects, ovImages, ImageLayer::Overlay, {0, 0, b.w, b.h}, pass.rectOffset);
-        impl_->encodeTexts(ovTexts, 2, b.w, b.h);
+        impl_->encodeTexts(ovTexts, popup.textTints, 2, b.w, b.h, {b.x, b.y});
     }
 
     // Blit popupTargetRT (including per-pixel alpha!) into the bound popup window framebuffer 0.
