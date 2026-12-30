@@ -645,7 +645,8 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             float lTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
             float lBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
             float lRimMod = 0.42 + 0.34 * abs(n.y) + 0.28 * pow(lTL, 2.2) + 0.22 * pow(lBR, 2.4);
-            glassCol = clamp(glassCol + float3(0.11, 0.11, 0.11) * (crispEdge * tbSpec) + float3(0.97, 0.99, 1.0) * (crispRim * 0.42 * lRimMod), 0.0, 1.0);
+            float lRimGain = clamp(rimHighlightAmount, 0.0, 2.0) * 0.88;
+            glassCol = clamp(glassCol + float3(0.11, 0.11, 0.11) * (crispEdge * tbSpec) + float3(0.97, 0.99, 1.0) * (crispRim * lRimGain * lRimMod), 0.0, 1.0);
             float tbTail = exp(-pow((distIn - 1.55 * sH) / (0.48 * sH), 2.0)) * pow(max(0.0, abs(n.y)), 3.2) * lensFade;
             glassCol *= (1.0 - tbTail * float3(0.010, 0.004, -0.012));
         }
@@ -690,7 +691,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             float dTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
             float dBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
             float rimMod = 0.44 + 0.32 * abs(n.y) + 0.24 * pow(dTL, 2.4) + 0.18 * pow(dBR, 2.6);
-            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.52 * rimMod);
+            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * clamp(rimHighlightAmount, 0.0, 2.0) * rimMod);
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0) + highlight;

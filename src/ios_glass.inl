@@ -126,8 +126,16 @@ inline void glassEffect(const ElementContext& c, DrawList& out, Rect frame, Glas
                         bool overlay = false, GlassStyleOverride optics = {}) {
     if (!internal::visible(frame)) return;
     GlassEffect effect;
-    effect.style = optics;
     glass.apply(effect);
+    if (!effect.identity) {
+        auto baseVariant = effect.style.variant;
+        auto baseInteractive = effect.style.effectIsInteractive;
+        auto baseTint = effect.style.tintColor;
+        effect.style = optics;
+        if (!effect.style.variant) effect.style.variant = baseVariant;
+        if (!effect.style.effectIsInteractive) effect.style.effectIsInteractive = baseInteractive;
+        if (!effect.style.tintColor) effect.style.tintColor = baseTint;
+    }
     effect.radius = shape.radius(frame);
     effect.overlay = overlay;
     effect.draw(c, out, shape.path(frame), state);

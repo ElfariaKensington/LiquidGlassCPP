@@ -357,7 +357,6 @@ public:
         next.config.onClick=[this] { selectPlace((place+1)%3); };
         tones.labels={"Natural","Warm","Cool"};
         tones.config.trackGlass.fillColor=deepGlass;
-        tones.config.thumbGlass.fillColor=Vec4::hex(0xefffff,.23f);
         tones.config.textColor=tones.config.activeTextColor=white;
         tones.onChange=[this](int) { invalidate(art); };
         light.setValue(.74f,false);

@@ -158,7 +158,7 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.faceWhite          = 1.00f;
             p.faceBlack          = 0.00f;
             p.maxLuma            = 1.00f;
-            p.rimHighlightAmount = darkMode ? 0.34f : 0.48f;
+            p.rimHighlightAmount = darkMode ? 0.52f : 0.48f;
             p.rimSpreadRad       = 1.57f;
             p.bleedAmount        = 0.0f;
             p.dispersion         = darkMode ? 0.85f : 0.85f;
