@@ -1608,8 +1608,26 @@ static void ensureMacSystemSessionObservers() {
     NSRect _windowResizeTo;
     double _windowResizeDuration;
     int _unchangedFrames;
+    bool _presentedBackdropValid;
+    bool _presentedBehindBlur;
+    bool _presentedHasUnderlay;
+    lg::Rect _presentedUnderlayRect;
     NSTimer* _wakeTimer;
     std::chrono::steady_clock::time_point _wakeDeadline;
+}
+
+- (BOOL)needsTransactionSyncForBehindBlur:(BOOL)behindBlur hasUnderlay:(BOOL)hasUnderlay {
+    if (!_presentedBackdropValid) return hasUnderlay || behindBlur;
+    if (hasUnderlay != _presentedHasUnderlay || behindBlur != _presentedBehindBlur) return YES;
+    if (hasUnderlay && _drawList.underlayPunchoutRect != _presentedUnderlayRect) return YES;
+    return NO;
+}
+
+- (void)recordPresentedBackdrop:(BOOL)behindBlur hasUnderlay:(BOOL)hasUnderlay {
+    _presentedBackdropValid = true;
+    _presentedBehindBlur = behindBlur;
+    _presentedHasUnderlay = hasUnderlay;
+    _presentedUnderlayRect = hasUnderlay ? _drawList.underlayPunchoutRect : lg::Rect{};
 }
 
 - (void)cancelScheduledWake {
@@ -2562,13 +2580,27 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     const BOOL behindBlurImmediate = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
     const BOOL darkImmediate = (_drawList.backdrop.darkMode != 0u);
     const BOOL hasUnderlayImmediate = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    CAMetalLayer* metalLayerImmediate = self.metalView.metalLayer;
+    const BOOL prevPresentsImmediate = metalLayerImmediate ? metalLayerImmediate.presentsWithTransaction : NO;
+    const BOOL syncTxImmediate =
+        metalLayerImmediate && !prevPresentsImmediate &&
+        [self needsTransactionSyncForBehindBlur:behindBlurImmediate hasUnderlay:hasUnderlayImmediate];
+    if (syncTxImmediate) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        metalLayerImmediate.presentsWithTransaction = YES;
+    }
     if (behindBlurImmediate || hasUnderlayImmediate)
         [self.metalView syncBehindWindowBlur:behindBlurImmediate darkMode:darkImmediate hasUnderlay:hasUnderlayImmediate];
     bool submitted = _renderer.renderImmediate(_drawList, options.waitForCompletion, std::move(onGpuDone));
-    if (!behindBlurImmediate && !hasUnderlayImmediate)
+    if (!behindBlurImmediate && !hasUnderlayImmediate &&
+        (submitted || (!_presentedHasUnderlay && !_presentedBehindBlur)))
         [self.metalView syncBehindWindowBlur:NO darkMode:darkImmediate hasUnderlay:NO];
+    if (submitted) [self recordPresentedBackdrop:behindBlurImmediate hasUnderlay:hasUnderlayImmediate];
     [self syncPopupAfterRender];
+    if (syncTxImmediate) [CATransaction commit];
     [CATransaction flush];
+    if (syncTxImmediate) metalLayerImmediate.presentsWithTransaction = prevPresentsImmediate;
 
     if (!submitted) {
         lg::FrameSubmissionResult res{hidden ? lg::FrameSubmissionStatus::WindowHidden : lg::FrameSubmissionStatus::Failed,
@@ -2674,13 +2706,33 @@ static NSCursor* nsCursorForShape(lg::CursorShape shape) {
     const BOOL behindBlur = (_drawList.backdrop.style == (uint32_t)lg::BackdropStyle::BehindWindowBlur);
     const BOOL darkBackdrop = (_drawList.backdrop.darkMode != 0u);
     const BOOL hasUnderlay = (_drawList.underlayPunchoutRect.w > 0.f && _drawList.underlayPunchoutRect.h > 0.f);
+    // Synchronize Metal presentation with Core Animation whenever the underlay
+    // punchout moves or layer opacity changes, so child-view geometry,
+    // CAMetalLayer.opaque, and the new Metal drawable commit atomically.
+    CAMetalLayer* metalLayer = self.metalView.metalLayer;
+    const BOOL prevPresents = metalLayer ? metalLayer.presentsWithTransaction : NO;
+    const BOOL syncTx =
+        metalLayer && !prevPresents &&
+        [self needsTransactionSyncForBehindBlur:behindBlur hasUnderlay:hasUnderlay];
+    if (syncTx) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        metalLayer.presentsWithTransaction = YES;
+    }
     if (behindBlur || hasUnderlay)
         [self.metalView syncBehindWindowBlur:behindBlur darkMode:darkBackdrop hasUnderlay:hasUnderlay];
     const bool rendered = _renderer.renderIfChanged(_drawList);
-    if (!behindBlur && !hasUnderlay)
+    if (!behindBlur && !hasUnderlay &&
+        (rendered || (!_presentedHasUnderlay && !_presentedBehindBlur)))
         [self.metalView syncBehindWindowBlur:NO darkMode:darkBackdrop hasUnderlay:NO];
+    if (rendered) [self recordPresentedBackdrop:behindBlur hasUnderlay:hasUnderlay];
     _unchangedFrames = rendered ? 0 : (_unchangedFrames + 1);
     [self syncPopupAfterRender];
+    if (syncTx) {
+        [CATransaction commit];
+        [CATransaction flush];
+        metalLayer.presentsWithTransaction = prevPresents;
+    }
     if (!self.app || [self pauseSettledFrame]) return;
     // Legacy callers opt into idle explicitly. Unchanged pixels alone cannot
     // justify stopping tick().
