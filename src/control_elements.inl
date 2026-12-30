@@ -464,8 +464,6 @@ public:
         shape.stretchX = pose.stretch.x;
         shape.stretchY = pose.stretch.y;
         motion_.applyShinePoint(cmd);
-        if (active && dragStretchStyle==DragStretchStyle::Liquid)
-            detail::paintContactLens(ctx,out,cmd,cmd.pressAmount);
     }
 };
 
@@ -518,7 +516,7 @@ class GlassButton {
     bool touchSizing = false;
     bool originalTouch = false; // Original motion and symbol dimming on a single glass surface.
     bool searchMotion = false; // Search controls keep their own lift and HDR envelope.
-    bool contactLens = true; // Use a separate refracting surface above the label.
+    bool contactLens = false; // Kept for source compatibility. Buttons draw a single surface.
     bool nativeGlassCapsule = false; // Authentic macOS 27 .glass capsule (steady hover, crisp rim/shadow, press darken).
     bool emphasized = false; // Accent-tinted primary .glass capsule when nativeGlassCapsule is true.
     std::optional<Vec4> backgroundColor, borderColor;
@@ -806,8 +804,6 @@ class GlassButton {
         if (liquid)
             content.transform(out, visualR.center(), pose.contentScale(), clip,
                               paintedGlass ? &glassLayer[firstGlass] : nullptr);
-        if (paintedGlass && contactLens && !originalTouch && liquid && motion)
-            detail::paintContactLens(ctx,out,glassLayer[firstGlass],interaction_.effectivePress(true));
     }
 };
 

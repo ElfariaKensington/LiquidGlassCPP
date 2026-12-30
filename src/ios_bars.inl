@@ -239,8 +239,6 @@ protected:
         surface.shapes[0].stretchY = pose.stretch.y;
         touch_.applyShinePoint(surface);
         if (searchMotion && !reduced_ && !c.reducedMotion) touch_.lightContact(surface);
-        if (!searchMotion && !reduced_ && dragStretchStyle==DragStretchStyle::Liquid)
-            detail::paintContactLens(c,out,surface,surface.pressAmount);
         return {r.center(),pose};
     }
     void paintContact(const ElementContext& c, DrawList& out, Rect rect, const std::string& id,

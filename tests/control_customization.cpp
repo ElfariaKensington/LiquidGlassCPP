@@ -261,7 +261,7 @@ static void classicGlassButtonTouchDownAndDrag() {
     assert(out.glassOverlay.size() == 1);
     assert(out.glassOverlay[0].pressAmount == 1.0f);
     assert(out.glassOverlay[0].shapes[0].scale < 0.99f);
-    assert(out.glassTopLens.size() == 1 && out.glassTopLens[0].lensContentScale == .89f);
+    assert(out.glassTopLens.empty() && out.glassOverlay[0].lensContentScale == 0);
     assert(out.texts[0].drawScale < 0.99f);
 }
 
@@ -286,13 +286,7 @@ static void roundShineCapture() {
             const auto& s = g.shapes[0];
             float dx = g.pointerX - s.cx, dy = g.pointerY - s.cy;
             assert(g.pressAmount > .99f && !key.state().pressed);
-            assert(out.glassTopLens.size() == (reduced ? 0u : 1u));
-            if (!reduced) {
-                const auto& lens = out.glassTopLens.front();
-                assert(lens.lensContentScale == .89f && lens.lensAxisScale == 1);
-                assert(lens.shapes[0].cx == s.cx && lens.shapes[0].cy == s.cy);
-                assert(near(lens.refractionHeight, .102f * 2 * s.hy * s.scale));
-            }
+            assert(out.glassTopLens.empty() && g.lensContentScale == 0);
             assert(near(std::hypot(dx/(s.hx*s.stretchX), dy/(s.hy*s.stretchY)), s.scale));
             assert(dx*(p.x-s.cx) + dy*(p.y-s.cy) > 0);
         }

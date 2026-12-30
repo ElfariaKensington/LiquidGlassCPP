@@ -403,11 +403,12 @@ static void keyTravel() {
     DrawList dl;
     key.draw({},dl);
     auto press=dl.glassMain.at(0).shapes[0];
-    assert(dl.glassTopLens.size()==1 && dl.glassTopLens.front().lensContentScale==.89f);
+    assert(dl.glassTopLens.empty() && dl.glassMain.at(0).lensContentScale==0);
     assert(press.scale>1.15f && press.scale<1.20f);
     key.input(pointer(E::MouseMove,40,144));
     for (int i=0;i<36;++i) key.tick(1.f/60);
     dl.clear(); key.draw({},dl);
+    assert(dl.glassTopLens.empty());
     auto pull=dl.glassMain.at(0).shapes[0];
     assert(pull.cy>61 && pull.cy<65 && pull.scale*pull.stretchX<1.02f);
     assert(pull.scale*pull.stretchY>1.30f && pull.scale*pull.stretchY<1.39f);

@@ -380,7 +380,7 @@ public:
     }
     explicit Controls(bool previewKeyboard=false) {
         search.previewKeyboard=previewKeyboard;
-        window.title="Glass Controls 2.9.5";
+        window.title="Glass Controls 2.9.6";
         window.defaultWidth=402;
         window.defaultHeight=840;
         window.minWidth=320;
@@ -567,6 +567,7 @@ public:
             tap(reset.bounds().center());run(60);
             tap(tab("places")); save("places");
             down(heart.frame.center()); move(heart.frame.center()+Vec2{-90,135}); save("heart",24);
+            if (!list.glassTopLens.empty()) return 34;
             up(heart.frame.center()+Vec2{-90,135});
             if (liked[place]) return 4;
             tap(tab("keypad")); save("keypad");

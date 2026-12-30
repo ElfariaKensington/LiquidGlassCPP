@@ -360,7 +360,6 @@ void LiquidGlassDemoApp::drawGalleryScene(const lg::ElementContext& ctx, lg::Dra
                                                  audioPlaySpring_.hover.value, audioPlaySpring_.press.value, 0.0f, audioPlaySpring_.scale.value);
         playG.fillColor = lg::Vec4::rgba(1, 1, 1, 0.24f);
         out.glassMain.push_back(playG);
-        lg::detail::paintContactLens(ctx, out, playG, playG.pressAmount);
         lg::putTextCmd(ctx, out, audioPlaying_ ? "sf:pause.fill" : "sf:play.fill",
                        cachedAudioPlayBtn_.center().x + (audioPlaying_ ? 0.0f : 1.5f),
                        cachedAudioPlayBtn_.center().y, 17.0f, lg::FontWeight::Bold, lg::Vec4::rgba(1, 1, 1, 0.98f), 1, 1);

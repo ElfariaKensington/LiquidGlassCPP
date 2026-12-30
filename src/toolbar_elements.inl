@@ -187,10 +187,9 @@ inline ToolbarTransform drawToolbarSurface(const ElementContext &c, DrawList &ou
     if (!c.custom || !c.custom->globalGlass.hoverRimBias) glass.hoverRimBias = .97f;
     applyGlassOverride(glass, glassStyle);
     if (!interactive) glass.hoverAmount = glass.pressAmount = 0;
-    if (c.windowActive) {
+    if (c.windowActive)
         out.glassMain.push_back(glass);
-        detail::paintContactLens(c, out, glass, glass.pressAmount);
-    } else {
+    else {
         // Inactive toolbar groups flatten into neutral material. Keep a thin
         // perimeter and allow the window backdrop to show through.
         const bool black = c.darkMode && c.blackBackdrop && !c.frostedToolbar;

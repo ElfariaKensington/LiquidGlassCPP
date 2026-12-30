@@ -291,7 +291,6 @@ public:
                  (backgroundStyle == BackgroundStyle::Automatic && state_.pressed))
         {
             glassEffect(c, out, r, Glass::regular().interactive(), {}, {}, state(), overlay, config.glass);
-            detail::paintContactLens(c,out,(overlay ? out.glassOverlay : out.glassMain).back(),lift());
         }
         const auto theme = themeFor(c);
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
