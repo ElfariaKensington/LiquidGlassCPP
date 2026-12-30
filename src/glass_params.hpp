@@ -53,7 +53,7 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimHighlightAmount = darkMode ? 0.56f : 0.78f;
             p.rimSpreadRad       = 2.15f;
             p.bleedAmount        = 0.0f;
-            p.dispersion         = 0.0f;
+            p.dispersion         = 1.4f;
             p.shadowOffsetY      = 3.0f;
             p.shadowBlur         = 12.0f;
             p.shadowAlpha        = darkMode ? 0.16f : 0.045f;
@@ -74,7 +74,7 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             p.rimHighlightAmount = darkMode ? 0.26f : 0.46f;
             p.rimSpreadRad       = 1.60f;
             p.bleedAmount        = 0.0f;
-            p.dispersion         = 0.0f;
+            p.dispersion         = 1.4f;
             p.shadowOffsetY      = 3.0f;
             p.shadowBlur         = 12.0f;
             p.shadowAlpha        = darkMode ? 0.15f : 0.045f;
@@ -149,19 +149,19 @@ inline GlassOpticalParams makeGlassParams(GlassVariant variant, bool darkMode, V
             break;
 
         case GlassVariant::LensKnob:
-            // Calibrated to live macOS 27.3 LiftLayer glassBackground/glassForeground CAFilter ratios:
-            // blur=0, fillColor alpha=0 (crystal clear), smooth 5-tap spectral dispersion (~0.85pt peak).
-            p.refractionAmount   = 5.2f;
-            p.refractionHeight   = 4.2f;
+            // Calibrated to live iOS 26/27 & macOS 27.3 LiftLayer glassBackground/glassForeground:
+            // blur=0, fillColor alpha=0 (crystal clear), curved bevel refraction + Cauchy RGB spectral dispersion.
+            p.refractionAmount   = 9.5f;
+            p.refractionHeight   = 7.5f;
             p.blurMix            = 0.0f;
-            p.saturation         = 1.04f;
+            p.saturation         = 1.06f;
             p.faceWhite          = 1.00f;
             p.faceBlack          = 0.00f;
             p.maxLuma            = 1.00f;
-            p.rimHighlightAmount = darkMode ? 0.34f : 0.48f;
+            p.rimHighlightAmount = darkMode ? 0.52f : 0.48f;
             p.rimSpreadRad       = 1.57f;
             p.bleedAmount        = 0.0f;
-            p.dispersion         = darkMode ? 0.85f : 0.85f;
+            p.dispersion         = 2.8f;
             p.shadowOffsetY      = 5.0f;
             p.shadowBlur         = 10.5f;
             p.shadowAlpha        = darkMode ? 0.42f : 0.048f;

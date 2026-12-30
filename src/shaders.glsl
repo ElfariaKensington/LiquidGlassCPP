@@ -506,11 +506,13 @@ void main() {
         float sH = clamp(hPt / 45.5, 0.42, 1.25);
 
         float s = 1.0 - u;
-        float bevelSlope = s * s * sqrt(max(0.0, s));
+        float edgeSlope = s * s * sqrt(max(0.0, s));
+        float bevelSlope = edgeSlope;
         vec2 refractPt = -n * bevelSlope * cmd.refractionAmount;
+        vec2 fromCenter = vec2(0.0);
 
         if (cmd.shapeCount == 1u) {
-            vec2 fromCenter = pt - cmd.shapes[0].posHalf.xy;
+            fromCenter = pt - cmd.shapes[0].posHalf.xy;
             if (cmd.lensContentScale > 0.0) {
                 // Inverse mapping along the rail must stay monotone. Ease
                 // compression out towards the tips without sampling past
@@ -545,21 +547,26 @@ void main() {
         // Logical +Y is DOWN, OpenGL texture +V is UP -> negate Y when converting pt offset to UV offset
         vec2 baseUV = vTexUV + vec2(refractPt.x, -refractPt.y) / viewport;
 
-        float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
+        // Physical Cauchy chromatic dispersion across the curved bevel (radial + normal split
+        // so both horizontal and vertical high-contrast strokes separate into crisp RGB fringes
+        // while uniform white stays energy-conserving white).
+        float dispBandU = clamp(distIn / max(1.0, H * 1.45), 0.0, 1.0);
         float ds = 1.0 - dispBandU;
-        float dispScale = cmd.dispersion * (bevelSlope * 0.85 + ds * ds * 0.38);
+        float dispScale = cmd.dispersion * (max(bevelSlope, edgeSlope) * 1.25 + ds * ds * 0.45) * lensFade;
         vec3 glassCol;
         if (dispScale > 0.02) {
-            vec2 dUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
-            vec3 s0 = texture(sharpTex, clamp(baseUV + dUV * 1.15, vec2(0.0005), vec2(0.9995))).rgb;
-            vec3 s1 = texture(sharpTex, clamp(baseUV + dUV * 0.55, vec2(0.0005), vec2(0.9995))).rgb;
+            vec2 radDir = (length(fromCenter) > 1.0) ? normalize(fromCenter) : vec2(0.0);
+            vec2 dispDir = normalize(-n * 0.82 - radDir * 0.36);
+            vec2 dUV = vec2(dispDir.x, -dispDir.y) * dispScale / viewport;
+            vec3 s0 = texture(sharpTex, clamp(baseUV + dUV * 1.05, vec2(0.0005), vec2(0.9995))).rgb;
+            vec3 s1 = texture(sharpTex, clamp(baseUV + dUV * 0.50, vec2(0.0005), vec2(0.9995))).rgb;
             vec3 s2 = texture(sharpTex, clamp(baseUV,              vec2(0.0005), vec2(0.9995))).rgb;
-            vec3 s3 = texture(sharpTex, clamp(baseUV - dUV * 0.55, vec2(0.0005), vec2(0.9995))).rgb;
-            vec3 s4 = texture(sharpTex, clamp(baseUV - dUV * 1.15, vec2(0.0005), vec2(0.9995))).rgb;
+            vec3 s3 = texture(sharpTex, clamp(baseUV - dUV * 0.50, vec2(0.0005), vec2(0.9995))).rgb;
+            vec3 s4 = texture(sharpTex, clamp(baseUV - dUV * 1.05, vec2(0.0005), vec2(0.9995))).rgb;
             glassCol = vec3(
-                s0.r * 0.34 + s1.r * 0.42 + s2.r * 0.24,
-                s1.g * 0.16 + s2.g * 0.68 + s3.g * 0.16,
-                s2.b * 0.24 + s3.b * 0.42 + s4.b * 0.34
+                s0.r * 0.62 + s1.r * 0.34 + s2.r * 0.04,
+                s1.g * 0.14 + s2.g * 0.72 + s3.g * 0.14,
+                s2.b * 0.04 + s3.b * 0.34 + s4.b * 0.62
             );
         } else {
             glassCol = texture(sharpTex, clamp(baseUV, vec2(0.0005), vec2(0.9995))).rgb;
@@ -597,7 +604,8 @@ void main() {
         // Refract the underlying HDR highlight without clipping it during SDR rim shading.
         vec3 highlight = max(glassCol - 1.0, vec3(0.0,0.0,0.0));
         glassCol -= highlight;
-        glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
+        float dispChroma = ds * ds * clamp(cmd.dispersion / 2.4, 0.0, 1.5) * lensFade;
+        glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation + dispChroma * 0.45, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
         float ringOff = 9.2 * sH;
@@ -630,7 +638,12 @@ void main() {
         float crispEdge = exp(-pow((distIn - 0.95 * sH) / (0.48 * sH), 2.0)) * lensFade;
         if (!dark) {
             float tbSpec = pow(max(0.0, abs(n.y)), 1.95);
-            glassCol = clamp(glassCol + vec3(0.072 * crispEdge * tbSpec), 0.0, 1.0);
+            float crispRim = exp(-pow((distIn - 0.55) / 0.55, 2.0)) * lensFade;
+            float lTL = max(0.0, dot(n, normalize(vec2(-0.68, -0.73))));
+            float lBR = max(0.0, dot(n, normalize(vec2( 0.68,  0.73))));
+            float lRimMod = 0.42 + 0.34 * abs(n.y) + 0.28 * pow(lTL, 2.2) + 0.22 * pow(lBR, 2.4);
+            float lRimGain = clamp(cmd.rimHighlightAmount, 0.0, 2.0) * 0.88;
+            glassCol = clamp(glassCol + vec3(0.11 * crispEdge * tbSpec) + vec3(0.97, 0.99, 1.0) * (crispRim * lRimGain * lRimMod), 0.0, 1.0);
             float tbTail = exp(-pow((distIn - 1.55 * sH) / (0.48 * sH), 2.0)) * pow(max(0.0, abs(n.y)), 3.2) * lensFade;
             glassCol *= (1.0 - tbTail * vec3(0.010, 0.004, -0.012));
         }
@@ -655,8 +668,8 @@ void main() {
         float upperSub = smoothstep(0.10, -0.45, n.y);
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
-        float dispVis = clamp(cmd.dispersion / 0.85, 0.0, 1.6) * lensFade;
-        if (cmd.lensContentScale > 0.0) dispVis *= 0.20;
+        float dispVis = clamp(cmd.dispersion / 2.4, 0.0, 1.6) * lensFade;
+        if (cmd.lensContentScale > 0.0) dispVis *= 0.65;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;
@@ -667,7 +680,7 @@ void main() {
             vec3 absCool = coolW * lowerGain * vec3(0.125, 0.032, 0.012);
             vec3 absApex = apexW * vec3(0.225, 0.062, 0.018);
             glassCol *= (1.0 - clamp(absWarm + absCool + absApex, 0.0, 0.42));
-            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(cmd.dispersion / 0.85, 0.0, 1.6));
+            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(cmd.dispersion / 2.4, 0.0, 1.6));
         } else {
             glassCol += vec3(0.135, 0.090, 0.018) * warmW;
             glassCol += vec3(0.018, 0.110, 0.160) * (coolW + apexW * 0.75);
@@ -675,7 +688,7 @@ void main() {
             float dTL = max(0.0, dot(n, normalize(vec2(-0.68, -0.73))));
             float dBR = max(0.0, dot(n, normalize(vec2( 0.68,  0.73))));
             float rimMod = 0.44 + 0.32 * abs(n.y) + 0.24 * pow(dTL, 2.4) + 0.18 * pow(dBR, 2.6);
-            glassCol += vec3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
+            glassCol += vec3(0.96, 0.98, 1.0) * (crispDark * clamp(cmd.rimHighlightAmount, 0.0, 2.0) * rimMod);
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0) + highlight;

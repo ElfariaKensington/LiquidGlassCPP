@@ -85,7 +85,8 @@ void switchTest() {
     DrawList pressed;
     s.draw({}, pressed);
     const auto& lens = pressed.glassOverlay.at(0);
-    check(lens.lensContentScale == .89f && lens.lensAxisScale == 1 && lens.dispersion == .85f);
+    check(lens.lensContentScale == .89f && lens.lensAxisScale == 1 &&
+          lens.dispersion == makeGlassParams(GlassVariant::LensKnob, false).dispersion);
     check(s.input(E::signal(E::Cancel)));
     s.config.trackWidth = 80;
     s.config.knobWidth = 28;

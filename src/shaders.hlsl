@@ -491,11 +491,13 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         float sH = clamp(hPt / 45.5, 0.42, 1.25);
 
         float s = 1.0 - u;
-        float bevelSlope = s * s * sqrt(max(0.0, s));
+        float edgeSlope = s * s * sqrt(max(0.0, s));
+        float bevelSlope = edgeSlope;
         float2 refractPt = -n * bevelSlope * refractionAmount;
+        float2 fromCenter = float2(0.0, 0.0);
 
         if (shapeCount == 1u) {
-            float2 fromCenter = pt - float2(shapes[0].cx, shapes[0].cy);
+            fromCenter = pt - float2(shapes[0].cx, shapes[0].cy);
             if (lensContentScale > 0.0) {
                 // Inverse mapping along the rail must stay monotone. Ease
                 // compression out towards the tips without sampling past
@@ -529,21 +531,23 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         }
         float2 baseUV = inp.uv + refractPt / viewport;
 
-        float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
+        float dispBandU = clamp(distIn / max(1.0, H * 1.45), 0.0, 1.0);
         float ds = 1.0 - dispBandU;
-        float dispScale = dispersion * (bevelSlope * 0.85 + ds * ds * 0.38);
+        float dispScale = dispersion * (max(bevelSlope, edgeSlope) * 1.25 + ds * ds * 0.45) * lensFade;
         float3 glassCol;
         if (dispScale > 0.02) {
-            float2 dUV = (-n * dispScale) / viewport;
-            float3 s0 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 1.15, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
-            float3 s1 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 0.55, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float2 radDir = (length(fromCenter) > 1.0) ? normalize(fromCenter) : float2(0.0, 0.0);
+            float2 dispDir = normalize(-n * 0.82 - radDir * 0.36);
+            float2 dUV = (dispDir * dispScale) / viewport;
+            float3 s0 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 1.05, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s1 = sharpTex.Sample(linearClamp, clamp(baseUV + dUV * 0.50, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
             float3 s2 = sharpTex.Sample(linearClamp, clamp(baseUV,              float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
-            float3 s3 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 0.55, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
-            float3 s4 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 1.15, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s3 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 0.50, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
+            float3 s4 = sharpTex.Sample(linearClamp, clamp(baseUV - dUV * 1.05, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
             glassCol = float3(
-                s0.r * 0.34 + s1.r * 0.42 + s2.r * 0.24,
-                s1.g * 0.16 + s2.g * 0.68 + s3.g * 0.16,
-                s2.b * 0.24 + s3.b * 0.42 + s4.b * 0.34
+                s0.r * 0.62 + s1.r * 0.34 + s2.r * 0.04,
+                s1.g * 0.14 + s2.g * 0.72 + s3.g * 0.14,
+                s2.b * 0.04 + s3.b * 0.34 + s4.b * 0.62
             );
         } else {
             glassCol = sharpTex.Sample(linearClamp, clamp(baseUV, float2(0.0005, 0.0005), float2(0.9995, 0.9995))).rgb;
@@ -581,7 +585,8 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         // Refract the underlying HDR highlight without clipping it during SDR rim shading.
         float3 highlight = max(glassCol - 1.0, float3(0.0,0.0,0.0));
         glassCol -= highlight;
-        glassCol = adjustSaturation(glassCol, lerp(1.0, saturation, lensFade));
+        float dispChroma = ds * ds * clamp(dispersion / 2.4, 0.0, 1.5) * lensFade;
+        glassCol = adjustSaturation(glassCol, lerp(1.0, saturation + dispChroma * 0.45, lensFade));
         glassCol = lerp(glassCol, fillColor.rgb, fillColor.a * lensFade);
 
         float ringOff = 9.2 * sH;
@@ -614,7 +619,12 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         float crispEdge = exp(-pow((distIn - 0.95 * sH) / (0.48 * sH), 2.0)) * lensFade;
         if (!dark) {
             float tbSpec = pow(max(0.0, abs(n.y)), 1.95);
-            glassCol = clamp(glassCol + float3(0.072, 0.072, 0.072) * (crispEdge * tbSpec), 0.0, 1.0);
+            float crispRim = exp(-pow((distIn - 0.55) / 0.55, 2.0)) * lensFade;
+            float lTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
+            float lBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
+            float lRimMod = 0.42 + 0.34 * abs(n.y) + 0.28 * pow(lTL, 2.2) + 0.22 * pow(lBR, 2.4);
+            float lRimGain = clamp(rimHighlightAmount, 0.0, 2.0) * 0.88;
+            glassCol = clamp(glassCol + float3(0.11, 0.11, 0.11) * (crispEdge * tbSpec) + float3(0.97, 0.99, 1.0) * (crispRim * lRimGain * lRimMod), 0.0, 1.0);
             float tbTail = exp(-pow((distIn - 1.55 * sH) / (0.48 * sH), 2.0)) * pow(max(0.0, abs(n.y)), 3.2) * lensFade;
             glassCol *= (1.0 - tbTail * float3(0.010, 0.004, -0.012));
         }
@@ -639,8 +649,8 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
         float upperSub = smoothstep(0.10, -0.45, n.y);
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
-        float dispVis = clamp(dispersion / 0.85, 0.0, 1.6) * lensFade;
-        if (lensContentScale > 0.0) dispVis *= 0.20;
+        float dispVis = clamp(dispersion / 2.4, 0.0, 1.6) * lensFade;
+        if (lensContentScale > 0.0) dispVis *= 0.65;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;
@@ -651,7 +661,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             float3 absCool = coolW * lowerGain * float3(0.125, 0.032, 0.012);
             float3 absApex = apexW * float3(0.225, 0.062, 0.018);
             glassCol *= (1.0 - clamp(absWarm + absCool + absApex, 0.0, 0.42));
-            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(dispersion / 0.85, 0.0, 1.6));
+            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(dispersion / 2.4, 0.0, 1.6));
         } else {
             glassCol += float3(0.135, 0.090, 0.018) * warmW;
             glassCol += float3(0.018, 0.110, 0.160) * (coolW + apexW * 0.75);
@@ -659,7 +669,7 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
             float dTL = max(0.0, dot(n, normalize(float2(-0.68, -0.73))));
             float dBR = max(0.0, dot(n, normalize(float2( 0.68,  0.73))));
             float rimMod = 0.44 + 0.32 * abs(n.y) + 0.24 * pow(dTL, 2.4) + 0.18 * pow(dBR, 2.6);
-            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * 0.36 * rimMod);
+            glassCol += float3(0.96, 0.98, 1.0) * (crispDark * clamp(rimHighlightAmount, 0.0, 2.0) * rimMod);
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0) + highlight;
