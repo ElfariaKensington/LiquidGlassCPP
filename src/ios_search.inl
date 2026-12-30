@@ -88,6 +88,7 @@ public:
         configure(search_,"sf:magnifyingglass");
         search_.contactLens=false;
         configure(cancel_,"sf:xmark");
+        cancel_.contactLens=false;
         cancel_.configuration.background.hdrMaxHeadroom=1.38f;
         configure(bookmark_,"sf:bookmark");
         configure(results_,"sf:list.bullet");
@@ -253,8 +254,6 @@ public:
             if (c.reducedMotion || !c.windowActive) lift=0;
             field.shapes[0].scale=1+.044f*lift;
             detail::placeGlassShine(field,contact_);
-            // Refract the lifted field before union so the lens never covers the other control.
-            detail::paintContactLens(c,out,field,lift);
             if(lift>0 && field.hdrPressShine>0 && !c.darkMode){
                 // The long surface collects a narrow highlight at the finger.
                 // Keep the text editor, caret and selection in layout space.
