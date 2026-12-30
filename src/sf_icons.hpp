@@ -134,14 +134,51 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
     }
     if (name == "square.grid.2x2")
         return std::fabs(sdBox(std::fabs(x), std::fabs(y), .38f, .38f, .28f, .28f, .075f)) - .055f;
-    if (name == "house") {
+    if (name == "house" || name == "house.fill") {
         const float u = std::fabs(x);
+        if (name == "house.fill") {
+            const float roof = std::max(y + 0.04f, (u * 0.85f + (y + 0.68f) * 1.0f) > 0 ? -1.f : 1.f);
+            (void)roof;
+            const float gable = sdTri(x, y, 0.f, -0.74f, -0.82f, -0.02f, 0.82f, -0.02f);
+            const float body = sdBox(x, y, 0.f, 0.27f, 0.60f, 0.38f, 0.09f);
+            const float door = sdBox(x, y, 0.f, 0.44f, 0.17f, 0.26f, 0.05f);
+            const float chimney = sdBox(x, y, 0.43f, -0.44f, 0.09f, 0.18f, 0.03f);
+            return std::max(std::min({gable, body, chimney}), -door);
+        }
         return std::min({sdSeg(u,y,0,-.68f,.78f,-.02f,.06f),
                          sdSeg(u,y,.56f,-.19f,.56f,.61f,.06f),
                          sdSeg(u,y,.56f,.61f,.18f,.61f,.06f),
                          sdSeg(u,y,.18f,.61f,.18f,.08f,.06f),
                          sdSeg(u,y,.18f,.08f,0,.08f,.06f),
                          sdSeg(x,y,.45f,-.32f,.45f,-.55f,.06f)});
+    }
+    if (name == "dot.radiowaves.left.and.right") {
+        const float u = std::fabs(x);
+        float d = sdCircle(x, y, 0.f, 0.f, 0.145f);
+        for (float rad : {0.42f, 0.68f}) {
+            const float ring = std::fabs(sdCircle(u, y, 0.f, 0.f, rad)) - 0.068f;
+            const float wedge = std::fabs(y) - u * 0.92f;
+            d = std::min(d, std::max(ring, wedge));
+        }
+        return d;
+    }
+    if (name == "music.note") {
+        const float head1 = sdCircle(x, y, -0.34f, 0.46f, 0.18f);
+        const float head2 = sdCircle(x, y, 0.34f, 0.34f, 0.18f);
+        const float stem1 = sdSeg(x, y, -0.20f, 0.44f, -0.20f, -0.44f, 0.07f);
+        const float stem2 = sdSeg(x, y, 0.48f, 0.32f, 0.48f, -0.56f, 0.07f);
+        const float beam = sdSeg(x, y, -0.20f, -0.44f, 0.48f, -0.56f, 0.095f);
+        return std::min({head1, head2, stem1, stem2, beam});
+    }
+    if (name == "rectangle.stack.badge.music" || name == "rectangle.stack.badge.music.fill") {
+        const float card = sdBox(x, y, 0.f, 0.18f, 0.66f, 0.50f, 0.14f);
+        const float top1 = sdSeg(x, y, -0.46f, -0.46f, 0.46f, -0.46f, 0.055f);
+        const float top2 = sdSeg(x, y, -0.30f, -0.64f, 0.30f, -0.64f, 0.05f);
+        const float note = evalSymbolSDF("music.note", (x + 0.02f) / 0.54f, (y - 0.18f) / 0.54f) * 0.54f;
+        if (name == "rectangle.stack.badge.music.fill") {
+            return std::min({std::max(card, -note), top1, top2});
+        }
+        return std::min({std::fabs(card) - 0.06f, note, top1, top2});
     }
     if (name == "clock.arrow.circlepath") {
         const float ring = std::fabs(sdCircle(x,y,.04f,0,.67f)) - .06f;
@@ -630,8 +667,10 @@ inline float evalSymbolSDF(const std::string& name, float x, float y) {
         return std::min(sdBox(x,y,-.22f,0,.48f,.43f,.10f),
                         sdTri(x,y,.22f,0,.73f,-.39f,.73f,.39f));
     }
-    if (name == "mic.fill") {
-        return std::min({sdBox(x,y,0,-.22f,.24f,.49f,.23f),
+    if (name == "mic" || name == "mic.fill") {
+        const float cap = sdBox(x,y,0,-.22f,.23f,.48f,.22f);
+        const float head = (name == "mic") ? (std::fabs(cap) - .06f) : cap;
+        return std::min({head,
             std::max(std::fabs(sdCircle(x,y,0,-.04f,.45f))-.065f,-y-.06f),
             sdSeg(x,y,0,.40f,0,.70f,.065f),sdSeg(x,y,-.30f,.70f,.30f,.70f,.065f)});
     }

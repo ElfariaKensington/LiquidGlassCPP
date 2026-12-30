@@ -739,11 +739,13 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         // Pass A (Apple @0 glassBackground): tight outer meniscus bevel (height = 0.10*h ~ 4.55pt on Window)
         // Keeps underlying ControlPill top/bottom borders (d=4.75pt) & left curve (d=7.25pt) intact & continuous!
         float s = 1.0 - u;
-        float bevelSlope = s * s * sqrt(max(0.0, s));
+        float edgeSlope = s * s * sqrt(max(0.0, s));
+        float bevelSlope = edgeSlope;
         float2 refractPt = -n * bevelSlope * cmd.refractionAmount;
+        float2 fromCenter = float2(0.0);
 
         if (cmd.shapeCount == 1u) {
-            float2 fromCenter = pt - float2(cmd.shapes[0].cx, cmd.shapes[0].cy);
+            fromCenter = pt - float2(cmd.shapes[0].cx, cmd.shapes[0].cy);
             if (cmd.lensContentScale > 0.0) {
                 // Inverse mapping along the rail must stay monotone. Ease
                 // compression out towards the tips without sampling past
@@ -777,25 +779,28 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         }
         float2 baseUV = sourceUV + refractPt / viewport;
 
-        // 5-tap smooth Cauchy spectral dispersion across outer glassForeground edge band (0..0.165*h ~ 7.5pt)
-        // Gives silk-smooth blue-outer / amber-inner prism on dragged text AND micro-fringe on ControlPill borders!
-        float dispBandU = clamp(distIn / max(1.0, H * 1.65), 0.0, 1.0);
+        // Physical Cauchy chromatic dispersion across the curved bevel (radial + normal split
+        // so both horizontal and vertical high-contrast strokes separate into crisp RGB fringes
+        // while uniform white stays energy-conserving white).
+        float dispBandU = clamp(distIn / max(1.0, H * 1.45), 0.0, 1.0);
         float ds = 1.0 - dispBandU;
-        float dispScale = cmd.dispersion * (bevelSlope * 0.85 + ds * ds * 0.38);
+        float dispScale = cmd.dispersion * (max(bevelSlope, edgeSlope) * 1.25 + ds * ds * 0.45) * lensFade;
         float3 vbg = virtualBackdropRgb(dark);
         float4 c0Raw = sharpTex.sample(lensSamp, clamp(baseUV, float2(0.0005), float2(0.9995)));
         float lensBgA = clamp(c0Raw.a, 0.0, 1.0);
         float3 glassCol;
         if (dispScale > 0.02) {
-            float2 dUV = (-n * dispScale) / viewport;
-            float3 cM2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV - dUV,        float2(0.0005), float2(0.9995))), vbg);
+            float2 radDir = (length(fromCenter) > 1.0) ? normalize(fromCenter) : float2(0.0);
+            float2 dispDir = normalize(-n * 0.82 - radDir * 0.36);
+            float2 dUV = (dispDir * dispScale) / viewport;
+            float3 cM2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV - dUV * 1.05, float2(0.0005), float2(0.9995))), vbg);
             float3 cM1 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV - dUV * 0.50, float2(0.0005), float2(0.9995))), vbg);
             float3 c0  = flattenPremul(c0Raw, vbg);
             float3 cP1 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV + dUV * 0.50, float2(0.0005), float2(0.9995))), vbg);
-            float3 cP2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV + dUV,        float2(0.0005), float2(0.9995))), vbg);
-            glassCol.r = cM2.r * 0.04 + c0.r * 0.14 + cP1.r * 0.38 + cP2.r * 0.44;
-            glassCol.g = cM2.g * 0.06 + cM1.g * 0.24 + c0.g * 0.40 + cP1.g * 0.24 + cP2.g * 0.06;
-            glassCol.b = cM2.b * 0.42 + cM1.b * 0.38 + c0.b * 0.16 + cP1.b * 0.04;
+            float3 cP2 = flattenPremul(sharpTex.sample(lensSamp, clamp(baseUV + dUV * 1.05, float2(0.0005), float2(0.9995))), vbg);
+            glassCol.r = cP2.r * 0.62 + cP1.r * 0.34 + c0.r * 0.04;
+            glassCol.g = cM1.g * 0.14 + c0.g * 0.72 + cP1.g * 0.14;
+            glassCol.b = c0.b * 0.04 + cM1.b * 0.34 + cM2.b * 0.62;
         } else {
             glassCol = flattenPremul(c0Raw, vbg);
         }
@@ -835,7 +840,8 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         // Refract the underlying HDR highlight without clipping it during SDR rim shading.
         float3 highlight = max(glassCol - 1.0, float3(0.0,0.0,0.0));
         glassCol -= highlight;
-        glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation, lensFade));
+        float dispChroma = ds * ds * clamp(cmd.dispersion / 2.4, 0.0, 1.5) * lensFade;
+        glassCol = adjustSaturation(glassCol, mix(1.0, cmd.saturation + dispChroma * 0.45, lensFade));
         glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a * lensFade);
 
         // 1. Apple glassBackground ringShadow (upper/shoulder crescent) + recessed curved side-cap meniscus depth
@@ -914,8 +920,8 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         float upperSub = smoothstep(0.10, -0.45, n.y);
         float subBand  = exp(-pow((distIn - 4.75 * sH) / (1.15 * sH), 2.0)) * capMask * 0.14 * upperSub;
 
-        float dispVis = clamp(cmd.dispersion / 0.85, 0.0, 1.6) * lensFade;
-        if (cmd.lensContentScale > 0.0) dispVis *= 0.20;
+        float dispVis = clamp(cmd.dispersion / 2.4, 0.0, 1.6) * lensFade;
+        if (cmd.lensContentScale > 0.0) dispVis *= 0.65;
         float warmW = (max(0.0,  quad) * warmBand + max(0.0, -quad) * subBand) * dispVis;
         float coolW = (max(0.0, -quad) * coolBand + max(0.0,  quad) * subBand) * dispVis;
         float apexW = apexMask * apexBand * dispVis;
@@ -927,7 +933,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float3 absCool = coolW * lowerGain * float3(0.125, 0.032, 0.012);
             float3 absApex = apexW * float3(0.225, 0.062, 0.018);
             glassCol *= (1.0 - clamp(absWarm + absCool + absApex, 0.0, 0.42));
-            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(cmd.dispersion / 0.85, 0.0, 1.6));
+            glassCol.g *= (1.0 - coatPinch * 0.026 * clamp(cmd.dispersion / 2.4, 0.0, 1.6));
         } else {
             glassCol += float3(0.135, 0.090, 0.018) * warmW;
             glassCol += float3(0.018, 0.110, 0.160) * (coolW + apexW * 0.75);
