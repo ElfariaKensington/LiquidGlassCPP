@@ -732,7 +732,12 @@ float4 glass_frag(FullscreenOut inp) : SV_Target {
     }
 
     float3 glassCol = adjustSaturation(refracted, saturation);
-    glassCol = glassCol * (faceWhite - faceBlack) + faceBlack;
+    float effFaceBlack = faceBlack;
+    if (!dark && !menu && !popover && effFaceBlack > 0.001) {
+        float bgLuma = dot(sampleDualBlur(inp.uv, 1.0), float3(0.2126, 0.7152, 0.0722));
+        effFaceBlack *= lerp(0.14, 1.0, smoothstep(0.06, 0.46, bgLuma));
+    }
+    glassCol = glassCol * (faceWhite - effFaceBlack) + effFaceBlack;
 
     float luma = dot(glassCol, float3(0.2126, 0.7152, 0.0722));
     if (luma > maxLuma) {

@@ -999,7 +999,12 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
 #endif
     // Face color matrix
     float3 glassCol = adjustSaturation(refracted, cmd.saturation);
-    glassCol = glassCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
+    float effFaceBlack = cmd.faceBlack;
+    if (!dark && !menu && !popover && effFaceBlack > 0.001) {
+        float bgLuma = dot(sampleDualBlur(sharpTex, blurMedTex, blurHeavyTex, in.uv, 1.0), float3(0.2126, 0.7152, 0.0722));
+        effFaceBlack *= mix(0.14, 1.0, smoothstep(0.06, 0.46, bgLuma));
+    }
+    glassCol = glassCol * (cmd.faceWhite - effFaceBlack) + effFaceBlack;
 
     // SDR luminance compression
     float luma = dot(glassCol, float3(0.2126, 0.7152, 0.0722));

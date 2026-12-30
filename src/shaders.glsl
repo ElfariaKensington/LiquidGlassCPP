@@ -751,7 +751,12 @@ void main() {
     }
 
     vec3 glassCol = adjustSaturation(refracted, cmd.saturation);
-    glassCol = glassCol * (cmd.faceWhite - cmd.faceBlack) + cmd.faceBlack;
+    float effFaceBlack = cmd.faceBlack;
+    if (!dark && !menu && !popover && effFaceBlack > 0.001) {
+        float bgLuma = dot(sampleDualBlur(vTexUV, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        effFaceBlack *= mix(0.14, 1.0, smoothstep(0.06, 0.46, bgLuma));
+    }
+    glassCol = glassCol * (cmd.faceWhite - effFaceBlack) + effFaceBlack;
 
     float luma = dot(glassCol, vec3(0.2126, 0.7152, 0.0722));
     if (luma > cmd.maxLuma) {
