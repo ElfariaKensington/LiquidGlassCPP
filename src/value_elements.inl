@@ -146,7 +146,6 @@ template<class D, class T, class Config> class ValueControl {
             if (vertical) std::swap(sx, sy);
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
                                     c.showButtonFocusRings && state_.focused, 1, sx, sy);
-            if constexpr (std::is_same_v<Config, SliderConfig>) configureSliderLens(cmd, c);
             applyGlassOverride(cmd, style, variant == GlassVariant::LensKnob && c.windowActive);
             if (cmd.lensContentScale > 0) cmd.lensSoftness = 5.f * (1-t);
             detail::fadeBubble(cmd, t);

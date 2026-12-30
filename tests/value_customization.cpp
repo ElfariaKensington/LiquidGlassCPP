@@ -26,8 +26,9 @@ void sliderOptics() {
         const auto& layer = overlay ? out.glassTopLens : out.glassOverlay;
         check(layer.size()==1 && out.glassTopLens.size()+out.glassOverlay.size()==1);
         const auto& lens=layer.front();
-        check(lens.lensContentScale==.64f && lens.lensAxisScale==1);
-        check(std::abs(lens.refractionAmount-28*.296f)<.001f);
+        const auto bubble = makeGlassCmd(c, {0,0,44,28}, 14, GlassVariant::LensKnob);
+        check(lens.lensContentScale == bubble.lensContentScale && lens.lensAxisScale == bubble.lensAxisScale);
+        check(lens.refractionAmount == bubble.refractionAmount && lens.refractionHeight == bubble.refractionHeight);
         check(std::abs(lens.shapes[0].cx-(14+222*value))<.001f);
     }
     AppCustomization custom;
@@ -64,7 +65,7 @@ void sliderTest() {
     check(out.uiMainRects.front().h == 6 && out.uiMainRects.at(4).fillColor.x == 1);
     check(out.glassOverlay.size() == 1 && out.glassOverlay.front().shapes[0].hx == 26);
     check(out.glassOverlay.front().blurMix == .25f);
-    check(out.glassOverlay.front().lensContentScale == .64f);
+    check(out.glassOverlay.front().lensContentScale == .89f);
     check(s.input(mouse(E::MouseMove, -10)) && s.value() == -10);
     check(s.input(key(KeyCode::Escape)) && s.value() == -4);
     check(changes == std::vector<float>{10, -10, -4} && edits == std::vector<bool>{true, false});

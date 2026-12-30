@@ -542,7 +542,7 @@ static void lensTravel() {
         assert(s.cx<slider.thumbRect(0).center().x && s.cx>=slider.frame.x-1);
         assert(out.uiMainRects.front().x<slider.trackRect().x);
         assert(slider.trackRect().x==slider.frame.x);
-        assert(out.glassOverlay.front().lensContentScale==.64f);
+        assert(out.glassOverlay.front().lensContentScale==.89f);
         assert(s.hy>17 && out.glassOverlay.front().blurMix==0);
         slider.input(E::signal(E::FocusLost));
         for (int i=0;i<hz*4 && slider.needsAnimation();++i) slider.tick(1.f/hz);
