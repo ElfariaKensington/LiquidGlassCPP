@@ -106,7 +106,7 @@ class Toolbar : public internal::BarControl {
         if (id == titleAction && titleMenuProvider) {
             contextMenu.clear();
             contextMenu.items = titleMenuProvider();
-            openOverflow(plan.title,placement == ToolbarPlacement::Bottom);
+            openOverflow(plan.title,placement == ToolbarPlacement::Bottom,titleAction,{});
             return true;
         }
         if (id == more) {
@@ -123,7 +123,7 @@ class Toolbar : public internal::BarControl {
                 row.children = item->menu;
             }
             if (toolbarOverflowMenu) toolbarOverflowMenu(contextMenu.items);
-            openOverflow(plan.more,placement == ToolbarPlacement::Bottom);
+            openOverflow(plan.more,placement == ToolbarPlacement::Bottom,more,"sf:ellipsis");
             return true;
         }
         if (id.empty() || id[0] != ':') return false;
@@ -135,7 +135,7 @@ class Toolbar : public internal::BarControl {
             if (!slot) return false;
             contextMenu.clear();
             contextMenu.items = item->menu;
-            openOverflow(slot->frame,placement == ToolbarPlacement::Bottom);
+            openOverflow(slot->frame,placement == ToolbarPlacement::Bottom,key(name),item->image);
             return true;
         }
         return perform(name);
@@ -179,7 +179,7 @@ public:
         for (auto& item : items)
             if (item.id.empty() || !ids.emplace(item.id,true).second || !std::isfinite(item.width) || item.width<0)
                 return false;
-        contextMenu.closeImmediately();
+        closeMenusImmediately();
         cancelTracking();
         items_ = std::move(items);
         return true;
@@ -487,21 +487,25 @@ inline void Toolbar::draw(const ElementContext& parent, DrawList& out, Renderer*
     auto active = activeSurface();
     auto foreground = foregroundColor.value_or(theme.textPrimary);
     bool rtl = direction == LayoutDirection::RightToLeft;
+    bool morphingActive = morphingMenu.isActive() && !morphingAnchorId_.empty();
+    auto morphingSlot = morphingActive && morphingAnchorId_[0]==':' ? plan.find(morphingAnchorId_.substr(1)) : nullptr;
     auto activeSlot = !active.empty() && active[0]==':' ? plan.find(active.substr(1)) : nullptr;
     SurfaceMotion motion;
     for (size_t i=0; i<plan.groups.size(); ++i) {
         auto& group = plan.groups[i];
         if (group.hidden) continue;
+        if (morphingSlot && morphingSlot->group==i && group.frame==morphingSlot->frame) continue;
         bool responding = activeSlot && activeSlot->group==i;
         auto pose = paintSurface(c,out,group.frame,responding,{},group.tint);
         if (responding) motion = pose;
     }
     for (auto& slot : plan.slots) {
         auto& item = *find(slot.id);
+        auto id = key(item.id);
+        if (morphingActive && id == morphingAnchorId_) continue;
         auto pose = activeSlot && activeSlot->group==slot.group ? motion : SurfaceMotion{};
         auto r = pose.translated(slot.frame);
         detail::ControlContent content(out);
-        auto id = key(item.id);
         ControlState s{.selected=item.selected,.hovered=id==hovered_,.pressed=id==held_,
                        .focused=state_.focused && id==focusId_,.enabled=state_.enabled && item.isEnabled()};
         const auto& group=plan.groups[slot.group];
@@ -523,6 +527,7 @@ inline void Toolbar::draw(const ElementContext& parent, DrawList& out, Renderer*
     }
     auto special = [&](Rect r, const std::string& id, const std::string& image, const std::string& label) {
         if (!internal::visible(r)) return;
+        if (morphingActive && id == morphingAnchorId_) return;
         auto pose = paintSurface(c,out,r,active==id);
         r = pose.translated(r);
         detail::ControlContent content(out);
@@ -561,6 +566,6 @@ inline void Toolbar::draw(const ElementContext& parent, DrawList& out, Renderer*
     heading(plan.title,false);
     heading(plan.largeTitle,true);
     mark.apply(out,(state_.enabled ? 1.f : .55f)*(1-minimization.progress()),{});
-    contextMenu.draw(c,out,renderer);
+    drawMenu(c,out,renderer);
 }
 } // namespace lg::ios

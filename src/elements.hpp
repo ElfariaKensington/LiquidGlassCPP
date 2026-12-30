@@ -2012,6 +2012,7 @@ inline void drawTrafficLights(const ElementContext& ctx, DrawList& out, float x0
 #include "menu_bar_view.inl"
 #include "ios_glass.inl"
 #include "ios_button.inl"
+#include "ios_menu.inl"
 #include "ios_value.inl"
 #include "ios_bars.inl"
 #include "ios_tab_bar.inl"

@@ -83,7 +83,9 @@ struct View : ViewEvents {
         if constexpr (requires(InputEvent e) { item.performKeyEquivalent(e); })
             view.keyEquivalent = [&item](const InputEvent& e) { return item.performKeyEquivalent(e); };
         if constexpr (requires { item.tick(0.f); }) view.onTick = [&item](float dt) { item.tick(dt); };
-        if constexpr (requires { item.contextMenu.isOpen(); })
+        if constexpr (requires { item.isModal(); })
+            view.menuOpen = [&item] { return item.isModal(); };
+        else if constexpr (requires { item.contextMenu.isOpen(); })
             view.menuOpen = [&item] { return item.contextMenu.isOpen(); };
         view.onInput = [&item](const InputEvent& e, const ElementContext& c) {
             if constexpr (requires { item.input(e,c); }) return item.input(e,c);
@@ -130,13 +132,13 @@ inline Rect intersectBounds(Rect a, Rect b) {
 // Scope clipping and fading to newly emitted commands. Each tier keeps its
 // own order and pre-existing clips can only become narrower.
 struct PaintRange {
-    size_t back, main, chrome, overlay, lens, ui, top, text, image;
+    size_t back, main, chrome, overlay, lens, ui, top, text, textTint, image;
     uint8_t basePriority;
     explicit PaintRange(const DrawList& o)
         : back(o.backdropRects.size()), main(o.glassMain.size()), chrome(o.glassChrome.size()),
           overlay(o.glassOverlay.size()), lens(o.glassTopLens.size()), ui(o.uiMainRects.size()),
-          top(o.uiOverlayRects.size()), text(o.texts.size()), image(o.images.size()),
-          basePriority(o.currentOverlayPriority()) {}
+          top(o.uiOverlayRects.size()), text(o.texts.size()), textTint(o.textTints.size()),
+          image(o.images.size()), basePriority(o.currentOverlayPriority()) {}
     void apply(DrawList& o, float alpha, std::optional<Rect> clip) const {
         if (alpha >= 1 && !clip) return;
         const uint8_t minEscape = static_cast<uint8_t>(DrawList::OverlayLayer::Menu);
@@ -177,6 +179,10 @@ struct PaintRange {
             if (o.texts[i].tier != 2 || !escapesClip(o.overlayPriorityAtText(i)))
                 mask(o.texts[i].clipRect);
             o.texts[i].color.w *= alpha;
+        }
+        if (alpha < 1) {
+            for (auto i=textTint;i<o.textTints.size();++i)
+                o.textTints[i].color.w *= alpha;
         }
     }
 };

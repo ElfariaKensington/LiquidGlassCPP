@@ -390,6 +390,74 @@ static void crystalGlide() {
     assert(searches==1 && changes==2);
 }
 
+static void morphingMenus() {
+    ios::NavigationBar bar;
+    bar.frame={16,50,360,44};
+    bar.menuPresentation=ios::MenuPresentation::Morphing;
+    bar.morphingMenu.caption="Horizons";
+    bar.morphingMenu.style.promoteFirstItem=true;
+    int firstCount=0, secondCount=0;
+    bar.setItems({
+        {.id="menu",.image="sf:ellipsis",.placement=ios::ToolbarItemPlacement::Leading,
+         .menu={{.label="Details",.symbol="sf:info.circle",.action=[&]{ ++firstCount; }},
+                {.label="Palette",.symbol="sf:paintbrush.fill",.action=[&]{ ++secondCount; }},
+                {.label="Reset",.symbol="sf:arrow.uturn.backward",.destructive=true}}}
+    });
+    ElementContext c; c.vpW=393; c.vpH=852;
+    DrawList dl;
+    bar.draw(c,dl);
+    assert(!bar.isModal() && !bar.morphingMenu.isActive());
+    auto trigger=bar.layout().find("menu")->frame;
+    tap(bar,trigger);
+    assert(bar.isModal() && bar.morphingMenu.isOpen() && bar.morphingMenu.isActive());
+    for (int i=0;i<25;++i) bar.tick(1.f/60);
+    dl.clear(); bar.draw(c,dl);
+    assert(bar.morphingMenu.bounds().w==250.f);
+    assert(bar.morphingMenu.presentedItemCount()==3);
+    assert(dl.glassOverlay.size()==1 && dl.glassOverlay.front().menuSurface==1u);
+    auto row1=bar.morphingMenu.presentedItemRect(1);
+    assert(row1.w>200.f && row1.h==36.f);
+    tap(bar,row1);
+    assert(secondCount==1 && !bar.isModal() && bar.morphingMenu.isActive());
+    // Mid-close: 2-shape SDF cap bridge active
+    for (int i=0;i<9;++i) bar.tick(1.f/60);
+    dl.clear(); bar.draw(c,dl);
+    assert(dl.glassOverlay.size()==1 && dl.glassOverlay.front().shapeCount==2);
+    assert(dl.glassOverlay.front().mergeSmoothness==28.f);
+    // Finish close: resting toolbar button resumes
+    for (int i=0;i<20;++i) bar.tick(1.f/60);
+    assert(!bar.morphingMenu.isActive());
+
+    // Verify GlassStyleOverride precedence in ios::glassEffect
+    dl.clear();
+    GlassStyleOverride ov;
+    ov.variant=GlassVariant::Clear;
+    ov.rimHighlightAmount=0.77f;
+    ios::glassEffect(c,dl,{20,20,120,44},ios::Glass::regular().interactive(),ios::GlassShape::capsule(),{}, {}, true, ov);
+    assert(dl.glassOverlay.size()==1);
+    assert(dl.glassOverlay.front().blurMix==makeGlassParams(GlassVariant::Clear,false).blurMix);
+    assert(dl.glassOverlay.front().rimHighlightAmount==0.77f);
+    // Verify TabBar icon fill masks pixel-by-pixel with the moving crystal bubble
+    ios::TabBar iconBar;
+    iconBar.frame={16,740,360,62};
+    iconBar.setTabs({{"explore","Explore","sf:globe.americas","sf:globe.americas.fill"},
+                     {"saved","Saved","sf:heart","sf:heart.fill"}});
+    dl.clear();
+    iconBar.draw(c,dl);
+    bool sawOutline=false, sawFill=false;
+    for (const auto& t : dl.texts) {
+        if (t.text=="sf:heart" && t.tint>0) {
+            assert(t.color.w>0.5f && dl.textTints[t.tint-1].color.w==0.f);
+            sawOutline=true;
+        }
+        if (t.text=="sf:heart.fill" && t.tint>0) {
+            assert(t.color.w==0.f && dl.textTints[t.tint-1].color.w>0.5f);
+            sawFill=true;
+        }
+    }
+    assert(sawOutline && sawFill);
+}
+
 int main() {
     policies();
     tabs();
@@ -397,4 +465,5 @@ int main() {
     toolbars();
     spacesAndRoles();
     menus();
+    morphingMenus();
 }

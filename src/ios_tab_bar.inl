@@ -220,7 +220,7 @@ class TabBar : public internal::BarControl {
                 row.badge = tab->badge.value;
                 row.subtitle = tab->subtitle;
             }
-            openOverflow(plan.more,plan.placement == TabBarPlacement::BottomBar);
+            openOverflow(plan.more,plan.placement == TabBarPlacement::BottomBar,more,"sf:ellipsis");
             return true;
         }
         if (id == accessory && accessory_ && accessory_->enabled) {
@@ -292,7 +292,7 @@ public:
     bool setTabs(std::vector<Tab> tabs) {
         std::map<std::string,bool> ids;
         for (auto& t : tabs) if (t.id.empty() || !ids.emplace(t.id,true).second) return false;
-        contextMenu.closeImmediately();
+        closeMenusImmediately();
         reset();
         selection_.stop();
         gliding_=false;
@@ -699,18 +699,21 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
         detail::ControlContent content(out);
         if (tab->content) tab->content(c,out,box,s);
         else {
-            auto image = s.selected && !tab->selectedImage.empty() ? tab->selectedImage : tab->image;
-            if (image.empty() && tab->role == Tab::Role::Search) image = "sf:magnifyingglass";
+            auto baseImage = tab->image;
+            auto activeImage = !tab->selectedImage.empty() ? tab->selectedImage : baseImage;
+            if (baseImage.empty() && tab->role == Tab::Role::Search) baseImage = activeImage = "sf:magnifyingglass";
             auto tint=tab->tintColor.value_or(tintColor.value_or(theme.accentBlue));
             auto normal=foregroundColor.value_or(theme.textPrimary);
             bool follows=internal::visible(mask) && !slot.prominent && s.enabled;
+            bool hasFillMask = follows && !baseImage.empty() && !activeImage.empty() && baseImage != activeImage;
+            auto image = s.selected ? activeImage : baseImage;
             Vec4 ink = s.selected ? tint : normal;
             bool search=tab->role==Tab::Role::Search;
             if (slot.prominent && s.pressed)
                 ink.w*=search ? touch_.contactInk(.19f) : touch_.symbolOpacity();
             if (follows) ink=normal;
             const auto firstText=out.texts.size();
-            bool showTitle = image.empty() || (showsLabels && !slot.prominent &&
+            bool showTitle = baseImage.empty() || (showsLabels && !slot.prominent &&
                 (side || (minimization.progress() < .6f && box.h >= 45)));
             float font = side ? 16 : labelSize;
             float iconSize = std::min({imageSize,box.w*.72f,box.h*.65f});
@@ -718,13 +721,22 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 ? 1+.10f*touch_.effectivePress(active==id) : 1.f;
             float iconX = side ? (rtl ? box.right()-28 : box.x+28) : box.center().x;
             float iconY = box.center().y - (!side && showTitle ? font*.7f : 0);
-            if (!image.empty()) putTextCmd(c,out,image,iconX,iconY,iconSize,
-                                           s.selected ? FontWeight::Semibold : FontWeight::Medium,
-                                           ink,1,2,internal::clip(box),iconScale);
+            size_t outlineIdx = SIZE_MAX;
+            if (hasFillMask) {
+                outlineIdx = out.texts.size();
+                putTextCmd(c,out,baseImage,iconX,iconY,iconSize,FontWeight::Medium,
+                           normal,1,2,internal::clip(box),iconScale);
+                putTextCmd(c,out,activeImage,iconX,iconY,iconSize,FontWeight::Semibold,
+                           {tint.x,tint.y,tint.z,0.f},1,2,internal::clip(box),iconScale);
+            } else if (!image.empty()) {
+                putTextCmd(c,out,image,iconX,iconY,iconSize,
+                           s.selected ? FontWeight::Semibold : FontWeight::Medium,
+                           ink,1,2,internal::clip(box),iconScale);
+            }
             if (showTitle) {
                 bool subtitle = side && !tab->subtitle.empty();
                 float textX = side ? (rtl ? box.right()-50 : box.x+50) : box.center().x;
-                float textY = box.center().y + (side ? (subtitle ? -8.f : 0.f) : image.empty() ? 0.f : iconSize*.58f);
+                float textY = box.center().y + (side ? (subtitle ? -8.f : 0.f) : baseImage.empty() ? 0.f : iconSize*.58f);
                 float room = box.w - (side ? 70.f : 6.f);
                 auto text = internal::fit(renderer,tab->title,room,font,FontWeight::Semibold);
                 putTextCmd(c,out,text,textX,textY,font,FontWeight::Semibold,ink,
@@ -744,9 +756,16 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 // Apply the same rounded, moving ink mask as desktop sidebar
                 // items before the upper crystal layer refracts the glyphs.
                 if (firstText<out.texts.size() && out.textTints.size()<UINT16_MAX) {
-                    out.textTints.push_back({mask,tint,std::min(mask.w,mask.h)/2});
+                    float maskRadius = std::min(mask.w,mask.h)/2;
+                    out.textTints.push_back({mask,tint,maskRadius});
+                    uint16_t fillTint = uint16_t(out.textTints.size());
+                    uint16_t outlineTint = 0;
+                    if (hasFillMask && out.textTints.size()<UINT16_MAX) {
+                        out.textTints.push_back({mask,{normal.x,normal.y,normal.z,0.f},maskRadius});
+                        outlineTint = uint16_t(out.textTints.size());
+                    }
                     for (auto i=firstText;i<out.texts.size();++i)
-                        out.texts[i].tint=uint16_t(out.textTints.size());
+                        out.texts[i].tint = (i==outlineIdx && outlineTint) ? outlineTint : fillTint;
                 }
             }
             tab->badge.draw(c,out,{side ? (rtl ? box.x+18 : box.right()-18) : iconX+iconSize*.64f,
@@ -755,11 +774,11 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
         if (slot.prominent) detached.apply(content,out);
         mark.apply(out,slot.opacity*(s.enabled ? 1.f : .42f)*(slot.prominent ? prominence_.value() : 1.f),{});
     }
-    if (internal::visible(plan.more)) {
+    if (internal::visible(plan.more) && !(morphingMenu.isActive() && morphingAnchorId_ == more)) {
         paintContact(c,out,plan.more.inset(5),more,false,state_);
         putTextCmd(c,out,"sf:ellipsis",plan.more.center().x,plan.more.center().y,
                    imageSize,FontWeight::Semibold,theme.textPrimary,1,2,internal::clip(plan.more));
     }
-    contextMenu.draw(c,out,renderer);
+    drawMenu(c,out,renderer);
 }
 } // namespace lg::ios

@@ -12,6 +12,7 @@ enum class VerticalBehavior { Automatic, Disabled };
 enum class VerticalCompressionBehavior { Automatic, PrefersToolbarItems, PrefersTabBar };
 enum class AxisBehavior { Automatic, HorizontalOnly, VerticalPreferred };
 enum class Visibility { Automatic, Visible, Hidden };
+enum class MenuPresentation { ContextMenu, Morphing };
 
 class BarMinimization {
     Spring1D motion_{0,.29f,.87f};
@@ -152,7 +153,7 @@ namespace internal {
 class BarControl {
 protected:
     ControlState state_;
-    std::string held_, hovered_, focusId_, returning_;
+    std::string held_, hovered_, focusId_, returning_, morphingAnchorId_;
     GlassInteractionState touch_;
     Vec2 viewport_{};
     bool reduced_ = false;
@@ -195,15 +196,48 @@ protected:
         returning_ = std::exchange(held_, {});
     }
     bool routeMenu(const InputEvent& e) {
-        if (!contextMenu.isOpen()) return false;
-        if (e.type == InputEvent::FocusLost || e.type == InputEvent::Cancel) cancelTracking();
-        contextMenu.input(e);
-        return true;
+        if (contextMenu.isOpen()) {
+            if (e.type == InputEvent::FocusLost || e.type == InputEvent::Cancel) cancelTracking();
+            contextMenu.input(e);
+            return true;
+        }
+        if (morphingMenu.isOpen()) {
+            if (e.type == InputEvent::FocusLost || e.type == InputEvent::Cancel) cancelTracking();
+            morphingMenu.input(e, reduced_);
+            return true;
+        }
+        if (morphingMenu.isActive() && e.type == InputEvent::MouseDown &&
+            internal::contains(morphingMenu.anchorBounds(), {e.x, e.y})) {
+            return morphingMenu.reopen(reduced_);
+        }
+        return false;
     }
-    void openOverflow(Rect anchor, bool above) {
+    void closeMenusImmediately() {
+        contextMenu.closeImmediately();
+        morphingMenu.closeImmediately();
+        morphingAnchorId_.clear();
+    }
+    void openOverflow(Rect anchor, bool above, std::string anchorId = {}, std::string anchorSymbol = {}) {
         if (contextMenu.items.empty() || !visible(anchor)) return;
+        if (menuPresentation == MenuPresentation::Morphing) {
+            morphingMenu.items = contextMenu.items;
+            bool trailing = viewport_.x > 0
+                ? (anchor.center().x > viewport_.x * 0.5f)
+                : (direction == LayoutDirection::RightToLeft);
+            cancelTracking();
+            morphingAnchorId_ = std::move(anchorId);
+            if (!morphingMenu.openFrom(anchor, viewport_.x, viewport_.y, trailing, above,
+                                       std::move(anchorSymbol), foregroundColor, reduced_)) {
+                morphingAnchorId_.clear();
+            }
+            return;
+        }
         float w = std::min(viewport_.x, std::max(100.f,menuWidth));
         contextMenu.presentFrom(anchor,viewport_.x,viewport_.y,w,true,above);
+    }
+    void drawMenu(const ElementContext& c, DrawList& out, Renderer* renderer) const {
+        contextMenu.draw(c, out, renderer);
+        morphingMenu.draw(c, out, renderer);
     }
     // Only the rendered group moves. Layout, hit targets and menu anchors
     // stay in resting coordinates for the entire gesture.
@@ -271,16 +305,18 @@ public:
     }
     std::function<bool(Rect,Vec2)> hitTest;
     Menu contextMenu;
+    MorphingMenu morphingMenu;
+    MenuPresentation menuPresentation = MenuPresentation::ContextMenu;
     float menuWidth = 248;
     bool hidden = false;
-    bool isModal() const { return contextMenu.isOpen(); }
+    bool isModal() const { return contextMenu.isOpen() || morphingMenu.isOpen(); }
     ControlState state() const { return state_; }
     bool canBecomeFocused() const { return !hidden && state_.enabled; }
     void focus() { state_.focused = canBecomeFocused(); }
     void blur() {
         state_.focused = false;
         cancelTracking();
-        contextMenu.closeImmediately();
+        closeMenusImmediately();
     }
     void setEnabled(bool enabled) { state_.enabled = enabled; if (!enabled) blur(); }
     void setHidden(bool hide) { hidden = hide; if (hide) blur(); }
@@ -290,9 +326,14 @@ public:
         touch_.stepControl(seconds,state_.enabled,reducedMotion,dragStretchStyle);
         if (!touch_.moving()) returning_.clear();
         contextMenu.tick(seconds);
+        morphingMenu.tick(seconds,reducedMotion);
+        if (!morphingMenu.isActive()) morphingAnchorId_.clear();
     }
     void quickPress(bool reduced) { touch_.stepControl(1.f/60,state_.enabled,reduced,dragStretchStyle); }
-    bool needsAnimation() const { return minimization.needsAnimation() || touch_.moving() || contextMenu.needsAnimation(); }
+    bool needsAnimation() const {
+        return minimization.needsAnimation() || touch_.moving() ||
+               contextMenu.needsAnimation() || morphingMenu.needsAnimation();
+    }
     void observeScroll(const ScrollView& view) { minimization.observeScroll(view); }
 };
 } // namespace internal
