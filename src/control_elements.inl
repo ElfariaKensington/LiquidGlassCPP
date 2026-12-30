@@ -409,8 +409,6 @@ public:
         shape.stretchX = pose.stretch.x;
         shape.stretchY = pose.stretch.y;
         motion_.applyShinePoint(cmd);
-        if (active && dragStretchStyle==DragStretchStyle::Liquid)
-            detail::paintContactLens(ctx,out,cmd,cmd.pressAmount);
     }
 };
 
@@ -732,8 +730,6 @@ class GlassButton {
         if (liquid)
             content.transform(out, visualR.center(), pose.contentScale(), clip,
                               paintedGlass ? &glassLayer[firstGlass] : nullptr);
-        if (paintedGlass && liquid && motion)
-            detail::paintContactLens(ctx,out,glassLayer[firstGlass],interaction_.effectivePress(true));
     }
 };
 

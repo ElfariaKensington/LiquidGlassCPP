@@ -194,6 +194,7 @@ int main() {
         DrawList frame;
         drawSidebarContent(ctx, frame, theme, l, rows, test, {.selected=0, .lift=1, .selectionFrame=mark});
         assert(frame.texts.size() == 4 && frame.glassTopLens.size() == 1);
+        assert(frame.glassTopLens.front().lensContentScale == .89f);
         for (const auto& t : frame.texts) {
 #ifdef __APPLE__
             const auto& shape = frame.glassTopLens[0].shapes[0];

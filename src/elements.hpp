@@ -338,27 +338,6 @@ inline GlassCmdGPU makeGlassCmd(const ElementContext& ctx, const Rect& r, float 
     return cmd;
 }
 
-namespace detail {
-// Refract the completed control, including its symbol and any neighbouring
-// content inside the moving rim. Never move the original hit target.
-inline void paintContactLens(const ElementContext& c, DrawList& out,
-                             const GlassCmdGPU& surface, float lift) {
-    if (lift<=.02f || c.reducedMotion || !c.windowActive || surface.shapeCount!=1 ||
-        surface.transparency>=1 || surface.refractionHeight<0 || surface.lensContentScale>0) return;
-    auto s=surface.shapes[0];
-    float d=2*std::min(s.hx,s.hy)*s.scale;
-    if (d<1) return;
-    Rect box{s.cx-s.hx,s.cy-s.hy,2*s.hx,2*s.hy};
-    auto lens=makeGlassCmd(c,box,s.radius,GlassVariant::LensKnob,{},surface.clipRect,0,0,0,s.scale);
-    lens.shapes[0]=s;
-    // The lower material already casts a shadow.
-    lens.shadowAlpha=0;
-    lens.transparency=surface.transparency;
-    fadeBubble(lens,clampf(lift,0,1));
-    out.glassTopLens.push_back(lens);
-}
-} // namespace detail
-
 // Uniform SDR-at-rest white tint shared by all glass buttons across the app.
 inline void applyGlassButtonMaterial(const ElementContext& ctx, GlassCmdGPU& cmd,
                                      const GlassStyleOverride* explicitStyle = nullptr,
@@ -443,7 +422,6 @@ inline void drawGlassButton(const ElementContext& ctx, DrawList& out, const Rect
     if (!btnLayer.empty()) {
         const bool tinted = (variant == GlassVariant::Tinted) || (tint.w > 0.001f);
         applyGlassButtonMaterial(ctx, btnLayer.back(), nullptr, tinted);
-        detail::paintContactLens(ctx, out, btnLayer.back(), btnLayer.back().pressAmount);
     }
     int tier = overlay ? 2 : 1;
     if (!sfIcon.empty()) {
@@ -1906,7 +1884,6 @@ inline Rect drawSidebarToggleButton(const ElementContext& ctx, DrawList& out, co
     const bool tintedToggle = (variant == GlassVariant::Tinted) || (tb.glass.tintColor && tb.glass.tintColor->w > 0.001f);
     applyGlassButtonMaterial(ctx, g, &tb.glass, tintedToggle);
     out.glassOverlay.push_back(g);
-    detail::paintContactLens(ctx, out, g, g.pressAmount);
 
     if (tb.customRender) {
         SidebarCustomContext sc{out, r, {}, 2, ctx.darkMode, floatingT > 0.5f, false, inBtn, effPress > 0.5f};
