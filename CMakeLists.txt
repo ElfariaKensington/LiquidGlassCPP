@@ -102,10 +102,25 @@ endif()
 if((LG_IOS AND LG_BUILD_DEMO) OR LG_BUILD_IOS_EXAMPLE)
     add_executable(GlassPhone examples/ios/main.cpp)
     add_executable(GlassControls examples/ios/controls.cpp)
-    foreach(target IN ITEMS GlassPhone GlassControls)
+    add_executable(MusicDemo examples/ios/music/main.cpp)
+    file(GLOB music_art CONFIGURE_DEPENDS "examples/ios/music/art/*.jpg")
+    if(APPLE)
+        target_link_libraries(MusicDemo PRIVATE "-framework CoreFoundation")
+        set_source_files_properties(${music_art} PROPERTIES MACOSX_PACKAGE_LOCATION Resources/art)
+        target_sources(MusicDemo PRIVATE ${music_art})
+    else()
+        add_custom_command(TARGET MusicDemo POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/examples/ios/music/art" "$<TARGET_FILE_DIR:MusicDemo>/art")
+    endif()
+    foreach(target IN ITEMS GlassPhone GlassControls MusicDemo)
         target_link_libraries(${target} PRIVATE LiquidGlass)
         if(LG_IOS)
             lg_ios_application(${target})
+        elseif(APPLE AND target STREQUAL "MusicDemo")
+            target_sources(${target} PRIVATE "${LG_SHADER_FILE}")
+            set_source_files_properties("${LG_SHADER_FILE}" PROPERTIES
+                MACOSX_PACKAGE_LOCATION Resources XCODE_EXPLICIT_FILE_TYPE text)
         else()
             if(MSVC)
                 target_compile_options(${target} PRIVATE /utf-8)
@@ -115,6 +130,15 @@ if((LG_IOS AND LG_BUILD_DEMO) OR LG_BUILD_IOS_EXAMPLE)
                     "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:${target}>/")
         endif()
     endforeach()
+    if(APPLE AND NOT LG_IOS)
+        target_sources(MusicDemo PRIVATE examples/ios/music/MusicDemo.icns)
+        set_source_files_properties(examples/ios/music/MusicDemo.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+        set_target_properties(MusicDemo PROPERTIES MACOSX_BUNDLE TRUE
+            MACOSX_BUNDLE_ICON_FILE "MusicDemo.icns"
+            MACOSX_BUNDLE_GUI_IDENTIFIER "org.liquidglasscpp.MusicDemo"
+            MACOSX_BUNDLE_BUNDLE_NAME "Music Demo" MACOSX_BUNDLE_BUNDLE_VERSION "1"
+            MACOSX_BUNDLE_SHORT_VERSION_STRING "1.0")
+    endif()
 endif()
 
 if(LG_BUILD_DEMO AND NOT LG_IOS)

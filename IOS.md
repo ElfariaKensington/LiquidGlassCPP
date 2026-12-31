@@ -9,13 +9,17 @@ There are two ways to use the controls.
 
 The API inventory uses the public **27.2 SDK**. The CMake app targets **iOS 27.0**. Newer UIKit calls are guarded for compile-time and runtime availability. The portable models expose their options on every backend. Apple introduced the [custom Liquid Glass materials](https://developer.apple.com/documentation/swiftui/applying-liquid-glass-to-custom-views) in the previous generation. iOS 27 builds on them with [placement, minimization, overflow and menu changes](https://developer.apple.com/videos/play/wwdc2026/278/). The desktop and iOS controls share the optical renderer and several input models. They differ in layout, touch handling, system integration and available attributes.
 
+## Music demo
+
+[MusicDemo](examples/ios/music/README.md) is an offline Apple Music interface study. Build the `MusicDemo` target for the phone UI with a glass tab bar and mini player.
+
 ## Building
 
 Use Xcode 27.2 or newer for the full SDK surface. Select the development tools and install a matching iOS Simulator runtime in Xcode. From the repository root, generate a project with an iOS deployment target.
 
 ```sh
 cmake -S . -B build-ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 -DLG_BUILD_TESTS=ON
-cmake --build build-ios --config Release --target GlassPhone ios_native -- -sdk iphonesimulator
+cmake --build build-ios --config Release --target MusicDemo GlassPhone ios_native -- -sdk iphonesimulator
 open build-ios/LiquidGlassCPP.xcodeproj
 ```
 

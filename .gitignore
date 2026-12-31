@@ -28,3 +28,6 @@ Desktop.ini
 *.png
 *.jpg
 .env*
+
+# Bundled artwork required by the offline MusicDemo target.
+!/examples/ios/music/art/*.jpg
