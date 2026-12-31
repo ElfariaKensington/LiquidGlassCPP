@@ -169,7 +169,13 @@ protected:
         return hovered_.empty() ? returning_ : hovered_;
     }
     void cancelTracking() {
+#if defined(__EMSCRIPTEN__)
+        // Losing DOM capture may be followed by blur in the same tick.
+        // Keep the spring attached to the pressed item until it settles.
+        returning_=activeSurface();
+#else
         returning_.clear();
+#endif
         held_.clear();
         hovered_.clear();
         state_.pressed = state_.hovered = false;
@@ -184,6 +190,9 @@ protected:
         focus();
     }
     void move(const std::string& id, Vec2 p, Rect bounds) {
+#if defined(__EMSCRIPTEN__)
+        if (id.empty() && !state_.pressed && !hovered_.empty()) returning_=hovered_;
+#endif
         hovered_ = id;
         state_.hovered = !id.empty();
         touch_.onPointerMove(p, held_.empty() ? !id.empty() : id == held_, bounds);

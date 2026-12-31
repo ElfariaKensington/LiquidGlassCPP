@@ -6,6 +6,104 @@
 #include <emscripten.h>
 #include <cassert>
 
+// The headless WebGL renderer leaves the final target bound. Compare the
+// retained animation path against an independent full submission.
+static std::vector<uint8_t> readFrame() {
+    const bool wide = EM_ASM_INT({ return !!Module.lgFloat; });
+    std::vector<uint8_t> bytes(640*320*4*(wide ? sizeof(float) : 1));
+    glReadPixels(0,0,640,320,GL_RGBA,wide ? GL_FLOAT : GL_UNSIGNED_BYTE,bytes.data());
+    assert(glGetError()==GL_NO_ERROR);
+    return bytes;
+}
+
+static void checkRetainedFrames(lg::Renderer& renderer, lg::ElementContext ctx) {
+    lg::DrawList list;
+    list.backdrop = {320,160,0,0,0,uint32_t(lg::BackdropStyle::OpticalGrid)};
+    auto base = lg::makeGlassCmd(ctx,{30,42,260,76},38,lg::GlassVariant::Clear);
+    list.glassMain = {base};
+    auto& pill = list.glassMain.front().shapes[0];
+    pill.stretchX = .875f;
+    // Vary the long axis alone. The shader also uses the original height
+    // for the face gradient, independent of the final outline.
+    pill.stretchY = 1.f;
+    assert(renderer.renderIfChanged(list));
+    auto stretched = readFrame();
+    pill.hx *= pill.stretchX;
+    pill.hy *= pill.stretchY;
+    pill.radius = pill.hy;
+    pill.stretchX = pill.stretchY = 1;
+    assert(renderer.renderIfChanged(list));
+    assert(readFrame()==stretched);
+    list.backdrop.time += 1;
+    assert(!renderer.renderIfChanged(list));
+    list.glassOverlay = {lg::makeGlassCmd(ctx,{58,51,184,56},28,lg::GlassVariant::Regular)};
+    assert(renderer.renderIfChanged(list));
+    auto verify = [&] {
+        assert(renderer.renderIfChanged(list));
+        const auto retained = readFrame();
+        assert(!renderer.renderIfChanged(list));
+        renderer.render(list);
+        assert(readFrame()==retained);
+        assert(renderer.renderIfChanged(list));
+    };
+    list.glassOverlay[0].hoverAmount = .8f;
+    verify();
+    list.glassTopLens = {lg::makeGlassCmd(ctx,{75,52,92,56},28,lg::GlassVariant::LensKnob)};
+    verify();
+    list.glassOverlay[0].pressAmount = .55f;
+    verify();
+    list.glassMain[0].shapes[0].cx += 9;
+    verify();
+    list.backdrop.scrollY += 5;
+    verify();
+    renderer.invalidateFrame();
+    assert(renderer.renderIfChanged(list));
+}
+
+static void checkWebviewExit(lg::Renderer& renderer) {
+    lg::GlassApp app;
+    app.setRetainInactiveGlass(true);
+    app.setViewport(320,160);
+    auto& bar = app.add<lg::ios::TabBar>({10,32,300,48});
+    bar.setTabs({{"a","Explore"},{"b","Saved"},{"c","Planner"}});
+    bar.setValue("b",false);
+    auto pointer = [&](lg::InputEvent::Type type, float x) {
+        auto e = lg::InputEvent::signal(type);
+        e.x=x; e.y=56;
+        app.onInput(e);
+    };
+    lg::DrawList list;
+    auto step = [&](int count) {
+        while (count--) app.tick(1.f/60);
+        app.buildDrawList(list,renderer);
+    };
+    pointer(lg::InputEvent::MouseDown,160);
+    pointer(lg::InputEvent::MouseMove,60);
+    step(40);
+    assert(list.glassTopLens.size()==1);
+    const float x = list.glassTopLens[0].shapes[0].cx;
+    pointer(lg::InputEvent::Cancel,0);
+    pointer(lg::InputEvent::FocusLost,0);
+    step(1);
+    assert(!bar.state().pressed && bar.value()=="b");
+    assert(list.glassTopLens.size()==1);
+    const float first = list.glassTopLens[0].shapes[0].cx;
+    assert(first>x && first<x+15);
+    step(5);
+    assert(list.glassTopLens.size()==1 && list.glassTopLens[0].shapes[0].cx>first);
+    step(80);
+    assert(list.glassTopLens.empty() && bar.value()=="b");
+    lg::web::PointerLight light{{160,56},true,true};
+    light.input(lg::InputEvent::signal(lg::InputEvent::PointerLeave));
+    assert(light.advance(.08f,false));
+    light.apply(list);
+    assert(std::abs(list.glassOverlay.front().hoverAmount-.5f)<.001f);
+    assert(!light.advance(.09f,false));
+    light.visible=true;
+    light.leave();
+    assert(!light.advance(.001f,true));
+}
+
 static void checkDispersion(lg::Renderer& renderer, lg::ElementContext ctx) {
     // A monochrome source isolates the channel displacement from the artwork.
     std::vector<uint8_t> pixels(320*160*4,255);
@@ -135,6 +233,8 @@ int main() {
         assert(varied);
         checkDispersion(renderer, app.context());
         checkPointerLight(renderer, app.context());
+        checkRetainedFrames(renderer,app.context());
+        checkWebviewExit(renderer);
         app.onInput(lg::InputEvent::signal(lg::InputEvent::FocusLost));
         assert(lg::makeGlassCmd(app.context(),{0,0,120,42},21,lg::GlassVariant::Clear).dispersion == 1.4f);
         return 0;

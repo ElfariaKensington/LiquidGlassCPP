@@ -52,13 +52,16 @@ void send(InputEvent event, unsigned mods = 0) {
 extern "C" {
 EMSCRIPTEN_KEEPALIVE void lg_extended(bool enabled) {
     if (!host.app) return;
+    host.renderer.invalidateFrame(); // Present to the newly selected canvas.
     detail::WindowAccess::updateDisplayHeadroom(*host.app, enabled ? 1.7f : 1.f);
     wake();
 }
 
 EMSCRIPTEN_KEEPALIVE void lg_light(float x, float y, bool present) {
-    host.light.position = {x,y};
-    host.light.visible = present;
+    if (present) {
+        host.light.position = {x,y};
+        host.light.visible = true;
+    } else host.light.leave();
     wake();
 }
 
@@ -113,17 +116,19 @@ EMSCRIPTEN_KEEPALIVE const char* lg_clipboard(const char* operation, const char*
 EMSCRIPTEN_KEEPALIVE double lg_frame(double now) {
     if (!host.app) return -1;
     auto& app = *host.app;
-    const float dt = host.previous ? float((now - host.previous) / 1000) : 1.f / 60;
+    const float dt = host.previous ? std::clamp(float((now - host.previous) / 1000), .0001f, .1f) : 1.f / 60;
     host.previous = now;
+    const bool fading = host.light.advance(dt, app.prefersReducedMotion());
+    bool painted;
     {
         detail::WindowAccess::FrameScope scope(&app);
-        app.tick(std::clamp(dt, .0001f, .1f));
+        app.tick(dt);
         app.buildDrawList(host.list, host.renderer);
         host.light.apply(host.list);
-        host.renderer.render(host.list);
+        painted = host.renderer.renderIfChanged(host.list);
     }
-    EM_ASM({ Module.lgPainted($0); }, int(host.list.cursorShape));
-    const double delay = app.frameDelay();
+    EM_ASM({ Module.lgPainted($0, $1); }, int(host.list.cursorShape), painted);
+    const double delay = fading ? 0 : app.frameDelay();
     // An idle tab has no animation clock. The first tap after a pause
     // should advance the press spring by one frame, not the whole pause.
     if (delay != 0) host.previous = 0;

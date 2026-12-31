@@ -58,7 +58,11 @@ public:
     // foreground image cannot change the texture below main glass.
     bool matchesBase(const DrawList& list, ImageLayer through = ImageLayer::Overlay) const {
         if (!valid_) return false;
-        if (previous_.textTints != list.textTints) return false;
+        // A moving tab's ink mask belongs to the overlay. It cannot affect
+        // an untinted photograph or labels on lower layers.
+        if (previous_.textTints != list.textTints &&
+            (through == ImageLayer::Overlay || std::any_of(list.texts.begin(), list.texts.end(),
+                [through](const auto& text) { return text.tint && text.tier <= int(through); }))) return false;
         const auto u = uniforms(list);
         if (std::memcmp(&previous_.backdrop, &u, sizeof(u)) ||
             std::memcmp(&previous_.ambientRimTint, &list.ambientRimTint, sizeof(Vec4)) ||
@@ -123,6 +127,10 @@ public:
             if (old == previous_.texts.end() || *old++ != text) return false;
         }
         return std::none_of(old, previous_.texts.end(), below);
+    }
+
+    bool matchesMainLayer(const DrawList& list) const {
+        return sameGlass(previous_.glassMain, list.glassMain) && matchesInput(list, GlassInput::Main);
     }
 
     bool matches(const DrawList& list) const {

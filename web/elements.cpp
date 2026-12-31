@@ -441,7 +441,9 @@ bool setPixels(int width, int height, val data) {
     if (data["length"].as<size_t>() != size) return false;
     std::vector<uint8_t> pixels(size);
     val(emscripten::typed_memory_view(size, pixels.data())).call<void>("set", data);
-    backdrop = Image::fromPixels(width, height, pixels);
+    if (backdrop.width() == width && backdrop.height() == height) {
+        if (!backdrop.update(pixels)) return false;
+    } else backdrop = Image::fromPixels(width, height, pixels);
     app.invalidate();
     return bool(backdrop);
 }

@@ -255,6 +255,12 @@ float evalGlassGroupSDF(vec2 pt) {
         } else {
             vec2 b = vec2(ph.z * sx, ph.w * sy);
             float r = min(rs.x * min(sx, sy), min(b.x, b.y));
+#ifdef GL_ES
+            // Match the native capsule and the pointer projection. When a
+            // spring compresses the long axis, the caps still span the short
+            // axis. Otherwise the SDF switches to a squircle mid-rebound.
+            if (rs.x >= min(ph.z, ph.w) - 0.5) r = min(b.x, b.y);
+#endif
             di = sdSquircleBox(p, b, r);
         }
         if (i == 0u) d = di;

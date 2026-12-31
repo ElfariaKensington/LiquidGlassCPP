@@ -118,14 +118,14 @@ Module.lgStart = function(minWidth, minHeight) {
         if (connected && !frame && !document.hidden && !lost) frame = requestAnimationFrame(draw);
     }
     Module.lgWake = wake;
-    Module.lgPainted = function(cursor) {
-        if (output) {
+    Module.lgPainted = function(cursor, painted) {
+        if (painted && output) {
             try { presentHDR(); }
             catch { stopHDR(); }
         }
         const next = cursors[cursor] || "default";
         if (canvas.style.cursor !== next) canvas.style.cursor = next;
-        if (!ready) {
+        if (painted && !ready) {
             ready = true;
             Module.lgReady?.();
         }
@@ -170,6 +170,12 @@ Module.lgStart = function(minWidth, minHeight) {
     const observer = new ResizeObserver(resize);
     const listeners = [
         [window, "pointermove", outside],
+        [window, "pointerout", e => {
+            if (nearby && !e.relatedTarget && owner === null) {
+                nearby = false;
+                Module._lg_light(0,0,false);
+            }
+        }],
         [highRange, "change", startHDR],
         [window, "resize", resize],
         [dark, "change", preferences],
@@ -273,6 +279,8 @@ Module.lgStart = function(minWidth, minHeight) {
         focus();
     });
     canvas.addEventListener("pointermove", e => {
+        // A webview can miss pointerup while the mouse is outside its window.
+        if (owner === e.pointerId && e.pointerType === "mouse" && !(e.buttons & 5)) cancel();
         if (e.isPrimary && (owner === null || owner === e.pointerId)) pointer(event.move, e);
     });
     canvas.addEventListener("pointerup", e => {
@@ -283,7 +291,7 @@ Module.lgStart = function(minWidth, minHeight) {
         focus();
     });
     canvas.addEventListener("pointerleave", e => {
-        if (owner === null && e.isPrimary) signal(event.leave);
+        if (owner === null && e.isPrimary) pointer(event.leave, e);
     });
     for (const name of ["pointercancel", "lostpointercapture"]) {
         canvas.addEventListener(name, e => { if (owner === e.pointerId) cancel(); });

@@ -616,6 +616,14 @@ public:
         ++stats_.frames;
         out.clear();
         out.backdrop = {ctx_.vpW, ctx_.vpH, ctx_.time, 0, uint32_t(ctx_.darkMode), uint32_t(backdrop), 0, 0};
+#if defined(__EMSCRIPTEN__)
+        // Embedded controls still receive FocusLost and cancel their gestures.
+        // Keep painting their release springs when the webview loses focus.
+        auto paintContext = ctx_;
+        if (ctx_.retainInactiveGlass) paintContext.windowActive = true;
+#else
+        const auto& paintContext = ctx_;
+#endif
         for (size_t i = 0; i < parts_.size(); ++i) {
             auto& part = *parts_[i];
             if (!part.visible) continue;
@@ -624,7 +632,7 @@ public:
             if (part.dirty) {
                 part.dirty = needsStep_;
                 part.commands.clear();
-                part.paint(ctx_, part.commands, renderer);
+                part.paint(paintContext, part.commands, renderer);
                 ++stats_.lastRebuilt;
                 ++stats_.componentBuilds;
             } else ++stats_.componentReuses;

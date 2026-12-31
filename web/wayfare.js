@@ -74,12 +74,14 @@
   // Render the same cover crop for the page and the refracting WebGL controls.
   const canvas = document.createElement("canvas");
   const painter = canvas.getContext("2d", {willReadFrequently:true});
-  let photo, revision = 0, resizeTimer;
+  let photo, revision = 0, resizeTimer, painted;
   function paint() {
     if (!photo || !vista.hasAttribute("ready")) return;
     const w = vista.clientWidth, h = vista.clientHeight;
     if (!w || !h) return;
     const dpr = Math.min(devicePixelRatio,2,Math.sqrt(3500000/(w*h)),4096/w);
+    // Decode, lg-ready and ResizeObserver can all complete for the same crop.
+    if (painted?.photo===photo && painted.w===w && painted.h===h && painted.dpr===dpr) return;
     canvas.width = Math.round(w*dpr);
     canvas.height = Math.round(h*dpr);
     painter.scale(dpr,dpr);
@@ -99,7 +101,10 @@
       // Text extends beyond the shaded left edge of a narrow photo crop.
       shade(0,h,[[0,.12],[.25,0],[.42,.26],[.65,.42],[.82,0]]);
     }
-    if (vista.setBackdrop(painter.getImageData(0,0,canvas.width,canvas.height))) vista.classList.add("loaded");
+    if (vista.setBackdrop(painter.getImageData(0,0,canvas.width,canvas.height))) {
+      painted = {photo,w,h,dpr};
+      vista.classList.add("loaded");
+    }
   }
   const previews = featured.map((route,index)=>{
     const tile = document.createElement("button");
@@ -165,8 +170,8 @@
     if (route.steps.length > limit) return false;
     return !term || normalize([route.name,route.region,route.category,item.name,...route.steps.map(d=>d[0])].join(" ")).includes(term);
   }
-  function card(route) {
-    const item = record(route);
+  const cards = new Map();
+  function createCard(route) {
     const el = byId("card").content.firstElementChild.cloneNode(true);
     const thumb = el.querySelector("img"), heart = el.querySelector(".save");
     thumb.src = travelImages[route.id];
@@ -174,14 +179,23 @@
     thumb.style.objectPosition = route.crop.map(v => v*100+"%").join(" ");
     el.querySelector(".duration span").textContent = route.steps.length + " days";
     el.querySelector(".caption small").textContent = route.region;
-    el.querySelector(".caption strong").textContent = (nav.value === 2 && item.name) || route.name;
     for (const b of el.querySelectorAll(".cover,.caption")) {
       b.setAttribute("aria-label","View " + route.name + " itinerary");
       b.onclick = () => showTrip(route);
     }
-    heart.setAttribute("aria-pressed",String(item.saved));
-    heart.setAttribute("aria-label",(item.saved ? "Unsave " : "Save ") + route.name);
     heart.onclick = () => save(route);
+    cards.set(route,el);
+    return el;
+  }
+  function card(route) {
+    const item = record(route), el = cards.get(route) || createCard(route);
+    const label = el.querySelector(".caption strong"), heart = el.querySelector(".save");
+    const name = (nav.value === 2 && item.name) || route.name;
+    if (label.textContent !== name) label.textContent = name;
+    if (heart.getAttribute("aria-pressed") !== String(item.saved)) {
+      heart.setAttribute("aria-pressed",String(item.saved));
+      heart.setAttribute("aria-label",(item.saved ? "Unsave " : "Save ") + route.name);
+    }
     return el;
   }
   const compactTable = matchMedia("(max-width: 465px)");
@@ -194,6 +208,7 @@
   }
   compactTable.addEventListener("change",updateTable);
   function renderTrips() {
+    const previous = results;
     results = collection.filter(matches);
     if (shortest) results.sort((a,b)=>a.steps.length-b.steps.length);
     const filtered = limit < 6 || onlySaved || shortest || category.value !== 0 || !!clean(query.value);
@@ -201,8 +216,11 @@
     byId("total").textContent = String(results.length).padStart(2,"0");
     byId("trips").hidden = byId("layout").value === 1;
     byId("index-view").hidden = !byId("trips").hidden || !results.length;
-    updateTable();
-    byId("trips").replaceChildren(...results.map(card));
+    const nodes = results.map(card);
+    if (previous.length !== results.length || results.some((route,i)=>route!==previous[i])) {
+      updateTable();
+      byId("trips").replaceChildren(...nodes);
+    }
     byId("empty").hidden = !!results.length;
     const info = filtered ? ["No trips found","Try another destination or a longer trip."] :
       nav.value === 1 ? ["Save a trip for later","Use the heart on a trip to keep it here."] :

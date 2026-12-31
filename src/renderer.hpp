@@ -390,7 +390,7 @@ public:
     bool init(void* caMetalLayer, float scaleFactor);
     void resize(int pixelW, int pixelH, float scaleFactor);
     void render(const DrawList& list);
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__EMSCRIPTEN__)
     // Host display ticks can reuse the last presented frame. Explicit renders
     // and diagnostics always submit, including when the commands are identical.
     bool renderIfChanged(const DrawList& list);

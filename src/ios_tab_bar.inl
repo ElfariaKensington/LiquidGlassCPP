@@ -464,9 +464,18 @@ public:
                 lift_.snap(0);
                 gel_.reset();
             } else {
+#if defined(__EMSCRIPTEN__)
+                // Ease back to the committed slot after capture ends. Keep the
+                // faster tracking response for the next press.
+                travel_.response=state_.pressed ? .21f : .32f;
+#endif
                 travel_.step(seconds);
                 lift_.target=state_.pressed;
+#if defined(__EMSCRIPTEN__)
+                lift_.response=state_.pressed ? .28f : .38f;
+#else
                 lift_.response=state_.pressed ? .28f : .31f;
+#endif
                 lift_.dampingRatio=.82f;
                 lift_.step(seconds);
                 gel_.step(seconds,pointer_,state_.pressed,state_.pressed);

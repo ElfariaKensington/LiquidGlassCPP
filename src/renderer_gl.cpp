@@ -8,6 +8,7 @@
 #include "png_writer.hpp"
 
 #if defined(__EMSCRIPTEN__)
+#include "frame_history.hpp"
 #include <GLES3/gl3.h>
 #include <emscripten.h>
 #include "shaders_web.hpp"
@@ -273,6 +274,12 @@ struct MetalRenderer::Impl {
     bool keyboardFocus = false;
     bool wideTargets = false;
     GLint encodeExtended = -1;
+    detail::FrameHistory history;
+    detail::GlassInputCache inputCache;
+    detail::GlassSlice lastSlice;
+    FBO2D* lastInput = nullptr;
+    bool retainedBackdrop = false, retainedMain = false;
+    bool displayTick = false;
 #endif
     bool headless = false;
 
@@ -390,6 +397,7 @@ struct MetalRenderer::Impl {
         destroyAllTargets();
         pixelW = std::max(2, pw);
         pixelH = std::max(2, ph);
+#if !defined(__EMSCRIPTEN__)
         sceneRT        = makeFBO(pixelW, pixelH);
         midSceneRT     = makeFBO(pixelW, pixelH);
         chromeSceneRT  = makeFBO(pixelW, pixelH);
@@ -402,6 +410,7 @@ struct MetalRenderer::Impl {
         blurEighthB    = makeFBO(pixelW / 8, pixelH / 8);
         blurSixteenthA = makeFBO(pixelW / 16, pixelH / 16);
         blurSixteenthB = makeFBO(pixelW / 16, pixelH / 16);
+#endif
     }
 
     GLuint compileShader(GLenum type, const std::string& src, const char* name) {
@@ -469,8 +478,17 @@ struct MetalRenderer::Impl {
 
     void runBlurPyramid(const FBO2D& src, detail::BlurRegion region, bool popover) {
         const detail::BlurPlan plan(pixelW, pixelH, scale, region, popover, false);
-        const FBO2D* textures[] = {&src, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
-                                  &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
+        FBO2D* levels[] = {nullptr, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
+                          &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
+#if defined(__EMSCRIPTEN__)
+        // Small controls need only the half-resolution pair. Keep the
+        // remaining levels unallocated until a pass actually reads them.
+        for (const auto& p : plan.steps()) {
+            auto& target = *levels[p.dst];
+            const int divisor = detail::BlurPlan::divisor(p.dst);
+            if (!target.fbo) target = makeFBO(pixelW / divisor, pixelH / divisor);
+        }
+#endif
         glDisable(GL_BLEND);
         glEnable(GL_SCISSOR_TEST);
         gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
@@ -478,8 +496,8 @@ struct MetalRenderer::Impl {
         gl.ActiveTexture(GL_TEXTURE0);
         gl.BindVertexArray(vaoEmpty);
         for (const auto& p : plan.steps()) {
-            const auto& inRT = *textures[p.src];
-            const auto& outRT = *textures[p.dst];
+            const auto& inRT = p.src == detail::BlurPlan::Source ? src : *levels[p.src];
+            const auto& outRT = *levels[p.dst];
             gl.BindFramebuffer(GL_FRAMEBUFFER, outRT.fbo);
             glViewport(0, 0, outRT.w, outRT.h);
             gl.UseProgram(p.up ? progKawaseUp : progKawaseDown);
@@ -1055,6 +1073,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
 #if defined(__EMSCRIPTEN__)
+    invalidateFrame();
     // Fractional CSS zoom changes the conversion from points to pixels.
     constexpr float scaleTolerance = .0001f;
 #else
@@ -1086,6 +1105,9 @@ bool MetalRenderer::captureNextFrameToPNG(const std::string& path) {
 void MetalRenderer::setBehindWindowTint(Vec4 tint) {
     if (!std::isfinite(tint.x) || !std::isfinite(tint.y) || !std::isfinite(tint.z) || !std::isfinite(tint.w))
         tint = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__EMSCRIPTEN__)
+    if (impl_->behindWindowTint != tint) invalidateFrame();
+#endif
     impl_->behindWindowTint = tint;
 }
 
@@ -1117,6 +1139,26 @@ TextMetricsStats MetalRenderer::textMetricsStats() const {
     return impl_->textMetrics.stats();
 }
 
+#if defined(__EMSCRIPTEN__)
+void MetalRenderer::invalidateFrame() {
+    impl_->history.invalidate();
+    impl_->inputCache = {};
+    impl_->lastInput = nullptr;
+    impl_->retainedBackdrop = impl_->retainedMain = false;
+}
+
+bool MetalRenderer::renderIfChanged(const DrawList& list) {
+    const bool keyboard = EM_ASM_INT({ return !!Module.lgKeyboardFocus; });
+    if (keyboard != impl_->keyboardFocus) invalidateFrame();
+    if (hasPendingCapture() || list.popupTarget) return renderImmediate(list, false, {});
+    if (impl_->history.matches(list)) return false;
+    impl_->displayTick = true;
+    if (!renderImmediate(list, false, {})) return false;
+    impl_->history.remember(list);
+    return true;
+}
+#endif
+
 void MetalRenderer::render(const DrawList& list) {
     renderImmediate(list, false, {});
 }
@@ -1125,6 +1167,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
 #if defined(__EMSCRIPTEN__)
+    if (!std::exchange(impl_->displayTick, false)) invalidateFrame();
     impl_->keyboardFocus = EM_ASM_INT({ return !!Module.lgKeyboardFocus; });
 #endif
     impl_->imageCache.prune();
@@ -1137,16 +1180,62 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     float vpW = list.backdrop.viewportW;
     float vpH = list.backdrop.viewportH;
 
+    detail::ScenePlan plan(list);
+    bool resume = false;
     FBO2D* current = nullptr;
+    auto output = &impl_->finalRT;
+#if defined(__EMSCRIPTEN__)
+    // An SDR window can composite its last layer straight into the canvas.
+    // Captures and extended-range encoding still need the full private target.
+    FBO2D canvas{};
+    if (!impl_->headless && !impl_->wideTargets && !hasPendingCapture() && !list.popupTarget)
+        output = &canvas;
+    // Allocate each offscreen surface on its first write. A simple control
+    // does not need the extra full-size targets used by stacked glass.
+    auto ensure = [&](FBO2D* target) {
+        if (target != &canvas && !target->fbo)
+            *target = impl_->makeFBO(impl_->pixelW, impl_->pixelH);
+    };
+
+    // Keep the scene and the input to the last glass pass in the existing
+    // targets. A changed lower layer can still reuse the original photograph.
+    using detail::GlassInput;
+    auto& cache = impl_->inputCache;
+    const auto input = plan.count && plan.input == GlassInput::None ? GlassInput::Composite : plan.input;
+    const bool reused = cache.begin(input, impl_->lastInput && impl_->lastSlice == plan.last &&
+        impl_->history.matchesInput(list, input, plan.last));
+    resume = reused && input == GlassInput::Composite;
+    if (resume) current = impl_->lastInput;
+    impl_->lastSlice = plan.last;
+    impl_->lastInput = nullptr;
+    const bool reuseBackdrop = impl_->retainedBackdrop && !plan.main.empty() &&
+        impl_->history.matchesInput(list, GlassInput::Backdrop);
+    impl_->retainedBackdrop = !plan.main.empty();
+    // With one base pass plus up to two more layers, midSceneRT holds
+    // exactly the main glass and its labels. Deeper stacks ping-pong over
+    // it. A UI-only overlay before the next sample would also modify it.
+    const bool keepMain = plan.main.size() == 1 && plan.count >= 2 && plan.count <= 3 &&
+        (!list.glassChrome.empty() || !plan.overlays.front().glass.empty());
+    const bool reuseMain = !resume && reuseBackdrop && keepMain && impl_->retainedMain &&
+        impl_->history.matchesMainLayer(list);
+    impl_->retainedMain = keepMain;
+#endif
     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
+#if defined(__EMSCRIPTEN__)
+        if (reuseMain && level == ImageLayer::Main) return;
+#endif
         impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
         impl_->encodeTexts(texts, list.textTints, tier, vpW, vpH);
     };
     auto backdrop = [&](bool last, detail::GlassInput) {
         // Overflow windows sample the unadorned backdrop, even without main glass.
         const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
-        current = last && !preserve ? &impl_->finalRT : &impl_->sceneRT;
+        current = last && !preserve ? output : &impl_->sceneRT;
+#if defined(__EMSCRIPTEN__)
+        if (reused || reuseBackdrop) return true;
+        ensure(current);
+#endif
         gl.BindFramebuffer(GL_FRAMEBUFFER, current->fbo);
         glDisable(GL_BLEND);
         impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
@@ -1159,7 +1248,10 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
 
         ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
         if (preserve) {
-            auto target = last ? &impl_->finalRT : &impl_->midSceneRT;
+            auto target = last ? output : &impl_->midSceneRT;
+#if defined(__EMSCRIPTEN__)
+            ensure(target);
+#endif
             impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
             current = target;
         }
@@ -1167,11 +1259,28 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     };
     auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
                      bool popover, bool last) {
+#if defined(__EMSCRIPTEN__)
+        if (reuseMain && current == &impl_->sceneRT) {
+            current = &impl_->midSceneRT;
+            return;
+        }
+#endif
         const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
-        if (!region.empty()) impl_->runBlurPyramid(*current, region, popover);
+        bool blur = !region.empty();
+#if defined(__EMSCRIPTEN__)
+        if (last) {
+            impl_->lastInput = current;
+            blur = cache.needsBlur(region, popover);
+        }
+#endif
+        if (blur) impl_->runBlurPyramid(*current, region, popover);
         auto other = current == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT;
-        auto target = last ? &impl_->finalRT : other;
+        auto target = last ? output : other;
         auto scratch = last ? other : &impl_->finalRT;
+#if defined(__EMSCRIPTEN__)
+        ensure(target);
+        if (frost && !frost->horizontal.empty()) ensure(scratch);
+#endif
         if (frost && !frost->horizontal.empty()) {
             gl.BindFramebuffer(GL_FRAMEBUFFER, scratch->fbo);
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
@@ -1183,10 +1292,10 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
         current = target;
     };
-    detail::compositeScene(list, backdrop, glass, ui);
+    plan.composite(list, backdrop, glass, ui, resume);
 
     // --- Blit finalRT -> Default Framebuffer (when windowed) ---
-    if (!impl_->headless) {
+    if (!impl_->headless && output == &impl_->finalRT) {
         impl_->blitRT(impl_->finalRT, 0, impl_->pixelW, impl_->pixelH);
     }
 

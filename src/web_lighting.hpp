@@ -7,6 +7,21 @@ namespace lg::web {
 struct PointerLight {
     Vec2 position{};
     bool visible = false, down = false;
+    float remaining = 0;
+    bool releasingPress = false;
+
+    void leave() {
+        if (visible) {
+            remaining = 1;
+            releasingPress = down;
+        }
+        visible = down = false;
+    }
+
+    bool advance(float dt, bool reduced) {
+        remaining = (visible || reduced) ? 0.f : std::max(0.f, remaining - dt / .16f);
+        return remaining > 0.f;
+    }
 
     void input(const InputEvent& e) {
         if (e.type == InputEvent::MouseDown || e.type == InputEvent::MouseMove || e.type == InputEvent::MouseUp) {
@@ -15,12 +30,13 @@ struct PointerLight {
             if (e.type != InputEvent::MouseMove) down = e.type == InputEvent::MouseDown;
         } else if (e.type == InputEvent::FocusLost || e.type == InputEvent::Cancel ||
                    e.type == InputEvent::PointerLeave) {
-            visible = down = false;
+            leave();
         }
     }
 
     void apply(DrawList& list) const {
-        if (!visible) return;
+        if (!visible && remaining <= 0) return;
+        const float strength = visible ? 1.f : remaining*remaining*(3-2*remaining);
         auto light = [&](auto& layer) {
             for (auto& glass : layer) {
                 if (!glass.shapeCount || glass.refractionHeight <= 0 ||
@@ -44,9 +60,10 @@ struct PointerLight {
                     }
                 }
                 float t = clampf(1-d/86.f,0,1);
-                float amount = t*t*(3-2*t);
+                float amount = t*t*(3-2*t)*strength;
                 glass.hoverAmount = std::max(glass.hoverAmount,amount);
-                if (down && d < 1) glass.pressAmount = std::max(glass.pressAmount,amount);
+                if ((visible ? down : releasingPress) && d < 1)
+                    glass.pressAmount = std::max(glass.pressAmount,amount);
             }
         };
         light(list.glassMain);
