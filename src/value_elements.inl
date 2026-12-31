@@ -690,8 +690,9 @@ class Switch : public detail::ValueControl<Switch, bool, SwitchConfig> {
         if (r.w <= 0 || r.h <= 0) return;
         float t = clampf(position(), 0, 1);
         auto theme = themeFor(c);
-        auto color = lerp4(config.offTrackColor.value_or(theme.controlOffIdle),
-                           config.onTrackColor.value_or(theme.systemGreen), fading_ ? clampf(trackTint_.value,0,1) : t);
+        auto color = detail::switchTrackColor(config.offTrackColor.value_or(theme.controlOffIdle),
+                                              config.onTrackColor.value_or(theme.systemGreen),
+                                              fading_ ? trackTint_.value : t);
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;
         if (drawTrack) drawTrack(c, out, r, state());
         else rects.push_back(makeRectCmd(c, r, resolveCornerRadius(config.trackRadius, r.h), ink(color)));

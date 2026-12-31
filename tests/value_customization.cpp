@@ -95,6 +95,23 @@ void switchTest() {
 }
 
 void switchTrackingTest() {
+    // The visible colour on white stays between the endpoints throughout
+    // a drag, even when the two rail colours have very different alpha.
+    Switch sw;
+    sw.config.offTrackColor = Vec4::hex(0x000000,.1f);
+    sw.config.onTrackColor = Vec4::hex(0x28cd41);
+    check(sw.input(mouse(E::MouseDown,18)));
+    float previous = .9f;
+    for (int x=22; x<=36; ++x) {
+        check(sw.input(mouse(E::MouseMove,x)));
+        DrawList out;
+        sw.draw({},out);
+        const auto c = out.uiMainRects.front().fillColor;
+        const float green = c.y*c.w + (1-c.w);
+        check(green <= previous+.0001f && green >= 205.f/255-.0001f);
+        previous = green;
+    }
+    check(std::abs(previous-205.f/255)<.0001f);
     for (bool animated : {false, true}) {
         Switch s;
         s.frame = {0, 0, 46, 22};

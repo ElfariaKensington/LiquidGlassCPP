@@ -205,6 +205,10 @@ layout(std140) uniform GlassCmdGPU {
     float lensAxisScale;
     float lensSoftness;
     float contactExposure;
+#ifdef GL_ES
+    float lightHover;
+    float lightPress;
+#endif
 } cmd;
 
 float sdSquircleBox(vec2 p, vec2 b, float r) {
@@ -289,12 +293,21 @@ vec3 adjustSaturation(vec3 c, float sat) {
     return mix(vec3(l), c, sat);
 }
 
+vec2 lightAmounts() {
+    vec2 amounts = vec2(cmd.hoverAmount,cmd.pressAmount);
+#ifdef GL_ES
+    amounts = max(amounts,vec2(cmd.lightHover,cmd.lightPress));
+#endif
+    return amounts;
+}
+
 #ifdef GL_ES
 // A compact specular reflection under the pointer. A soft highlight inside
 // the bevel survives SDR presentation without brightening the entire face.
 vec3 pointerGlint(vec3 color, vec2 pt, float depth) {
-    float hover = cmd.hoverAmount * clamp(cmd.hdrHoverShine / (cmd.darkMode != 0u ? 0.0448 : 0.008064),0.0,1.4);
-    float press = cmd.pressAmount * clamp(cmd.hdrPressShine / (cmd.darkMode != 0u ? 0.0672 : 0.051744),0.0,1.4);
+    vec2 amounts = lightAmounts();
+    float hover = amounts.x * clamp(cmd.hdrHoverShine / (cmd.darkMode != 0u ? 0.0448 : 0.008064),0.0,1.4);
+    float press = amounts.y * clamp(cmd.hdrPressShine / (cmd.darkMode != 0u ? 0.0672 : 0.051744),0.0,1.4);
     if (max(hover,press) <= 0.001) return color;
     vec2 delta = pt - vec2(cmd.pointerX,cmd.pointerY);
     float d2 = dot(delta,delta);
@@ -303,6 +316,10 @@ vec3 pointerGlint(vec3 color, vec2 pt, float depth) {
     float intensity = min(1.0, hover * 0.63 + press * 0.63);
     float reflection = intensity * spot * edge;
     float soft = (hover * 0.095 + press * 0.13) * exp(-d2 / 1420.0) * exp(-depth / 19.0);
+    // Keep pale rails visible through a clear thumb. Only the diffuse wash
+    // uses the remaining SDR range. The specular rim still reaches HDR.
+    if (cmd.lensContentScale > 0.0)
+        soft *= max(0.0, 1.0 - max(color.r,max(color.g,color.b)));
     float ceiling = min(cmd.hdrMaxHeadroom, 1.055 * pow(max(cmd.hdrDisplayHeadroom,1.0),1.0/2.4) - 0.055);
     vec3 lit = color + vec3(0.92,0.96,1.0) * (reflection * 0.61 + soft);
     return max(color,min(lit,vec3(ceiling)));
@@ -654,7 +671,9 @@ void main() {
                     soft += texture(sharpTex, uv).rgb * ((i == 0 || j == 0) ? 2.0 : 1.0);
                 }
             }
-            glassCol = soft / 16.0;
+            // At zero blur the extra taps are all unshifted. Blend them out
+            // continuously so the spectral edges do not pop into view.
+            glassCol = mix(glassCol,soft / 16.0,smoothstep(0.05,1.0,cmd.lensSoftness));
         }
         // Refract the underlying HDR highlight without clipping it during SDR rim shading.
         vec3 highlight = max(glassCol - 1.0, vec3(0.0,0.0,0.0));
@@ -763,6 +782,8 @@ void main() {
     }
 
     float bevelSlope = (cmd.blurMix < 0.05) ? pow(max(0.0, 1.0 - u), 2.35) : pow(max(0.0, 1.0 - u), 1.80);
+    // Only the control's springs can bend the whole image. A nearby light
+    // changes the local highlight without moving the opposite edge.
     float pressGate = (cmd.hdrPressShine > 0.0005) ? 1.0 : 0.0;
     float interactBoost = 1.0 + cmd.pressAmount * pressGate * 0.22 + cmd.hoverAmount * 0.04;
     vec2 refractPt = -n * bevelSlope * cmd.refractionAmount * interactBoost;
@@ -898,8 +919,9 @@ void main() {
     }
 
     glassCol = clamp(glassCol, 0.0, 1.0);
-    float effHoverAmt = cmd.hoverAmount * hGate;
-    float effPressAmt = cmd.pressAmount * pGate;
+    vec2 light = lightAmounts();
+    float effHoverAmt = light.x * hGate;
+    float effPressAmt = light.y * pGate;
     if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
         float hoverMask = exp(-(ptrDist * ptrDist) / (68.0 * 68.0)) * effHoverAmt;
         float touchCore = exp(-(ptrDist * ptrDist) / (36.0 * 36.0)) * effPressAmt;

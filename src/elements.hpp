@@ -561,14 +561,23 @@ inline Rect paintSelectionLens(const ElementContext& ctx, DrawList& out, Rect th
     }
     return {center.x-lw*vx/2,center.y-lh*vy/2,lw*vx,lh*vy};
 }
+// Cross-fade the two composited rails. The off colour is usually translucent
+// black, so mixing straight RGB would darken the track halfway to green.
+inline Vec4 switchTrackColor(Vec4 off, Vec4 on, float t) {
+    if (t <= 0) return off;
+    if (t >= 1) return on;
+    const float alpha = lerpf(off.w,on.w,t);
+    Vec4 color = lerp4(off,on,alpha > 0 ? t*on.w/alpha : t);
+    color.w = alpha;
+    return color;
+}
 } // namespace detail
 
 // --- Crystal Lens Switch (uses canonical default LiquidGelWobble) ---
 inline void drawLensSwitch(const ElementContext& ctx, DrawList& out, const ThemeColors& tc,
                            const Rect& sr, float animT, float lensT, Vec4 clip = {}) {
     float t = clampf(animT, 0.0f, 1.0f);
-    Vec4 col = {lerpf(tc.controlOffIdle.x, tc.systemGreen.x, t), lerpf(tc.controlOffIdle.y, tc.systemGreen.y, t),
-                lerpf(tc.controlOffIdle.z, tc.systemGreen.z, t), lerpf(tc.controlOffIdle.w, tc.systemGreen.w, t)};
+    Vec4 col = detail::switchTrackColor(tc.controlOffIdle, tc.systemGreen, t);
     out.uiMainRects.push_back(makeRectCmd(ctx, sr, sr.h * 0.5f, col, {}, 0.0f, {}, 0.0f, 0.0f, clip));
     float lt = clampf(lensT, 0.0f, 1.0f);
     float effWob = defaultLiquidGelValue(ctx, lt > 0.08f);

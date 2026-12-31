@@ -104,6 +104,11 @@ struct alignas(16) GlassCmdGPU {
     float lensAxisScale = 0; // Optional long-axis scale for labels anchored to a bar.
     float lensSoftness = 0;  // Blur radius in points as a solid thumb turns clear.
     float contactExposure = 0; // Positive for a round button, negative for a tracking field.
+#if defined(__EMSCRIPTEN__)
+    // Proximity lights the rim independently of the control's motion springs.
+    float lightHover = 0, lightPress = 0;
+    float lightPadding[2]{}; // Keep the std140 tail deterministic for frame comparisons.
+#endif
 };
 
 struct alignas(16) ToolbarReflectionCmdGPU {
