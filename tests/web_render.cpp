@@ -5,10 +5,43 @@
 #include <emscripten.h>
 #include <cassert>
 
+static void checkDispersion(lg::Renderer& renderer, lg::ElementContext ctx) {
+    // A monochrome source isolates the channel displacement from the artwork.
+    std::vector<uint8_t> pixels(320*160*4,255);
+    for (int y=0; y<160; ++y) for (int x=0; x<320; ++x) {
+        const auto i = (y*320+x)*4;
+        pixels[i]=pixels[i+1]=pixels[i+2]=((x+y/2)/6)%2 ? 235 : 18;
+    }
+    lg::DrawList scene;
+    scene.backdrop = {320,160};
+    assert(scene.drawImage(lg::Image::fromPixels(320,160,pixels),{0,0,320,160},{.layer=lg::ImageLayer::Backdrop}));
+    for (auto variant : {lg::GlassVariant::Clear, lg::GlassVariant::LensKnob}) {
+        scene.glassMain = {lg::makeGlassCmd(ctx,{45,45,230,70},35,variant)};
+        const auto natural = scene.glassMain.front().dispersion;
+        assert(natural == (variant == lg::GlassVariant::Clear ? 1.4f : 2.8f));
+        auto capture = [&](float strength) {
+            scene.glassMain.front().dispersion = strength;
+            assert(renderer.captureNextFrameToPNG("bevel.png"));
+            renderer.render(scene);
+            assert(glGetError() == GL_NO_ERROR);
+            return lg::loadImageFile("bevel.png");
+        };
+        const auto reference = capture(0);
+        const auto dispersed = capture(natural);
+        const auto a=reference.pixels(), b=dispersed.pixels();
+        assert(a.size()==640*320*4 && a.size()==b.size());
+        int split=0;
+        for (size_t i=0; i<a.size(); i+=4)
+            if (std::abs((int(b[i])-b[i+2])-(int(a[i])-a[i+2])) > 12) ++split;
+        assert(split > 100);
+    }
+}
+
 int main() {
     lg::GlassApp app;
     app.window.trafficLights.visible = false;
     app.drawsKeyboardFocus = false;
+    app.setRetainInactiveGlass(true);
     app.window.defaultWidth = 320;
     app.window.defaultHeight = 160;
     app.backdrop = lg::BackdropStyle::OpticalGrid;
@@ -42,6 +75,9 @@ int main() {
         for (size_t i = 4; i < pixels.size(); i += 4)
             if (std::abs(int(pixels[0]) - int(pixels[i])) > 80) varied = true;
         assert(varied);
+        checkDispersion(renderer, app.context());
+        app.onInput(lg::InputEvent::signal(lg::InputEvent::FocusLost));
+        assert(lg::makeGlassCmd(app.context(),{0,0,120,42},21,lg::GlassVariant::Clear).dispersion == 1.4f);
         return 0;
     });
     assert(status == 0);

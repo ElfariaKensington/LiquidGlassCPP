@@ -87,14 +87,18 @@ Module.lgStart = function(minWidth, minHeight) {
     editor.spellcheck = false;
     editor.tabIndex = -1;
     editor.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none;font-size:16px";
-    if (!Module.lgEmbedded) canvas.insertAdjacentElement("afterend", editor);
+    // Keep an IME target in the surface's shadow root for embedded C++ fields.
+    canvas.insertAdjacentElement("afterend", editor);
     canvas.tabIndex = Module.lgEmbedded ? -1 : 0;
     canvas.style.touchAction = Module.lgEmbedded ? "pan-y pinch-zoom" : "none";
     function focus() {
         const mode = Module._lg_editing();
         editor.type = mode === 2 ? "password" : "text";
+        if (mode && Module.lgEmbedded)
+            editor.setAttribute("aria-label", Module.lgFieldLabel?.() || "Edit text");
         (mode ? editor : canvas).focus({preventScroll: true});
     }
+    Module.lgFocusEditor = focus;
     function key(code, mask, text) {
         Module.ccall("lg_key", null, ["number", "number", "string"], [code, mask, text]);
         if (!Module.lgEmbedded) focus();
@@ -105,7 +109,7 @@ Module.lgStart = function(minWidth, minHeight) {
         const shortcut = e.metaKey || e.ctrlKey;
         const ch = [...e.key].length === 1 ? e.key : "";
         if (shortcut && !/^[afzy]$/i.test(ch)) return;
-        if (e.key === "Tab" && !Module._lg_editing()) return;
+        if (e.key === "Tab" && (Module.lgEmbedded || !Module._lg_editing())) return;
         if (!shortcut && ch && e.target === editor) return;
         if (!ch && !Object.hasOwn(keys, e.key)) return;
         e.preventDefault();

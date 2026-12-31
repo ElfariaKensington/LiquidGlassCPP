@@ -291,9 +291,15 @@ class Button : public GlassButton {
             Rect slot{centerX - textW/2, y, textW, height};
             if (painter) return painter(c, out, slot, state);
             auto line = internal::fit(renderer, text, textW, attrs.size, attrs.weight, lineBreak);
-            if (!line.empty()) putTextCmd(c, out, line, slot.x + align * slot.w/2, slot.center().y,
-                                         attrs.size, attrs.weight, internal::opacity(attrs.color, alpha), align,
-                                         tier, {slot.x, box.y, slot.w, box.h});
+            if (line.empty()) return;
+            // The bitmap has transparent padding on both sides of the measured
+            // advance. Center the fitted run on its ink slot so neither edge clips.
+            const float advance = align == 1 ? slot.w : internal::width(renderer, line, attrs.size, attrs.weight);
+            const float x = slot.center().x + (align - 1) * (slot.w - advance) / 2;
+            const auto clip = lineBreak == ButtonConfiguration::LineBreakMode::Clip
+                ? Vec4{slot.x, box.y, slot.w, box.h} : internal::clip(box);
+            putTextCmd(c, out, line, x, slot.center().y, attrs.size, attrs.weight,
+                       internal::opacity(attrs.color, alpha), 1, tier, clip);
         };
         paintLine(cfg.title, title, centerY-textH/2, titleH, cfg.attributedTitle, cfg.titleLineBreakMode);
         paintLine(cfg.subtitle, subtitle, centerY+textH/2-subtitleH, subtitleH,

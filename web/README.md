@@ -1,10 +1,10 @@
 # LiquidGlassCPP for the web
 
-## Glass Studio
+## Wayfare
 
-Open [Glass Studio](index.html) from the built site in a WebGL 2 browser. Drag the sample across a background or focus it with Tab and move it with the arrow keys. Choose a shape, adjust refraction, blur, tint and highlights, then switch between Desktop and iOS to compare the same settings.
+Open [Wayfare](index.html) from the built site in a WebGL 2 browser. Search six itineraries by destination or stop, filter by terrain and duration, save favorites, and name and pack for individual trips. The planner saves these choices in the current browser. There are no accounts or bookings.
 
-Use **+** to try a photo. The browser processes the image locally. **Get code** exports your glass settings with the built-in mesh background. It leaves the photo out of the snippet.
+The website uses all twelve HTML control types. The header renders glass over the actual cover photo. Its text uses stable foreground colors and a shaded backdrop across slides. The collection, filters and itinerary use smaller surfaces. The **Photography** links open the original images on Unsplash. The website bundles local copies under the [Unsplash License](https://unsplash.com/license).
 
 ## Use the controls in HTML
 
@@ -42,12 +42,22 @@ Use `platform="desktop"` (default) or `platform="ios"` on a surface or individua
 | `lg-switch` | Use the `checked` attribute or boolean `.checked` property. |
 | `lg-slider` | Numeric `value`, `min`, `max` and `step`. Defaults to the range 0–1. |
 | `lg-segmented` | Separate `labels` with a vertical bar, as in `labels="Day\|Week\|Month"`. `value` is the selected zero-based index. |
-| `lg-pages` | iOS page dots. Set `count` and the zero-based `value`. |
+| `lg-pages` | Set `count` and the zero-based `value`. The width follows the iOS dot spacing. Press or drag to reveal the glass capsule. The dots stay in place as the capsule fades and scales. |
 | `lg-glass` | Touch-responsive material for a label or decoration. `clear` selects clear glass. |
+| `lg-tabs` | iOS tab bar. Supply pipe-separated `labels`, optional `icons`, a numeric `value`, and optional `accent` and `selection` colors. |
+| `lg-toolbar` | iOS toolbar. Supply pipe-separated `labels` and `icons`. Listen for `change` to read the action index. Add `selectable` to highlight the last choice. |
+| `lg-field` | Editable single-line text with a string `value`, optional `icon` and `placeholder`. |
+| `lg-search` | Search field with a clear button. Listen for `input` for live results and `submit` for Return. |
+| `lg-checkbox` | Text content sets the label. Use `checked` or the boolean `.checked` property. |
+| `lg-progress` | Read-only progress track with `value`, `min`, `max` and optional `foreground`. |
+
+Use `dispersion` for color separation at the bevel, in logical pixels. Omitting it preserves the C++ material presets. Clear and Regular use 1.4 and the lifted lens uses 2.8. A value of 0 disables the split. The `lens` button material uses the dedicated sharp lens shader. Add `trailing` to place a button icon after its text.
 
 Read `.value` on value controls. Listen for `input` as a value changes and `change` on commit. Use `disabled` or `.disabled` to disable a control. Give unlabeled controls an `aria-label`. Changes to attributes, text, children and element sizes update the rendered surface. Call `surface.refresh()` after moving children through external CSS without resizing them.
 
 On `lg-button` and `lg-glass`, set `radius` and `refraction` in pixels, `frost` from 0 to 1, and `tint` as a hex color. Both `tint` and `foreground` accept `#RRGGBB` or `#RRGGBBAA`. Add `raised` for a shadow or `matte` to turn off rim highlights. Omit the attributes to inherit the control defaults. Use `overlay` for controls placed on a glass panel.
+
+Buttons, fields, search bars, tabs and toolbars ease between valid `foreground` colors over 160 ms. A new change starts from the current visible color. Reduced motion applies the target immediately. Removing the attribute or passing invalid hex restores the default.
 
 Keyboard navigation shows a small indicator below the focused control. Set the CSS property `--lg-keyboard-color` to adjust its contrast. Clicking or tapping a control leaves no focus ring.
 
@@ -55,7 +65,7 @@ The renderer samples the surface's own backdrop. HTML outside the canvas, includ
 
 ## Build
 
-Use CMake 3.20 or later with an activated Emscripten SDK. The browser build was verified with Emscripten 7.0.5. The first build downloads the Emscripten libpng port.
+Use CMake 3.20 or later with an activated Emscripten SDK. The website build uses Python 3 to bundle photos for offline use. The browser build was verified with Emscripten 7.0.5. The first build downloads the Emscripten libpng port.
 
 ```sh
 emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
@@ -68,7 +78,7 @@ Serve `build-web/site` as static files or open the default build's `index.html` 
 | --- | --- | --- |
 | `LG_WEB_SINGLE_FILE` | ON | Embeds WebAssembly in each script. Turn off for separate `.wasm` files. Serve both files over HTTP with the `application/wasm` MIME type. |
 | `LG_BUILD_HTML` | ON | Builds the HTML component library as `liquid-glass.js`. |
-| `LG_BUILD_DEMO` | ON | Includes Glass Studio when HTML components are enabled. |
+| `LG_BUILD_DEMO` | ON | Includes Wayfare when HTML components are enabled. |
 | `LG_BUILD_STARTER` | OFF | Builds the existing C++ starter as `starter.js`. |
 | `LG_BUILD_TESTS` | OFF | Builds `tests.html` and seven browser test executables. |
 

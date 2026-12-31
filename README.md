@@ -4,14 +4,14 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 
 ## Web
 
-Build Glass Studio and the [HTML components](web/README.md) with Emscripten. The default script includes WebAssembly, WebGL 2 shaders and both desktop and portable iOS controls.
+Build the Wayfare travel website and the [HTML components](web/README.md) with Emscripten. The default script includes WebAssembly, WebGL 2 shaders and both desktop and portable iOS controls.
 
 ```sh
 emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web
 ```
 
-Open `build-web/site/index.html`, drag the glass over a background, then adjust the material and switch control styles. Choose **Get code** to copy the HTML and save `liquid-glass.js` next to your page.
+Open `build-web/site/index.html` to browse routes, save trips and plan a packing list. To use the controls in your own HTML, copy `liquid-glass.js` next to your page.
 
 ## iOS 27 and iPadOS 27
 

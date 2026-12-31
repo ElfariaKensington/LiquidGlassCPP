@@ -1,85 +1,112 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Glass Studio · LiquidGlassCPP</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="studio.css">
-<script defer src="liquid-glass.js"></script>
-<script defer src="wallpaper.js"></script>
-<script defer src="studio.js"></script>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#182e2c">
+  <meta name="description" content="Explore six handpicked journeys, collect your favorite routes and keep a personal itinerary in Wayfare.">
+  <title>Wayfare — Travel collection</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23172f30'/%3E%3Cpath d='m5 27 11-17 5 8 4-6 10 15H5' fill='%23ddfba8'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="wayfare.css">
+  <script defer src="photos.js"></script>
+  <script defer src="routes.js"></script>
+  <script defer src="liquid-glass.js"></script>
+  <script defer src="wayfare.js"></script>
 </head>
 <body>
-<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-    <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5M17 7l5 5-5 5M14 4l-4 16"/></symbol>
-    <symbol id="reset" viewBox="0 0 24 24"><path d="M3.5 4.5V10H9M4 10a8.3 8.3 0 1 1 1.8 7.6"/></symbol>
-    <symbol id="move" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/></symbol>
-    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
-    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
-    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a2 2 0 0 0-2-2H5a3 3 0 0 0-3 3v8a2 2 0 0 0 2 2h1"/></symbol>
-    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
-    <symbol id="collapse" viewBox="0 0 24 24"><path d="M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4"/></symbol>
+<svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="mark" viewBox="0 0 48 36">
+    <path d="M1 31 18 3l6.4 10.6L30.7 3 47 31H29.6l-5.3-9.1L18.9 31H1Zm8.6-4.9h6.6l5.2-8.4-3.4-5.6-8.4 14Zm17.6-8.3 5.1 8.3h6.2l-7.8-14-3.5 5.7Z" stroke="none" fill="currentColor"/>
+  </symbol>
+  <symbol id="pin" viewBox="0 0 24 24"><path d="M20 10c0 5.4-8 12-8 12s-8-6.6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="2.8"/></symbol>
+  <symbol id="heart" viewBox="0 0 24 24"><path d="M12 21S2 14.6 2 8.7C2 3.2 8 1.6 12 6.4c4-4.8 10-3.2 10 2.3C22 14.6 12 21 12 21Z"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4m9-4v4M3 10h18"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
 </svg>
+<a href="#collection" class="skip">Skip to trips</a>
 <main>
-<lg-surface id="studio" platform="ios" theme="light">
-    <header>
-        <div class="brand">
-            <svg viewBox="0 0 40 40" aria-hidden="true">
-                <defs>
-                    <linearGradient id="blue" x1=".1" y1="0" x2="1" y2=".9"><stop stop-color="#8eadff"/><stop offset=".46" stop-color="#3737ff"/><stop offset="1" stop-color="#541aaf"/></linearGradient>
-                    <linearGradient id="ice" x1=".8" y1="0" x2=".4" y2="1"><stop stop-color="#fff"/><stop offset=".6" stop-color="#78eaff" stop-opacity=".66"/><stop offset="1" stop-color="#1272e7" stop-opacity=".8"/></linearGradient>
-                </defs>
-                <rect x="5" y="6" width="23" height="28" rx="11.5" fill="url(#blue)" transform="rotate(30 16 20)"/>
-                <rect x="13" y="6" width="23" height="28" rx="11.5" stroke="white" stroke-opacity=".6" fill="url(#ice)" transform="rotate(30 24 20)"/>
-            </svg>
-            LiquidGlassCPP
-        </div>
-        <button class="dark action" id="show-code"><svg><use href="#code"/></svg>Get code</button>
-    </header>
+  <lg-surface id="vista" platform="ios" theme="dark" aria-label="Featured trips">
+    <a class="wordmark" href="#home" aria-label="Wayfare home"><svg><use href="#mark"/></svg>Wayfare</a>
+    <lg-tabs id="navigation" labels="Explore|Saved|Planner" aria-label="Collection view"
+      clear tint="#18212058" frost="0.45" foreground="#ffffff" selection="#ffffffed" accent="#182621" font-size="14"></lg-tabs>
+    <lg-search id="query" placeholder="Search destinations" aria-label="Search destinations"
+      clear tint="#1624244d" foreground="#ffffff" frost="0.5" font-size="14"></lg-search>
 
-    <div class="stage" id="stage"></div>
-    <lg-button id="sample" class="sample" raised clear icon="sparkles" aria-label="Liquid Glass">Liquid Glass</lg-button>
-    <span class="hint" id="hint"><svg><use href="#move"/></svg>Drag to move</span>
-
-    <lg-glass id="panel" radius="32" frost="1" tint="#ffffffa6" refraction="9" disabled></lg-glass>
-    <div class="row heading">
-        <h1>Glass settings</h1>
-        <button class="round" id="reset-button" title="Reset settings" aria-label="Reset settings"><svg><use href="#reset"/></svg></button>
+    <div class="story" aria-live="polite">
+      <div class="eyebrow"><svg><use href="#pin"/></svg><span id="region"></span></div>
+      <h1 id="headline"></h1>
+      <p id="intro"></p>
     </div>
-    <lg-segmented class="row shape" aria-label="Shape" labels="Pill|Circle|Tile" overlay></lg-segmented>
-    <div class="row line bend-title">Refraction<output id="bend-value"></output></div>
-    <lg-slider class="row bend" min="0" max="80" value="36" step="1" aria-label="Refraction" overlay></lg-slider>
-    <div class="row line frost-title">Blur<output id="blur-value"></output></div>
-    <lg-slider class="row frost" min="0" max="100" value="12" step="1" aria-label="Blur" overlay></lg-slider>
-    <div class="row line tint-title">Tint<output id="tint-name"></output></div>
-    <div class="row colors" role="group" aria-label="Tint"></div>
-    <div class="row light-label">Specular highlights</div>
-    <lg-switch class="row lights" checked aria-label="Specular highlights" overlay></lg-switch>
-    <div class="row rule"></div>
-    <div class="row family-label">Control style</div>
-    <lg-segmented class="row family" labels="Desktop|iOS" value="1" aria-label="Control style" overlay></lg-segmented>
+    <lg-button id="explore" clear tint="#f7f8ecf5" foreground="#172b26" font-size="16"
+       icon="arrow.right" icon-size="19" trailing>View itinerary</lg-button>
+    <lg-button id="favorite" clear tint="#ffffff27" foreground="#ffffff" frost="0.27"
+       icon="heart" icon-size="24" aria-label="Save featured trip"></lg-button>
+    <lg-pages id="slides" count="4" foreground="#ffffff" selection="#ffffff78" aria-label="Featured trip"></lg-pages>
+    <lg-glass id="preview-glass" clear radius="24" frost="0.48" tint="#10201f4d" disabled></lg-glass>
+    <button id="preview" type="button"><img alt=""><span><small>Up next</small><strong></strong></span></button>
+    <lg-toolbar id="arrows" clear labels="Previous|Next" icons="chevron.left|chevron.right" aria-label="Previous or next trip"
+       foreground="#ffffff" frost="0.28" tint="#ffffff25"></lg-toolbar>
+  </lg-surface>
 
-    <lg-glass id="tray" radius="29" frost="0.78" tint="#ffffff52" refraction="12" disabled></lg-glass>
-    <div id="backgrounds" role="group" aria-label="Background">
-        <button id="upload" title="Open a photo" aria-label="Open a photo"><svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></svg></button>
+  <section id="collection" aria-labelledby="heading">
+    <lg-surface id="browse" platform="ios" theme="light">
+      <h2 id="heading">Explore trips</h2>
+      <lg-segmented id="category" labels="All|Nature|Coast|City" aria-label="Trip type"></lg-segmented>
+      <lg-button id="refine" icon="slider.horizontal.3" font-size="14" icon-size="17" aria-label="Filter trips">Filters</lg-button>
+    </lg-surface>
+    <div class="summary" hidden><span id="match"></span><button id="clear">Clear filters</button></div>
+    <div id="trips"></div>
+    <div id="empty" hidden>
+      <h3></h3><p></p><button id="back">Explore all trips</button>
     </div>
-    <button class="round ghost" id="fullscreen" title="Full screen" aria-label="Full screen"><svg><use href="#expand"/></svg></button>
-</lg-surface>
+  </section>
 </main>
-<input id="file" type="file" accept="image/png,image/jpeg,image/webp,image/avif" hidden>
-<div role="status" id="notice"></div>
-<dialog id="code-dialog" aria-labelledby="code-title">
-    <div class="heading">
-        <h2 id="code-title">Use in HTML</h2>
-        <button class="round" aria-label="Close" id="dismiss"><svg><use href="#close"/></svg></button>
-    </div>
-    <p>Save the script beside your page. The snippet uses your current glass settings with the built-in mesh background.</p>
-    <pre><code id="snippet"></code></pre>
-    <div class="buttons">
-        <a href="liquid-glass.js" download>Download JS</a>
-        <button id="copy-button" class="action dark"><svg><use href="#copy"/></svg><span>Copy HTML</span></button>
-    </div>
+<footer>
+  <a class="wordmark" href="#home"><svg><use href="#mark"/></svg>Wayfare</a>
+  <span>Your trips are stored on this device.</span>
+  <button id="credits">Photography</button>
+</footer>
+
+<template id="card">
+  <article>
+    <button class="cover" type="button"><img loading="lazy" alt=""><span class="duration"><svg><use href="#calendar"/></svg><span></span></span></button>
+    <button class="save" type="button"><svg><use href="#heart"/></svg></button>
+    <button class="caption" type="button">
+      <span><small></small><strong></strong></span><svg><use href="#arrow"/></svg>
+    </button>
+  </article>
+</template>
+
+<dialog id="sheet" aria-labelledby="sheet-title">
+  <button class="close" aria-label="Close"><svg><use href="#close"/></svg></button>
+  <div id="detail-photo" hidden><img alt=""><div><small></small><h2></h2></div></div>
+  <h2 id="sheet-title"></h2>
+  <lg-surface id="options" theme="light" platform="ios">
+    <div class="filter-line"><span>Maximum length</span><output id="day-label"></output></div>
+    <lg-slider id="days" aria-label="Maximum days" min="2" max="6" step="1" value="6"></lg-slider>
+    <span class="saved-label">Saved trips only</span>
+    <lg-switch id="saved-only" aria-label="Saved trips only"></lg-switch>
+    <button id="restore">Reset</button>
+    <lg-button id="apply" clear tint="#173931ff" foreground="#ffffff">Show trips</lg-button>
+  </lg-surface>
+  <div id="detail" hidden>
+    <p id="description"></p>
+    <ol id="stops"></ol>
+    <lg-surface id="plan" platform="ios" theme="light">
+      <span class="plan-label">Trip name</span>
+      <lg-field id="trip-name" aria-label="Trip name" placeholder="Name your trip" font-size="15"></lg-field>
+      <div class="plan-label">Packing list <output id="packed"></output></div>
+      <lg-progress id="progress" max="3" value="0" aria-label="Packing progress" foreground="#267153"></lg-progress>
+      <lg-checkbox id="pack0">Travel documents</lg-checkbox>
+      <lg-checkbox id="pack1">Charging cables</lg-checkbox>
+      <lg-checkbox id="pack2">Walking shoes</lg-checkbox>
+      <lg-button id="add-trip" clear tint="#173931ff" foreground="#ffffff">Add to planner</lg-button>
+    </lg-surface>
+  </div>
+  <div id="sources" hidden></div>
 </dialog>
+<div id="feedback" role="status" aria-live="polite"></div>
 </body>
 </html>

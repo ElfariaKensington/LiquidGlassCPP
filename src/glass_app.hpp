@@ -447,6 +447,11 @@ public:
     GlassApp& operator=(const GlassApp&) = delete;
     const Stats& stats() const { return stats_; }
     const ElementContext& context() const { return ctx_; }
+    void setRetainInactiveGlass(bool retain) {
+        if (ctx_.retainInactiveGlass == retain) return;
+        ctx_.retainInactiveGlass = retain;
+        invalidate();
+    }
     void setDarkMode(bool dark) {
         if (dark != ctx_.darkMode) { ctx_.darkMode = dark; invalidate(); }
     }

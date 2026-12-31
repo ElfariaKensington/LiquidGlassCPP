@@ -44,12 +44,21 @@ if(LG_BUILD_HTML)
     set_property(TARGET LiquidGlassHTML APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/elements.js")
 endif()
 
-option(LG_BUILD_DEMO "Build Glass Studio with the HTML components" ON)
+option(LG_BUILD_DEMO "Build the Wayfare travel website" ON)
 option(LG_BUILD_STARTER "Build the event-driven application example" OFF)
 if(LG_BUILD_DEMO AND LG_BUILD_HTML)
-    foreach(asset IN ITEMS index.html studio.css studio.js wallpaper.js)
+    foreach(asset IN ITEMS index.html wayfare.css routes.js wayfare.js)
         configure_file("${asset}" "${site}/${asset}" COPYONLY)
     endforeach()
+    # Pack the licensed photos into data URLs so WebGL can sample their
+    # pixels on both file:// and HTTP origins without cross-origin requests.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    file(GLOB photos CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/photos/*.webp")
+    add_custom_command(OUTPUT "${site}/photos.js"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/photos.py" "${site}/photos.js"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/photos.py" ${photos} VERBATIM)
+    add_custom_target(WayfarePhotos DEPENDS "${site}/photos.js")
+    add_dependencies(LiquidGlassHTML WayfarePhotos)
 endif()
 if(LG_BUILD_STARTER)
     lg_web_app(LiquidGlassStarter starter "${root}/examples/starter.cpp")

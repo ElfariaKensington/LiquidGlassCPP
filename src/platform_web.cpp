@@ -101,7 +101,11 @@ EMSCRIPTEN_KEEPALIVE double lg_frame(double now) {
         host.renderer.render(host.list);
     }
     EM_ASM({ Module.lgPainted($0); }, int(host.list.cursorShape));
-    return app.frameDelay();
+    const double delay = app.frameDelay();
+    // An idle tab has no animation clock. The first tap after a pause
+    // should advance the press spring by one frame, not the whole pause.
+    if (delay != 0) host.previous = 0;
+    return delay;
 }
 } // extern "C"
 

@@ -351,6 +351,145 @@ static void values() {
     assert(choices.numberOfSegments()==0 && choices.value()==-1);
 }
 
+static void pageBackground() {
+    ios::PageControl page;
+    page.numberOfPages=5;
+    page.frame={12,20,102,32};
+    auto first=page.indicatorRect(0);
+    auto center=first.center();
+    auto down=pointer(E::MouseDown,center.x,center.y);
+    auto up=pointer(E::MouseUp,center.x,center.y);
+    DrawList out;
+    auto opacity=[&](int frames,bool reduced=false) {
+        for (int i=0;i<frames;++i) page.tick(1.f/60,reduced);
+        out.clear();
+        page.draw({.reducedMotion=reduced},out);
+        assert(page.indicatorRect(0)==first && out.uiMainRects.size()==5);
+        return out.glassMain.empty() ? 0.f : 1-out.glassMain.front().transparency;
+    };
+    assert(opacity(1)==0 && page.input(down));
+    float start=opacity(1);
+    assert(start>0 && start<.2f && out.glassMain.front().shapes[0].scale<1);
+    float middle=opacity(4);
+    assert(middle>start && middle<1 && opacity(40)>.99f);
+    assert(page.input(up));
+    float end=opacity(3);
+    assert(end>0 && end<1 && page.needsAnimation());
+    assert(opacity(90)==0 && !page.needsAnimation());
+    assert(page.input(down));
+    page.quickPress(false);
+    assert(page.input(up) && opacity(1)>0);
+    assert(opacity(90)==0);
+    assert(page.input(down) && opacity(1,true)==1);
+    assert(page.input(E::signal(E::Cancel)) && opacity(1,true)==0);
+}
+
+static void pageCapsuleInApp() {
+    GlassApp app;
+    app.window.trafficLights.visible=false;
+    app.drawsKeyboardFocus=false;
+    app.setRetainInactiveGlass(true);
+    app.setViewport(320,160);
+    auto& page=app.add<ios::PageControl>({120,60,79,32});
+    page.numberOfPages=4;
+    auto size=page.sizeForNumberOfPages(4);
+    assert(size.x==79 && size.y==32);
+    Renderer renderer;
+    DrawList out;
+    auto frame=[&]() {
+        app.tick(1.f/60);
+        app.buildDrawList(out,renderer);
+        assert(out.uiMainRects.size()==4);
+        for (int i=0;i<4;++i) {
+            const auto& dot=out.uiMainRects[i];
+            assert(dot.x==132+16*i && dot.y==72.5f && dot.w==7 && dot.h==7);
+        }
+        if (out.glassMain.empty()) return 0.f;
+        const auto& pill=out.glassMain.front();
+        float amount=1-pill.transparency;
+        assert(out.glassMain.size()==1 && pill.focusAmount==0);
+        assert(std::abs(pill.shapes[0].scale-(.91f+.09f*amount))<.001f);
+        return amount;
+    };
+    auto settle=[&] {
+        for (int i=0;i<120;++i) frame();
+        assert(frame()==0 && !page.needsAnimation() && app.frameDelay()<0);
+    };
+    auto first=page.indicatorRect(0).center(), last=page.indicatorRect(3).center();
+    assert(frame()==0);
+    // A complete tap can arrive before the next requestAnimationFrame.
+    app.onInput(pointer(E::MouseDown,first.x,first.y));
+    app.onInput(pointer(E::MouseUp,first.x,first.y));
+    assert(frame()>0);
+    settle();
+    app.onInput(pointer(E::MouseDown,first.x,first.y));
+    float start=frame();
+    assert(start>0 && start<.2f && frame()>start);
+    for (int i=0;i<45;++i) frame();
+    assert(frame()>.99f);
+    app.onInput(pointer(E::MouseMove,last.x,last.y));
+    assert(page.currentPage()==3 && frame()>.99f);
+    app.onInput(pointer(E::MouseUp,last.x,last.y));
+    assert(frame()>.5f && frame()<1);
+    settle();
+    app.onInput(pointer(E::MouseDown,last.x,last.y));
+    for (int i=0;i<8;++i) frame();
+    app.onInput(pointer(E::MouseMove,first.x,first.y));
+    app.onInput(E::signal(E::Cancel));
+    assert(page.currentPage()==3 && frame()>0);
+    settle();
+}
+
+static void pageFocus() {
+    ElementContext c;
+    c.showButtonFocusRings=true;
+    DrawList out;
+    ios::PageControl page;
+    page.frame={0,0,92,32};
+    page.numberOfPages=4;
+    page.focus();
+    assert(page.input(key(KeyCode::End)) && page.value()==3 && page.state().focused);
+    page.tick(.1f,true);
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==4 && out.glassMain.empty());
+    assert(out.uiMainRects.back().fillColor.w>out.uiMainRects.front().fillColor.w);
+    out.clear();
+    page.backgroundStyle=ios::PageControl::BackgroundStyle::Prominent;
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==4 && out.glassMain.front().focusAmount==0);
+    out.clear();
+    page.showsFocusRing=true;
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==5);
+}
+
+static void buttonTextBounds() {
+    Renderer renderer;
+    ElementContext ctx{.vpW=360,.vpH=140};
+    ios::Button save(ios::ButtonConfiguration::prominentGlass());
+    save.frame={20,40,280,44};
+    auto& cfg=save.configuration;
+    cfg.title="Save design";
+    cfg.image="sf:heart";
+    for (bool rtl : {false,true}) {
+        cfg.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        DrawList out;
+        save.draw(ctx,out,&renderer);
+        assert(out.texts.size()==2);
+        const auto& icon=out.texts.front();
+        const auto& label=out.texts.back();
+        assert(label.text==cfg.title && label.align==1);
+        const float half=renderer.measureTextWidth(label.text,label.sizePt,label.weight)/2;
+        assert(label.x-half>label.clipRect.x && label.x+half<label.clipRect.x+label.clipRect.z);
+        assert((icon.x>label.x)==rtl);
+        assert(std::abs(std::abs(label.x-icon.x)-half-icon.sizePt/2-cfg.imagePadding)<.01f);
+    }
+    save.frame.w=118;
+    DrawList narrow;
+    save.draw(ctx,narrow,&renderer);
+    assert(narrow.texts.size()==2 && narrow.texts.back().text.ends_with("…"));
+}
+
 static void pages() {
     ios::PageControl page;
     page.frame={10,40,150,44};
@@ -588,5 +727,9 @@ int main() {
     switchTiming();
     sliderLimits();
     lensTravel();
+    pageBackground();
+    pageCapsuleInApp();
+    pageFocus();
+    buttonTextBounds();
     pages();
 }

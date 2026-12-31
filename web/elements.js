@@ -1,10 +1,16 @@
 // Appended to the modularized Emscripten bundle. One WebGL context per
 // surface, shared by its controls. Attributes remain the public source of truth.
 (() => {
-    const types = ["lg-button", "lg-switch", "lg-slider", "lg-segmented", "lg-pages", "lg-glass"];
+    const types = ["lg-button", "lg-switch", "lg-slider", "lg-segmented", "lg-pages", "lg-glass",
+        "lg-field", "lg-search", "lg-toolbar", "lg-tabs", "lg-checkbox", "lg-progress"];
+    const field = type => type === "lg-field" || type === "lg-search";
+    const toggle = type => type === "lg-switch" || type === "lg-checkbox";
+    const roles = {"lg-button":"button", "lg-switch":"switch", "lg-checkbox":"checkbox",
+        "lg-field":"textbox", "lg-search":"searchbox", "lg-progress":"progressbar"};
     const attributes = ["platform", "theme", "backdrop", "src", "value", "min", "max", "step",
         "radius", "refraction", "frost", "tint", "foreground", "font-size", "icon-size", "matte", "overlay", "raised",
-        "labels", "count", "disabled", "checked", "clear", "prominent", "icon", "class", "style", "hidden"];
+        "labels", "count", "disabled", "checked", "clear", "prominent", "icon", "class", "style", "hidden",
+        "dispersion", "lens", "placeholder", "icons", "accent", "selection", "trailing", "selectable"];
     function number(el, name, fallback) {
         const value = Number(el.getAttribute(name) ?? fallback);
         return Number.isFinite(value) ? value : fallback;
@@ -23,11 +29,12 @@
             get disabled() { return this.hasAttribute("disabled"); }
             set disabled(value) { this.toggleAttribute("disabled", !!value); }
             get value() {
-                if (type === "lg-switch") return Number(this.checked);
+                if (toggle(type)) return Number(this.checked);
+                if (field(type)) return this.getAttribute("value") || "";
                 return number(this, "value", number(this, "min", 0));
             }
             set value(v) {
-                if (type === "lg-switch") this.checked = !!v;
+                if (toggle(type)) this.checked = !!v;
                 else this.setAttribute("value", String(v));
             }
         });
@@ -45,12 +52,12 @@
                 ":host {display:flex;align-items:center;justify-content:center;flex-wrap:wrap;",
                 "gap:18px;padding:24px;position:relative;isolation:isolate;overflow:hidden}",
                 "canvas {position:absolute;inset:0;display:block;width:100%;height:100%;z-index:-1;outline:none}",
-                "::slotted(:is(lg-button,lg-slider,lg-segmented,lg-switch,lg-pages,lg-glass)) {",
+                "::slotted(:is(" + types.join(",") + ")) {",
                 "display:inline-block;box-sizing:border-box;pointer-events:none;user-select:none;",
                 "border-radius:100px;color:transparent;white-space:nowrap;font:600 15px system-ui}",
                 "::slotted([hidden]) {display:none}",
-                "::slotted(:is(lg-button,lg-slider,lg-segmented,lg-switch,lg-pages):focus) {outline:none}",
-                "::slotted(:is(lg-button,lg-slider,lg-segmented,lg-switch,lg-pages):focus-visible) {",
+                "::slotted(:is(" + types.join(",") + "):focus) {outline:none}",
+                "::slotted(:is(" + types.join(",") + "):focus-visible) {",
                 "box-shadow:0 5px 0 -2px var(--lg-keyboard-color,#245ce0)}",
                 "::slotted(lg-button) {height:36px;min-width:86px;padding-inline:22px}",
                 "::slotted(lg-button[icon]) {padding-inline:35px}",
@@ -58,7 +65,13 @@
                 "::slotted(lg-segmented) {width:264px;height:30px}",
                 "::slotted(lg-switch) {width:54px;height:24px}",
                 "::slotted(lg-glass) {width:160px;height:72px;color:inherit}",
-                "::slotted(lg-pages) {width:154px;height:36px}",
+                "::slotted(lg-pages) {width:var(--lg-pages-width,63px);height:32px}",
+                "::slotted(lg-pages:focus-visible) {box-shadow:none;background:linear-gradient(currentColor,currentColor) center bottom/12px 2px no-repeat;color:var(--lg-keyboard-color,#245ce0)}",
+                "::slotted(lg-tabs) {width:320px;height:62px}",
+                "::slotted(lg-toolbar) {width:210px;height:46px}",
+                "::slotted(:is(lg-field,lg-search)) {width:244px;height:44px}",
+                "::slotted(lg-checkbox) {padding-inline-start:28px;height:32px}",
+                "::slotted(lg-progress) {width:200px;height:6px}",
                 ":host([platform=ios]) ::slotted(lg-switch) {width:64px;height:28px}",
                 ":host([platform=ios]) ::slotted(lg-button) {height:44px}",
                 ":host([platform=ios]) ::slotted(lg-segmented) {height:36px}",
@@ -78,10 +91,13 @@
             this.size = new ResizeObserver(schedule);
             this.addEventListener("focusin", e => {
                 const item = this.items.get(e.target);
-                if (item) this.module.focusControl(item.id);
+                if (item) {
+                    this.module.focusControl(item.id);
+                    if (field(e.target.localName)) this.module.lgFocusEditor();
+                }
             });
             this.addEventListener("focusout", e => {
-                if (this.items.has(e.target) && e.relatedTarget !== this)
+                if ((this.items.has(e.target) || e.target === this) && e.relatedTarget !== this)
                     this.module.focusControl(-1);
             });
             this.addEventListener("keydown", e => {
@@ -110,6 +126,10 @@
                 lgEmbedded: true,
                 lgError: error,
                 lgMount: instance => { this.module = instance; },
+                lgFieldLabel: () => {
+                    const el = this.querySelector("lg-field:focus,lg-search:focus");
+                    return el?.getAttribute("aria-label") || el?.getAttribute("placeholder");
+                },
                 lgBeforeFrame: () => { if (this.pending) this.refresh(); },
                 lgLayout: (x, y) => {
                     this.scaleX = x;
@@ -120,6 +140,7 @@
                     const el = this.slots[id]?.element;
                     if (!el || el.disabled) return;
                     if (type === "click") return el.click();
+                    if (type === "submit") return el.dispatchEvent(new Event("submit"));
                     if (el.value !== value) el.value = value;
                     el.dispatchEvent(new Event(type, {bubbles: true, composed: true}));
                 },
@@ -196,28 +217,34 @@
                     this.items.set(el, slot);
                     this.size.observe(el);
                 }
-                const r = el.getBoundingClientRect();
                 const labels = (el.getAttribute("labels") || "").split("|").map(s => s.trim());
                 let min = number(el, "min", 0), max = Math.max(min, number(el, "max", 1));
                 const count = Math.min(10000, Math.max(1, Math.trunc(number(el, "count", 3))));
+                if (type === "lg-pages") {
+                    const width = mod.pageWidth(count) + "px";
+                    if (el.style.getPropertyValue("--lg-pages-width") !== width)
+                        el.style.setProperty("--lg-pages-width", width);
+                }
+                const r = el.getBoundingClientRect();
                 let value = el.value;
-                if (type === "lg-pages" || type === "lg-segmented") {
+                const choices = ["lg-segmented","lg-tabs","lg-toolbar"].includes(type);
+                if (type === "lg-pages" || choices) {
                     min = 0;
                     max = (type === "lg-pages" ? count : labels.length) - 1;
                     value = Math.trunc(value);
                 }
-                value = Math.min(max, Math.max(min, value));
+                if (!field(type)) value = Math.min(max, Math.max(min, value));
                 if (type !== "lg-glass") {
-                    const button = type === "lg-button", toggle = type === "lg-switch";
-                    el.tabIndex = el.disabled ? -1 : 0;
-                    el.setAttribute("role", button ? "button" : toggle ? "switch" : "slider");
+                    el.tabIndex = el.disabled || type === "lg-progress" ? -1 : 0;
+                    el.setAttribute("role", roles[type] || "slider");
                     el.setAttribute("aria-disabled", String(el.disabled));
-                    if (toggle) el.setAttribute("aria-checked", String(el.checked));
-                    else if (!button) {
+                    if (toggle(type)) el.setAttribute("aria-checked", String(el.checked));
+                    else if (field(type)) el.setAttribute("aria-placeholder", el.getAttribute("placeholder") || "");
+                    else if (type !== "lg-button") {
                         el.setAttribute("aria-valuemin", min);
                         el.setAttribute("aria-valuemax", max);
                         el.setAttribute("aria-valuenow", value);
-                        if (type === "lg-segmented") el.setAttribute("aria-valuetext", labels[value]);
+                        if (choices) el.setAttribute("aria-valuetext", labels[value]);
                     }
                 }
                 const icon = el.getAttribute("icon") || "";
@@ -225,6 +252,10 @@
                     x: (r.left - bounds.left) * this.scaleX, y: (r.top - bounds.top) * this.scaleY,
                     width: r.width * this.scaleX, height: r.height * this.scaleY,
                     label: el.textContent.trim(), labels: labels.join("|"), count,
+                    placeholder: el.getAttribute("placeholder") || "", icons: el.getAttribute("icons") || "",
+                    lens: el.hasAttribute("lens"), dispersion: optional(el, "dispersion", 0, 12),
+                    accent: color(el.getAttribute("accent")), selection: color(el.getAttribute("selection")),
+                    trailing: el.hasAttribute("trailing"), selectable: el.hasAttribute("selectable"),
                     icon: icon && !icon.includes(":") ? "sf:" + icon : icon,
                     disabled: el.disabled, clear: el.hasAttribute("clear"), overlay: el.hasAttribute("overlay"),
                     raised: el.hasAttribute("raised"), radius: optional(el, "radius", 0, 2048), refraction: optional(el, "refraction", -120, 120),
