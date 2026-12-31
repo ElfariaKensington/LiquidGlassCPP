@@ -269,6 +269,9 @@ struct TextTintUBO { Vec4 frame, color, parameters; };
 
 struct MetalRenderer::Impl {
     GLProcs gl;
+#if defined(__EMSCRIPTEN__)
+    bool keyboardFocus = false;
+#endif
     bool headless = false;
 
     GLuint vaoEmpty = 0;
@@ -606,6 +609,10 @@ struct MetalRenderer::Impl {
             const auto b = detail::rasterBounds(g);
             if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
             GlassCmdGPU resolved = g;
+#if defined(__EMSCRIPTEN__)
+            // Pointer focus must not activate the desktop shader's blue halo.
+            if (!keyboardFocus) resolved.focusAmount = 0;
+#endif
             resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(g, activeListAmbientRimTint, behindWindowTint);
             gl.BindBuffer(GL_UNIFORM_BUFFER, uboGlass);
             gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(resolved), &resolved);
@@ -1101,6 +1108,9 @@ void MetalRenderer::render(const DrawList& list) {
 bool MetalRenderer::renderImmediate(const DrawList& list,
                                     bool waitForCompletion,
                                     std::function<void(bool completed)> onCompleted) {
+#if defined(__EMSCRIPTEN__)
+    impl_->keyboardFocus = EM_ASM_INT({ return !!Module.lgKeyboardFocus; });
+#endif
     impl_->imageCache.prune();
     impl_->activeListAmbientRimTint = list.ambientRimTint;
     if (impl_->pixelW < 2 || impl_->pixelH < 2) {

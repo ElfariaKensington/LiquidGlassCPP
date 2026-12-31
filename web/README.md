@@ -1,5 +1,11 @@
 # LiquidGlassCPP for the web
 
+## Glass Studio
+
+Open [Glass Studio](index.html) from the built site in a WebGL 2 browser. Drag the sample across a background or focus it with Tab and move it with the arrow keys. Choose a shape, adjust refraction, blur, tint and highlights, then switch between Desktop and iOS to compare the same settings.
+
+Use **+** to try a photo. The browser processes the image locally. **Get code** exports your glass settings with the built-in mesh background. It leaves the photo out of the snippet.
+
 ## Use the controls in HTML
 
 Copy the built `liquid-glass.js` beside your page. The default build embeds WebAssembly, shaders and symbol drawing. No build tool or framework is needed in the consuming site. Load the script once per document.
@@ -27,12 +33,12 @@ Copy the built `liquid-glass.js` beside your page. The default build embeds WebA
 </script>
 ```
 
-[Quick start](quickstart.html) is a complete page. [HTML controls](elements.html) shows both control families side by side. Use `platform="desktop"` (default) or `platform="ios"` on a surface. Place the controls directly inside it. Lay them out with CSS, including flex or grid. Each surface shares a WebGL 2 canvas among its controls, so group related controls together.
+Use `platform="desktop"` (default) or `platform="ios"` on a surface or individual control. Place the controls directly inside the surface. Lay them out with CSS, including flex or grid. Each surface shares a WebGL 2 canvas among its controls, so group related controls together.
 
 | Element | Attributes and event behavior |
 | --- | --- |
 | `lg-surface` | `platform`, `theme="light\|dark\|auto"`, `backdrop="plain\|mesh\|sunset\|grid"`, optional `src="image.png"`. Emits `lg-ready` after painting and `lg-error` on startup or image errors. |
-| `lg-button` | Text label, optional `icon`, `clear` and `prominent`. Listen for `click`. |
+| `lg-button` | Text label, optional `icon`, `clear`, `prominent`, `font-size`, `icon-size` and `foreground`. Listen for `click`. |
 | `lg-switch` | Use the `checked` attribute or boolean `.checked` property. |
 | `lg-slider` | Numeric `value`, `min`, `max` and `step`. Defaults to the range 0–1. |
 | `lg-segmented` | Separate `labels` with a vertical bar, as in `labels="Day\|Week\|Month"`. `value` is the selected zero-based index. |
@@ -41,7 +47,11 @@ Copy the built `liquid-glass.js` beside your page. The default build embeds WebA
 
 Read `.value` on value controls. Listen for `input` as a value changes and `change` on commit. Use `disabled` or `.disabled` to disable a control. Give unlabeled controls an `aria-label`. Changes to attributes, text, children and element sizes update the rendered surface. Call `surface.refresh()` after moving children through external CSS without resizing them.
 
-The renderer samples the surface's own backdrop. HTML outside the canvas, including CSS backgrounds and arbitrary page content, is unavailable to its refraction shader. Supply a PNG through `src` for a custom backdrop. The image must be accessible to the browser's fetch API.
+On `lg-button` and `lg-glass`, set `radius` and `refraction` in pixels, `frost` from 0 to 1, and `tint` as a hex color. Both `tint` and `foreground` accept `#RRGGBB` or `#RRGGBBAA`. Add `raised` for a shadow or `matte` to turn off rim highlights. Omit the attributes to inherit the control defaults. Use `overlay` for controls placed on a glass panel.
+
+Keyboard navigation shows a small indicator below the focused control. Set the CSS property `--lg-keyboard-color` to adjust its contrast. Clicking or tapping a control leaves no focus ring.
+
+The renderer samples the surface's own backdrop. HTML outside the canvas, including CSS backgrounds and arbitrary page content, is unavailable to its refraction shader. Supply a PNG through `src` for a custom backdrop. The image must be accessible to the browser's fetch API. After `lg-ready`, call `surface.setBackdrop(imageData)` with a canvas `ImageData` object to supply pixels directly.
 
 ## Build
 
@@ -52,13 +62,13 @@ emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web --parallel 4
 ```
 
-Serve `build-web/site` as static files or open the default single-file build's `index.html` locally. Use `?demo=desktop` for the desktop showcase, `?demo=ios` for Soundscapes and `?demo=html` for the HTML controls. Soundscapes uses Web Audio on demand and has no dependency on the native iOS example.
+Serve `build-web/site` as static files or open the default build's `index.html` locally.
 
 | CMake option | Default | Effect |
 | --- | --- | --- |
 | `LG_WEB_SINGLE_FILE` | ON | Embeds WebAssembly in each script. Turn off for separate `.wasm` files. Serve both files over HTTP with the `application/wasm` MIME type. |
-| `LG_BUILD_HTML` | ON | Builds `LiquidGlassHTML`, `quickstart.html` and `elements.html`. |
-| `LG_BUILD_DEMO` | ON | Builds the demo launcher, desktop showcase and mobile player. |
+| `LG_BUILD_HTML` | ON | Builds the HTML component library as `liquid-glass.js`. |
+| `LG_BUILD_DEMO` | ON | Includes Glass Studio when HTML components are enabled. |
 | `LG_BUILD_STARTER` | OFF | Builds the existing C++ starter as `starter.js`. |
 | `LG_BUILD_TESTS` | OFF | Builds `tests.html` and seven browser test executables. |
 

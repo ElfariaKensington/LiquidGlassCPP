@@ -19,6 +19,47 @@ void emit(int id, const char* event, float value = 0) {
     val::module_property("lgEmit")(id, std::string(event), value);
 }
 
+// An absent optical attribute preserves the underlying style's default.
+std::optional<Vec4> color(const val& data) {
+    if (data.isNull()) return {};
+    const auto rgba = data.as<uint32_t>();
+    return Vec4::hex(rgba >> 8, float(rgba & 255) / 255.f);
+}
+GlassStyleOverride optics(const val& data) {
+    GlassStyleOverride style;
+    if (!data["radius"].isNull()) style.cornerRadius = data["radius"].as<float>();
+    if (!data["refraction"].isNull()) {
+        style.refractionAmount = data["refraction"].as<float>();
+        style.refractionHeight = std::min(29.f, data["height"].as<float>() * .37f);
+    }
+    if (data["raised"].as<bool>()) {
+        style.shadowAlpha = .19f;
+        style.shadowBlur = 22.f;
+        style.shadowOffsetY = 9.f;
+        style.rimHighlightAmount = .91f;
+    }
+    if (!data["frost"].isNull()) style.blurMix = data["frost"].as<float>();
+    if (auto tint = color(data["tint"])) style.fillColor = tint;
+    if (data["matte"].as<bool>()) {
+        style.rimHighlightAmount = 0.f;
+        style.enableHoverHdrShine = style.enablePressHdrShine = false;
+    }
+    return style;
+}
+
+// A CSS width can exceed the button's intrinsic width. Center the whole
+// icon and label group using the browser font metrics at the current scale.
+struct DesktopButton : GlassButton {
+    void draw(const ElementContext& ctx, DrawList& list, Renderer* renderer) {
+        if (!config.icon.empty() && !config.label.empty()) {
+            const float width = renderer->measureTextWidth(config.label, config.fontSize, config.fontWeight);
+            const float icon = imageSize > 0 ? imageSize : config.fontSize;
+            config.padX = std::max(0.f, (bounds().w - width - icon - imageGap) * .5f);
+        }
+        GlassButton::draw(ctx, list);
+    }
+};
+
 template<class T>
 Binding bindControl(int id) {
     auto& item = app.add<T>();
@@ -27,7 +68,6 @@ Binding bindControl(int id) {
     if constexpr (button) {
         item.config.onClick = [id] { emit(id, "click"); };
     } else if constexpr (!surface) {
-        item.showsFocusRing = false; // Keyboard focus is drawn by :focus-visible on the host element.
         item.onChange = [id](auto v) { emit(id, "input", v); };
         item.onCommit = [id](auto v) { emit(id, "change", v); };
     }
@@ -39,17 +79,30 @@ Binding bindControl(int id) {
         const bool enabled = !data["disabled"].as<bool>();
         if (item.state().enabled != enabled) item.setEnabled(enabled);
         const bool clear = data["clear"].as<bool>();
+        if constexpr (requires { item.overlay; }) item.overlay = data["overlay"].as<bool>();
         if constexpr (button) {
             item.config.label = data["label"].as<std::string>();
             item.config.icon = data["icon"].as<std::string>();
+            const float font = data["fontSize"].as<float>(), symbol = data["iconSize"].as<float>();
+            item.config.labelColor = color(data["foreground"]);
+            item.config.glass = optics(data);
+            item.imageSize = symbol;
+            item.config.fontSize = font > 0 ? font : GlassButtonConfig{}.fontSize;
             if constexpr (std::is_same_v<T,ios::Button>) {
+                item.configuration.fontScale = font > 0 ? font / 16.f : 1.f;
+                item.configuration.symbolSize = symbol;
+                item.configuration.background = item.config.glass;
+                item.configuration.imagePadding = std::max(6.f, font * .36f);
                 item.configuration.material = (clear ? ios::Glass::clear() : ios::Glass::regular()).interactive();
                 item.configuration.prominent = data["prominent"].as<bool>();
             } else {
+                item.imageGap = std::max(6.f, font * .36f);
                 item.config.glass.variant = clear ? GlassVariant::Clear : GlassVariant::Regular;
                 item.nativeGlassCapsule = item.emphasized = data["prominent"].as<bool>();
             }
         } else if constexpr (surface) {
+            item.effect.style = optics(data);
+            item.effect.overlay = data["overlay"].as<bool>();
             if constexpr (std::is_same_v<T,ios::GlassEffectView>)
                 item.material = (clear ? ios::Glass::clear() : ios::Glass::regular()).interactive();
             else
@@ -89,7 +142,7 @@ Binding bindControl(int id) {
 int addControl(const std::string& type, bool mobile) {
     const int id = int(controls.size());
     Binding binding;
-    if (type == "lg-button") binding = mobile ? bindControl<ios::Button>(id) : bindControl<GlassButton>(id);
+    if (type == "lg-button") binding = mobile ? bindControl<ios::Button>(id) : bindControl<DesktopButton>(id);
     else if (type == "lg-switch") binding = mobile ? bindControl<ios::Switch>(id) : bindControl<Switch>(id);
     else if (type == "lg-slider") binding = mobile ? bindControl<ios::Slider>(id) : bindControl<Slider>(id);
     else if (type == "lg-segmented")
@@ -118,6 +171,16 @@ void configure(const std::string& style, const std::string& theme) {
     app.invalidate();
 }
 
+bool setPixels(int width, int height, val data) {
+    if (!detail::validImageSize(width, height)) return false;
+    const size_t size = size_t(width) * height * 4;
+    if (data["length"].as<size_t>() != size) return false;
+    std::vector<uint8_t> pixels(size);
+    val(emscripten::typed_memory_view(size, pixels.data())).call<void>("set", data);
+    backdrop = Image::fromPixels(width, height, pixels);
+    app.invalidate();
+    return bool(backdrop);
+}
 bool setImage(val data) {
     if (data.isNull()) backdrop = {};
     else {
@@ -136,9 +199,11 @@ EMSCRIPTEN_BINDINGS(liquid_glass_html) {
     emscripten::function("focusControl", &focus);
     emscripten::function("configureSurface", &configure);
     emscripten::function("setImage", &setImage);
+    emscripten::function("setPixels", &setPixels);
 }
 
 int main() {
+    app.drawsKeyboardFocus = false;
     app.window.titlebarHeight = 0;
     app.window.trafficLights.visible = app.window.showsApplicationMenuBar = false;
     app.window.minWidth = app.window.minHeight = 1;

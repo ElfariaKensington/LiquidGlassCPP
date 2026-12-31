@@ -8,6 +8,7 @@
 int main() {
     lg::GlassApp app;
     app.window.trafficLights.visible = false;
+    app.drawsKeyboardFocus = false;
     app.window.defaultWidth = 320;
     app.window.defaultHeight = 160;
     app.backdrop = lg::BackdropStyle::OpticalGrid;
@@ -19,6 +20,14 @@ int main() {
     int status = lg::runHeadlessSession(app, 2, [&](lg::Renderer& renderer) {
         const float width = renderer.measureTextWidth("Glass", 17, lg::FontWeight::Semibold);
         assert(width > 10 && width < 120);
+        // The DOM renders a keyboard cue. Keep keyboard operation without
+        // adding a second ring to the WebGL draw list.
+        assert(app.requestFocus(slider));
+        auto key = lg::InputEvent::signal(lg::InputEvent::KeyDown);
+        key.keyCode = lg::KeyCode::RightArrow;
+        app.onInput(key);
+        assert(slider.value() > .6f);
+        assert(!app.context().showButtonFocusRings);
         lg::DrawList list;
         app.tick(1.f / 60);
         app.buildDrawList(list, renderer);

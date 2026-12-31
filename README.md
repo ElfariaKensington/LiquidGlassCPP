@@ -4,14 +4,14 @@ A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase 
 
 ## Web
 
-Build the desktop showcase, an independent [mobile player](web/mobile.cpp) using the portable iOS controls, and [HTML custom elements](web/README.md) with Emscripten. Each script includes WebAssembly and the WebGL 2 shaders by default.
+Build Glass Studio and the [HTML components](web/README.md) with Emscripten. The default script includes WebAssembly, WebGL 2 shaders and both desktop and portable iOS controls.
 
 ```sh
 emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
 cmake --build build-web
 ```
 
-Open `build-web/site/index.html` to try both interfaces. Copy `liquid-glass.js` into your site and use the [standalone HTML example](web/quickstart.html) to get started.
+Open `build-web/site/index.html`, drag the glass over a background, then adjust the material and switch control styles. Choose **Get code** to copy the HTML and save `liquid-glass.js` next to your page.
 
 ## iOS 27 and iPadOS 27
 

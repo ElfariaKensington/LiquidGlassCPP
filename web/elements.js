@@ -3,10 +3,18 @@
 (() => {
     const types = ["lg-button", "lg-switch", "lg-slider", "lg-segmented", "lg-pages", "lg-glass"];
     const attributes = ["platform", "theme", "backdrop", "src", "value", "min", "max", "step",
+        "radius", "refraction", "frost", "tint", "foreground", "font-size", "icon-size", "matte", "overlay", "raised",
         "labels", "count", "disabled", "checked", "clear", "prominent", "icon", "class", "style", "hidden"];
     function number(el, name, fallback) {
         const value = Number(el.getAttribute(name) ?? fallback);
         return Number.isFinite(value) ? value : fallback;
+    }
+    function color(value) {
+        if (!/^#(?:[a-f0-9]{6}|[a-f0-9]{8})$/i.test(value)) return null;
+        return parseInt(value.slice(1).padEnd(8, "f"), 16);
+    }
+    function optional(el, name, lo, hi) {
+        return el.hasAttribute(name) ? Math.min(hi, Math.max(lo, number(el, name, lo))) : null;
     }
     for (const type of types) {
         customElements.define(type, class extends HTMLElement {
@@ -41,7 +49,9 @@
                 "display:inline-block;box-sizing:border-box;pointer-events:none;user-select:none;",
                 "border-radius:100px;color:transparent;white-space:nowrap;font:600 15px system-ui}",
                 "::slotted([hidden]) {display:none}",
-                "::slotted(:focus-visible) {outline:2px solid #2988ff;outline-offset:3px}",
+                "::slotted(:is(lg-button,lg-slider,lg-segmented,lg-switch,lg-pages):focus) {outline:none}",
+                "::slotted(:is(lg-button,lg-slider,lg-segmented,lg-switch,lg-pages):focus-visible) {",
+                "box-shadow:0 5px 0 -2px var(--lg-keyboard-color,#245ce0)}",
                 "::slotted(lg-button) {height:36px;min-width:86px;padding-inline:22px}",
                 "::slotted(lg-button[icon]) {padding-inline:35px}",
                 "::slotted(lg-slider) {width:190px;height:32px}",
@@ -52,14 +62,20 @@
                 ":host([platform=ios]) ::slotted(lg-switch) {width:64px;height:28px}",
                 ":host([platform=ios]) ::slotted(lg-button) {height:44px}",
                 ":host([platform=ios]) ::slotted(lg-segmented) {height:36px}",
-                "</style><canvas aria-hidden='true'></canvas><slot></slot><span role='status'></span>"
+                "</style><canvas part='canvas' aria-hidden='true'></canvas><slot></slot><span role='status'></span>"
             ].join("");
             this.canvas = shadow.querySelector("canvas");
             this.status = shadow.querySelector("[role=status]");
             this.status.hidden = true;
             this.canvas.addEventListener("click", e => e.stopPropagation());
-            this.watch = new MutationObserver(() => this.refresh());
-            this.size = new ResizeObserver(() => this.refresh());
+            // A drag can generate many attribute changes between paints.
+            // Reconcile them once, immediately before the next C++ frame.
+            const schedule = () => {
+                this.pending = true;
+                this.module?.lgWake();
+            };
+            this.watch = new MutationObserver(schedule);
+            this.size = new ResizeObserver(schedule);
             this.addEventListener("focusin", e => {
                 const item = this.items.get(e.target);
                 if (item) this.module.focusControl(item.id);
@@ -77,6 +93,7 @@
             this.watch.observe(this, {subtree: true, childList: true, characterData: true,
                                       attributes: true, attributeFilter: attributes});
             if (this.module) {
+                for (const el of this.items.keys()) this.size.observe(el);
                 this.module.lgConnect();
                 this.refresh();
                 return;
@@ -93,6 +110,7 @@
                 lgEmbedded: true,
                 lgError: error,
                 lgMount: instance => { this.module = instance; },
+                lgBeforeFrame: () => { if (this.pending) this.refresh(); },
                 lgLayout: (x, y) => {
                     this.scaleX = x;
                     this.scaleY = y;
@@ -117,6 +135,13 @@
             this.module?.lgDisconnect();
         }
 
+        // ImageData lets a drawing app supply a live canvas without a PNG round trip.
+        setBackdrop(image) {
+            if (!this.module || !(image instanceof ImageData)) return false;
+            this.fetching?.abort();
+            return this.module.setPixels(image.width, image.height, image.data);
+        }
+
         async load(src) {
             this.source = src;
             this.fetching?.abort();
@@ -136,15 +161,22 @@
 
         refresh() {
             if (!this.module || !this.isConnected) return;
+            this.pending = false;
             const mod = this.module;
             const bounds = this.canvas.getBoundingClientRect();
             const src = this.getAttribute("src");
             if (this.source !== src) this.load(src);
-            mod.configureSurface(this.getAttribute("backdrop") || "", this.getAttribute("theme") || "");
-            const mobile = this.getAttribute("platform") === "ios";
+            const style = this.getAttribute("backdrop") || "", theme = this.getAttribute("theme") || "";
+            if (this.configuredStyle !== style || this.configuredTheme !== theme) {
+                this.configuredStyle = style;
+                this.configuredTheme = theme;
+                mod.configureSurface(style, theme);
+            }
+            const isMobile = el => (el.getAttribute("platform") || this.getAttribute("platform")) === "ios";
             for (const [el, slot] of this.items) {
-                if (el.parentNode === this && slot.mobile === mobile) continue;
+                if (el.parentNode === this && slot.mobile === isMobile(el)) continue;
                 slot.element = null;
+                slot.signature = null;
                 mod.syncControl(slot.id, null);
                 this.size.unobserve(el);
                 this.items.delete(el);
@@ -152,6 +184,7 @@
             for (const el of this.children) {
                 const type = el.localName;
                 if (!types.includes(type)) continue;
+                const mobile = isMobile(el);
                 let slot = this.items.get(el);
                 if (!slot) {
                     slot = this.slots.find(s => !s.element && s.type === type && s.mobile === mobile);
@@ -161,8 +194,8 @@
                     }
                     slot.element = el;
                     this.items.set(el, slot);
+                    this.size.observe(el);
                 }
-                this.size.observe(el);
                 const r = el.getBoundingClientRect();
                 const labels = (el.getAttribute("labels") || "").split("|").map(s => s.trim());
                 let min = number(el, "min", 0), max = Math.max(min, number(el, "max", 1));
@@ -188,16 +221,24 @@
                     }
                 }
                 const icon = el.getAttribute("icon") || "";
-                mod.syncControl(slot.id, {
+                const props = {
                     x: (r.left - bounds.left) * this.scaleX, y: (r.top - bounds.top) * this.scaleY,
                     width: r.width * this.scaleX, height: r.height * this.scaleY,
                     label: el.textContent.trim(), labels: labels.join("|"), count,
                     icon: icon && !icon.includes(":") ? "sf:" + icon : icon,
-                    disabled: el.disabled, clear: el.hasAttribute("clear"),
+                    disabled: el.disabled, clear: el.hasAttribute("clear"), overlay: el.hasAttribute("overlay"),
+                    raised: el.hasAttribute("raised"), radius: optional(el, "radius", 0, 2048), refraction: optional(el, "refraction", -120, 120),
+                    frost: optional(el, "frost", 0, 1), matte: el.hasAttribute("matte"),
+                    tint: color(el.getAttribute("tint")), foreground: color(el.getAttribute("foreground")),
+                    fontSize: optional(el, "font-size", 1, 160) || 0, iconSize: optional(el, "icon-size", 1, 256) || 0,
                     prominent: el.hasAttribute("prominent"), min, max, step: number(el, "step", 0), value
-                });
+                };
+                const signature = JSON.stringify(props);
+                if (signature !== slot.signature) {
+                    mod.syncControl(slot.id, props);
+                    slot.signature = signature;
+                }
             }
-            mod.lgWake();
         }
     }
     customElements.define("lg-surface", Surface);

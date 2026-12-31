@@ -18,8 +18,9 @@ Module.lgStart = function(minWidth, minHeight) {
     let frame = 0, timer = 0, scale = 1, ready = false, lost = false, connected = false;
 
     function draw(now) {
+        if (document.hidden || lost) { frame = 0; return; }
+        Module.lgBeforeFrame?.();
         frame = 0;
-        if (document.hidden || lost) return;
         const delay = Module._lg_frame(now);
         if (frame) return;
         if (delay === 0) wake();
@@ -99,6 +100,7 @@ Module.lgStart = function(minWidth, minHeight) {
         if (!Module.lgEmbedded) focus();
     }
     function keydown(e) {
+        Module.lgKeyboardFocus = !Module.lgEmbedded;
         if (e.isComposing || e.key === "Dead") return;
         const shortcut = e.metaKey || e.ctrlKey;
         const ch = [...e.key].length === 1 ? e.key : "";
@@ -151,6 +153,7 @@ Module.lgStart = function(minWidth, minHeight) {
     canvas.addEventListener("pointerdown", e => {
         if (!e.isPrimary || owner !== null || (e.button !== 0 && e.button !== 1)) return;
         e.preventDefault();
+        Module.lgKeyboardFocus = false;
         owner = e.pointerId;
         canvas.setPointerCapture(owner);
         clicks = previous && e.timeStamp - previous.timeStamp < 450 &&

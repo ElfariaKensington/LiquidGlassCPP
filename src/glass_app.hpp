@@ -326,7 +326,7 @@ private:
             if (capture_ && capture_ != p) cancel(E::signal(E::Cancel));
             if (e.type == E::MouseMove || e.type == E::MouseDown || e.type == E::MouseUp)
                 ctx_.mouse = {e.x, e.y};
-            if (e.type == E::KeyDown) ctx_.showButtonFocusRings = true;
+            if (e.type == E::KeyDown) ctx_.showButtonFocusRings = drawsKeyboardFocus;
             if (e.type == E::MouseDown) {
                 ctx_.showButtonFocusRings = false;
                 ctx_.pointerDown = true;
@@ -348,7 +348,7 @@ private:
         }
         if (e.type == E::KeyDown) {
             if (capture_) return false;
-            if (!ctx_.showButtonFocusRings) {
+            if (drawsKeyboardFocus && !ctx_.showButtonFocusRings) {
                 ctx_.showButtonFocusRings = true;
                 if (focus_) mark(focus_);
             }
@@ -421,6 +421,8 @@ public:
     Insets safeArea{};
     bool rightToLeft = false;
     bool followsSystemAppearance = true;
+    // A host with focusable DOM elements supplies its own keyboard indicator.
+    bool drawsKeyboardFocus = true;
     BackdropStyle backdrop = BackdropStyle::PureSurface;
     DragStretchStyle defaultDragStretchStyle = DragStretchStyle::Liquid;
     AsyncImages images;
