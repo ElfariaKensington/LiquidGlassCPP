@@ -42,6 +42,20 @@ static void composition() {
     list.glassMain.back().shapes[0].cx -= .25f;
     list.glassMain.back().shapes[0].scale = .5f;
     assert(trace(GlassInput::None) == "bgGmo"); // Shrinking still reserves the resting extent.
+    // A colored surface is a possible input even just outside contact.
+    // The reflection also follows a vertical stretch or a fill-only tint.
+    list.glassMain = {pill(100, 50), pill(210, 50)};
+    auto& action = list.glassMain.front();
+    action.tintColor = Vec4::hex(0x0088ff, .9f);
+    assert(trace(GlassInput::None) == "bgGmo");
+    action.shapes[0].stretchX = 1.22f;
+    assert(trace(GlassInput::None) == "bgGmo");
+    action.tintColor = {};
+    action.fillColor = Vec4::hex(0xff3848);
+    list.glassMain.back() = pill(100, 96);
+    assert(trace(GlassInput::None) == "bgGmo");
+    list.glassMain.back() = pill(100, 690);
+    assert(trace(GlassInput::Backdrop) == "bGmo");
     list.glassMain.clear();
     list.glassChrome.push_back(pill(100, 50));
     assert(trace(GlassInput::Main) == "bmGo");
@@ -68,6 +82,10 @@ static void checkKernel(int w, int h, float scale, bool panel, bool use32) {
     const auto steps = plan.steps();
     assert(steps.size() == (panel ? (scale >= 1.5f ? 8 : 6) : (use32 ? 11 : 9)));
     assert(steps.front().src == BlurPlan::Source && steps.back().dst == BlurPlan::QuarterB);
+    // Both frost levels must survive the rest of the chain for the glass pass.
+    assert(std::count_if(steps.begin(), steps.end(), [](const auto& p) {
+        return p.dst == BlurPlan::EighthB;
+    }) == 1);
     for (size_t i = 0; i < steps.size(); ++i) {
         const auto& p = steps[i];
         int width = std::max(1, w / BlurPlan::divisor(p.dst));
@@ -97,6 +115,7 @@ static void blur() {
         checkKernel(921, 665, 1.25f, panel, use32);
         checkKernel(2560, 1600, 2, panel, use32);
         checkKernel(4077, 2093, 2.25f, panel, use32);
+        checkKernel(1206, 2622, 3, panel, use32);
     }
     auto g = pill(100, 52);
     auto region = [&] { return BlurRegion::forLayer({&g, 1}, 2560, 1600, 2); };

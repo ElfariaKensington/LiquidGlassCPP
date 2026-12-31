@@ -178,15 +178,18 @@ void testGPURimReflection() {
     const auto tmpPath = std::filesystem::temp_directory_path() / ("lg_behind_rim_" + stamp + ".png");
 
     int rc = runHeadlessSession(app, 2.0f, [&](Renderer& renderer) -> int {
-        auto renderAndRead = [&](const char* label) -> Image {
-            DrawList dl;
-            app.buildDrawList(dl, renderer);
+        auto capture = [&](const DrawList& dl, const char* label) -> Image {
             check(renderer.captureNextFrameToPNG(tmpPath.string()), label);
             check(renderer.renderImmediate(dl, true), label);
             Image img = loadImageFile(tmpPath.string());
             std::filesystem::remove(tmpPath);
             check(img && img.width() == 640 && img.height() == 280, label);
             return img;
+        };
+        auto renderAndRead = [&](const char* label) {
+            DrawList dl;
+            app.buildDrawList(dl, renderer);
+            return capture(dl, label);
         };
 
         auto sampleRowRange = [](const Image& img, int x0, int x1, int y0, int y1) {
@@ -238,6 +241,61 @@ void testGPURimReflection() {
         check(std::fabs(optRim.x - optRim.y) <= 4.0f && std::fabs(optRim.z - optRim.x) <= 4.0f,
               "Per-command opt-out restores neutral rim");
 
+        // Compare a blue accent 14pt above the control with the same hue
+        // directly under it. Desaturating all glass would fail the second check.
+        renderer.setBehindWindowTint({});
+        auto glassCenter = [&](bool dark, bool under) {
+            ElementContext c{};
+            c.vpW = 320; c.vpH = 140;
+            c.darkMode = dark;
+            c.windowActive = true;
+            DrawList dl;
+            dl.backdrop.viewportW = c.vpW;
+            dl.backdrop.viewportH = c.vpH;
+            dl.backdrop.style = uint32_t(BackdropStyle::PureSurface);
+            dl.backdrop.darkMode = dark;
+            const auto neutral = Vec4::hex(dark ? 0x292929 : 0xffffff);
+            const auto accent = Vec4::hex(dark ? 0xff3848 : 0x0088ff);
+            dl.backdropRects.push_back(makeRectCmd(c, {0, 0, 320, 140}, 0, under ? accent : neutral));
+            dl.backdropRects.push_back(makeRectCmd(c, {40, 4, 240, 34}, 17, accent));
+            dl.glassMain.push_back(makeGlassCmd(c, {40, 52, 240, 52}, 26, GlassVariant::Regular));
+            return sampleRowRange(capture(dl, "local color render"), 260, 380, 152, 160);
+        };
+        for (bool dark : {false, true}) {
+            Vec4 nearby = glassCenter(dark, false);
+            Vec4 under = glassCenter(dark, true);
+            check(std::fabs(nearby.z - nearby.x) < 6.f,
+                  "A separate accent must not tint the center of neutral glass");
+            check((dark ? under.x - under.y : under.z - under.x) > 60.f,
+                  "Glass retains the hue of the backdrop directly beneath it");
+        }
+
+        // Two glass siblings, as in a tinted action beside a round button.
+        // Cross the old 2pt layer boundary in both directions and measure the
+        // inside of the stationary button, clear of the moving silhouette.
+        auto reflectedBlue = [&](float gap) {
+            ElementContext c{};
+            c.vpW = 320; c.vpH = 140;
+            c.windowActive = true;
+            DrawList dl;
+            dl.backdrop.viewportW = c.vpW;
+            dl.backdrop.viewportH = c.vpH;
+            dl.backdrop.style = uint32_t(BackdropStyle::PureSurface);
+            dl.backdropRects.push_back(makeRectCmd(c, {0, 0, 320, 140}, 0, Vec4::hex(0xbebebe)));
+            auto action = makeGlassCmd(c, {60 - gap, 48, 160, 44}, 22, GlassVariant::Tinted);
+            dl.glassMain.push_back(action);
+            dl.glassMain.push_back(makeGlassCmd(c, {220, 48, 44, 44}, 22, GlassVariant::Regular));
+            Vec4 patch = sampleRowRange(capture(dl, "moving glass"), 454, 462, 136, 144);
+            return patch.z - patch.x;
+        };
+        const float far = reflectedBlue(14.f);
+        float previous = reflectedBlue(2.5f);
+        for (float gap : {2.25f, 2.f, 1.75f, 1.5f, 1.75f, 2.f, 2.25f, 2.5f}) {
+            const float current = reflectedBlue(gap);
+            check(std::fabs(current - previous) < 3.f, "Neighbor color must change continuously");
+            previous = current;
+        }
+        check(reflectedBlue(-2.f) > far + 4.f, "Color increases smoothly as the buttons approach");
         return 0;
     });
     check(rc == 0, "Headless GPU rim reflection test completed");

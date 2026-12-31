@@ -146,4 +146,11 @@ if(LG_BUILD_TESTS)
         endif()
         add_test(NAME ${test} COMMAND ${test})
     endforeach()
+    # The GPU test loads the shader at runtime, even in a test-only build.
+    add_custom_target(lg_test_shader
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:behind_window_rim>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${LG_SHADER_FILE}" "$<TARGET_FILE_DIR:behind_window_rim>/"
+        VERBATIM)
+    add_dependencies(behind_window_rim lg_test_shader)
 endif()

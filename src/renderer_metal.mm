@@ -693,7 +693,7 @@ struct MetalRenderer::Impl {
 
     void drawGlassCulled(id<MTLRenderCommandEncoder> enc, const std::vector<GlassCmdGPU>& cmds,
                          id<MTLTexture> sharp, id<MTLTexture> blurMed, id<MTLTexture> blurHeavy,
-                         Vec4 sourceRect = {}) {
+                         Vec4 sourceRect = {}, id<MTLTexture> localFrost = nil) {
         if (cmds.empty()) return;
         [enc setRenderPipelineState:pipeGlass];
         std::array<Vec4, 2> pass{sourceRect, darkBevel};
@@ -701,6 +701,7 @@ struct MetalRenderer::Impl {
         [enc setFragmentTexture:sharp atIndex:0];
         [enc setFragmentTexture:blurMed atIndex:1];
         [enc setFragmentTexture:blurHeavy atIndex:2];
+        [enc setFragmentTexture:(localFrost ? localFrost : blurHeavy) atIndex:3];
         for (const auto& g : cmds) {
             const auto b = detail::metalRasterBounds(g, pixelW, pixelH, scale);
             if (!setScissorBounds(enc, b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
@@ -1201,7 +1202,8 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
             const bool skip = region.empty() || (!local && impl_->solidParent);
             auto medium = skip ? sharp : blur[detail::BlurPlan::HalfB];
             auto heavy = skip || !region.deep ? medium : blur[detail::BlurPlan::QuarterB];
-            impl_->drawGlassCulled(enc, batch, sharp, medium, heavy, local ? Vec4{} : parentRect);
+            auto frost = skip || !region.deep ? medium : blur[detail::BlurPlan::EighthB];
+            impl_->drawGlassCulled(enc, batch, sharp, medium, heavy, local ? Vec4{} : parentRect, frost);
         }
     };
     auto ui = [&](std::span<const UIRectCmdGPU> commands, std::span<const ImageCall> images,
@@ -1504,7 +1506,8 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             } else copyScene(current, target);
             auto medium = region.empty() ? current : impl_->sceneBlur[detail::BlurPlan::HalfB];
             auto heavy = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medium;
-            impl_->drawGlassCulled(enc, layer, current, medium, heavy);
+            auto localFrost = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::EighthB] : medium;
+            impl_->drawGlassCulled(enc, layer, current, medium, heavy, {}, localFrost);
             if (hasFrost) impl_->drawGlassCulled(enc, frost->vertical, current, scratch, current);
             changes = {};
             if (!last && !hasFrost && layer.size() <= 8) {
@@ -1582,10 +1585,11 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 }
                 auto medium = region.empty() ? sceneCur : impl_->sceneBlur[detail::BlurPlan::HalfB];
                 auto heavy = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medium;
+                auto localFrost = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::EighthB] : medium;
 
                 {
                     auto fgEnc = begin(drawable.texture, MTLLoadActionLoad);
-                    impl_->drawGlassCulled(fgEnc, layer, sceneCur, medium, heavy);
+                    impl_->drawGlassCulled(fgEnc, layer, sceneCur, medium, heavy, {}, localFrost);
                     if (hasFrost) impl_->drawGlassCulled(fgEnc, frost->vertical, sceneCur, scratch, sceneCur);
                     [fgEnc endEncoding];
                 }
@@ -1594,7 +1598,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                     id<MTLTexture> sceneNext = (sceneCur == impl_->midSceneTex) ? impl_->sceneTex : impl_->midSceneTex;
                     changes = {};
                     copyScene(sceneCur, sceneNext);
-                    impl_->drawGlassCulled(enc, layer, sceneCur, medium, heavy);
+                    impl_->drawGlassCulled(enc, layer, sceneCur, medium, heavy, {}, localFrost);
                     if (hasFrost) impl_->drawGlassCulled(enc, frost->vertical, sceneCur, scratch, sceneCur);
                     [enc endEncoding];
                     enc = nil;

@@ -314,8 +314,14 @@ fragment float4 kawase_up_frag(FullscreenOut in [[stage_in]],
 // Pass 3: Refined macOS 27 Liquid Glass Shader
 // ============================================================================
 static inline float3 adjustSaturation(float3 c, float sat) {
-    float l = dot(c, float3(0.2126, 0.7152, 0.0722));
-    return mix(float3(l), c, sat);
+    // Roll off vibrancy as a channel approaches the gamut boundary. A common
+    // gain preserves hue and luma without clipping individual channels or HDR.
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float lo = min(c.r, min(c.g, c.b));
+    float hi = max(c.r, max(c.g, c.b));
+    float boost = max(0.0, sat - 1.0) / (1.0 + 4.0 * (hi - lo));
+    float room = max(0.0, min(lo, 1.0 - hi)) / max(hi - lo, 0.001);
+    return mix(float3(y, y, y), c, min(sat, 1.0) + min(boost, room));
 }
 
 static inline float3 virtualBackdropRgb(bool dark) {
@@ -329,26 +335,22 @@ static inline float3 flattenPremul(float4 c, float3 vbg) {
 static inline float4 sampleDualBlur4(texture2d<float> sharpTex,
                                      texture2d<float> blurMedTex,
                                      texture2d<float> blurHeavyTex,
+                                     texture2d<float> localFrostTex,
                                      float2 uv,
-                                     float blurMix) {
+                                     float blurMix,
+                                     float locality = 0.0) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
     float2 cuv = clamp(uv, float2(0.001), float2(0.999));
     if (blurMix <= 0.001) return sharpTex.sample(s, cuv);
     float4 c1 = blurMedTex.sample(s, cuv);
+    if (blurMix == 0.5) return c1;
     if (blurMix < 0.5) {
         float4 c0 = sharpTex.sample(s, cuv);
         return mix(c0, c1, blurMix * 2.0);
     }
-    float4 c2 = blurHeavyTex.sample(s, cuv);
+    float4 c2 = (locality >= 1.0) ? localFrostTex.sample(s, cuv) : blurHeavyTex.sample(s, cuv);
+    if (locality > 0.0 && locality < 1.0) c2 = mix(c2, localFrostTex.sample(s, cuv), locality);
     return mix(c1, c2, (blurMix - 0.5) * 2.0);
-}
-
-static inline float3 sampleDualBlur(texture2d<float> sharpTex,
-                                    texture2d<float> blurMedTex,
-                                    texture2d<float> blurHeavyTex,
-                                    float2 uv,
-                                    float blurMix) {
-    return sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, blurMix).rgb;
 }
 
 struct GlassFragOut {
@@ -426,6 +428,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
                                  texture2d<float> sharpTex     [[texture(0)]],
                                  texture2d<float> blurMedTex   [[texture(1)]],
                                  texture2d<float> blurHeavyTex [[texture(2)]],
+                                 texture2d<float> localFrostTex [[texture(3)]],
                                  constant GlassCmdGPU& cmd     [[buffer(0)]],
                                  constant GlassPass& pass      [[buffer(1)]]) {
     float4 sourceRect = pass.sourceRect;
@@ -478,7 +481,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float2 normal = evalGlassNormal(pt, cmd);
             float rim = 1.0 - smoothstep(0.0, 12.0, -d);
             float2 offset = normal * (rim * cmd.refractionAmount) / viewport;
-            float4 through4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV - offset, cmd.blurMix);
+            float4 through4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, sourceUV - offset, cmd.blurMix);
             bool darkMode = (cmd.darkMode != 0u);
             float3 vbg = virtualBackdropRgb(darkMode);
             float3 through = (through4.a >= 0.995) ? through4.rgb : flattenPremul(through4, vbg);
@@ -521,7 +524,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float lower = 1.0 - smoothstep(0.0, 13.0, abs(pt.y - seam));
             uv.y += 0.65 * lower * cmd.refractionAmount / viewport.y;
         }
-        float4 bCol4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, uv, effBlur);
+        float4 bCol4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, uv, effBlur);
         // The curved upper lip reflects the content behind the tab track.
         // Its source runs from 41pt back to 18pt over the first 8pt.
         float lipY = pt.y - yTop;
@@ -533,7 +536,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float reflection = 1.0 - smoothstep(7.5, 9.0, lipY);
             // Preserve the narrow reflection at low frost and diffuse it fully at maximum.
             float lipBlur = effBlur * mix(0.65, 1.0, smoothstep(0.5, 1.0, effBlur));
-            bCol4 = mix(bCol4, sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, reflectionUV, lipBlur), reflection);
+            bCol4 = mix(bCol4, sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, reflectionUV, lipBlur), reflection);
         }
         bool darkMode = (cmd.darkMode != 0u);
         float3 vbg = virtualBackdropRgb(darkMode);
@@ -942,29 +945,35 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
     float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
+    // Compact controls gather color locally. Keep the wider scatter on
+    // sheets, menus and popovers so text underneath cannot show through.
+    float span = min(cmd.shapes[0].hx, cmd.shapes[0].hy);
+    float locality = (menu || popover) ? 0.0 : 1.0 - smoothstep(26.0, 94.0, span);
+
     // With zero dispersion the three color channels have identical UVs.
     float3 vbg = virtualBackdropRgb(dark);
-    float4 refracted4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV, localBlur);
+    float4 refracted4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, sourceUV + refractUV, localBlur, locality);
     float glassBgA = clamp(refracted4.a, 0.0, 1.0);
     float3 refracted = (glassBgA >= 0.995) ? refracted4.rgb : flattenPremul(refracted4, vbg);
     if (cmd.dispersion != 0.0) {
-        float4 colR4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV + dispUV, localBlur);
-        float4 colB4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + refractUV - dispUV, localBlur);
+        float4 colR4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, sourceUV + refractUV + dispUV, localBlur, locality);
+        float4 colB4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, sourceUV + refractUV - dispUV, localBlur, locality);
         float3 colR = (colR4.a >= 0.995) ? colR4.rgb : flattenPremul(colR4, vbg);
         float3 colB = (colB4.a >= 0.995) ? colB4.rgb : flattenPremul(colB4, vbg);
         refracted.r = colR.r;
         refracted.b = colB.b;
     }
 
-    // True outward optical rim bleed (soft colorful bevel glow blooming 4-6pt inward!)
+    // Gather a short outward reflection only in the bevel. Let the material
+    // apply saturation once, and keep the negative outline sentinel out of it.
+    float bleed = clamp(cmd.bleedAmount, 0.0, 1.0);
     float3 outwardCol = refracted;
-    if (cmd.bleedAmount > 0.001) {
-        float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        float bleedBlur = (cmd.blurMix > 0.99) ? 0.96 : ((menu || popover) ? 0.84 : 0.42);
-        float4 out4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, sourceUV + n * (14.0 / viewport), bleedBlur);
+    if (bleed > 0.001) {
+        float reach = clamp(H * 0.60, 3.0, 9.0);
+        float bleedBand = exp(-distIn / (0.5 * reach));
+        float4 out4 = sampleDualBlur4(sharpTex, blurMedTex, blurHeavyTex, localFrostTex, sourceUV + n * (reach / viewport), 0.5);
         outwardCol = (out4.a >= 0.995) ? out4.rgb : flattenPremul(out4, vbg);
-        outwardCol = adjustSaturation(outwardCol, 1.50);
-        refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
+        refracted = mix(refracted, outwardCol, bleedBand * bleed * 0.36);
     }
 
 #if LG_VIBRANT_MATERIAL
@@ -1040,14 +1049,16 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         ? (smoothstep(76.0, 28.0, ptrDist) * localPress)
         : (exp(-(ptrDist * ptrDist) / (120.0 * 120.0)) * localPress);
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
-    // Tint rim & bevel glow with the outward refracted color so glass edges bloom organically!
-    float3 rimTint = mix(float3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), cmd.bleedAmount * 0.75);
+    // Reflections modulate a white glint. Neutrals stay neutral and the
+    // brightest channel of each reflected hue keeps the original glint.
+    float rimPeak = max(outwardCol.r, max(outwardCol.g, outwardCol.b));
+    float3 rimTint = 1.0 + (outwardCol - rimPeak) * (0.46 * bleed / max(1.0, rimPeak));
     float envWeight = clamp(cmd.ambientRimTint.a, 0.0, 1.0);
-    float3 envRim = float3(1.0);
+    float3 envRim = float3(1.0, 1.0, 1.0);
     if (envWeight > 0.001) {
-        float3 envCol = adjustSaturation(clamp(cmd.ambientRimTint.rgb, 0.0, 1.0), 1.45);
-        envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
-        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
+        float3 envCol = clamp(cmd.ambientRimTint.rgb, 0.0, 1.0);
+        envRim = 1.0 + envCol - max(envCol.r, max(envCol.g, envCol.b));
+        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.64 : 0.40));
     }
     if (dark && (selectedTab || cmd.toolbarSurface != 0u)) {
         // Horizontal highlights taper off before the vertical cap.
@@ -1115,6 +1126,8 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
 
     // 4. Interactive Pointer-Following HDR/EDR Shining (independently controllable for hover & mouse-down touch)
     glassCol = clamp(glassCol, 0.0, 1.0);
+    // Attenuate the HDR edge independently of the face and pointer halo.
+    const float hdrRimScale = 0.75;
     float effHoverAmt = cmd.hoverAmount * (cmd.hdrHoverShine > 0.0005 ? 1.0 : 0.0);
     float effPressAmt = localPress * (cmd.hdrPressShine > 0.0005 ? 1.0 : 0.0);
     if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
@@ -1140,7 +1153,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         glassCol = mix(glassCol, litCol, sdrMix);
 
         // Nearest-edge traveling specular rim & bevel flare following the pointer along the glass edge
-        float rimEdge   = crispRim * 1.15 + exp(-distIn / 3.0) * 0.24;
+        float rimEdge   = hdrRimScale * (crispRim * 1.15 + exp(-distIn / 3.0) * 0.24);
         float hoverRim  = rimEdge * exp(-(ptrDist * ptrDist) / (80.0 * 80.0)) * effHoverAmt;
         float touchRim  = rimEdge * exp(-(ptrDist * ptrDist) / (98.0 * 98.0)) * effPressAmt;
 
@@ -1208,7 +1221,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
         // Keep midtone controls on the original exposure curve.
         float headroom = max(0.0, ceiling - 1.0);
         float rimGain = toolbarButton && !dark ? min(0.095, headroom) : headroom;
-        float emission = rimGain * (rimMask + botBevel + lowerBody) * strength;
+        float emission = rimGain * (hdrRimScale * (rimMask + botBevel) + lowerBody) * strength;
         if (toolbarButton && brightButton > 0.0) {
             // Preserve the narrow specular peak above diffuse white on pale chrome.
             float shoulder = 1.0 - smoothstep(0.15, 0.94, lipWeight);
@@ -1220,7 +1233,7 @@ fragment GlassFragOut glass_frag(FullscreenOut in [[stage_in]],
             float deficit = clamp(0.99 - backdropLuma, 0.0, 0.04);
             float diffuse = (0.177 + 0.072 * depth + 5.5 * deficit) * (1.0 - peak);
             float gain = brightButton * min(1.0, cmd.hdrRestingRimStrength / 0.16);
-            float reflection = headroom * (diffuse + (0.91 + 3.8 * deficit) * peak);
+            float reflection = headroom * (diffuse + hdrRimScale * (0.91 + 3.8 * deficit) * peak);
             emission = mix(emission, reflection, gain);
         }
         glassCol += min(float3(emission), max(float3(0.0), float3(ceiling) - glassCol));
@@ -1657,15 +1670,13 @@ fragment float4 toolbar_refl_frag(
         }
         float4 orig4 = sharpTex.sample(linSamp, in.uv);
         if (accumA >= 0.995 && orig4.a >= 0.995) {
-            float luma = dot(accumRgb, float3(0.2126, 0.7152, 0.0722));
-            accumRgb = max(float3(0.0), mix(float3(luma), accumRgb, cmd.saturation));
+            accumRgb = max(float3(0.0), adjustSaturation(accumRgb, cmd.saturation));
             accumRgb = mix(accumRgb, cmd.tintColor.rgb, clamp(cmd.tintColor.a, 0.0, 1.0));
             return float4(mix(orig4.rgb, accumRgb, clamp(cmd.opacity, 0.0, 1.0)), 1.0);
         }
         float a = clamp(accumA, 0.0, 1.0);
         float3 rgb = (a > 1e-4) ? (accumRgb / a) : float3(0.0);
-        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb = max(float3(0.0), mix(float3(luma), rgb, cmd.saturation));
+        rgb = max(float3(0.0), adjustSaturation(rgb, cmd.saturation));
         float tintA = clamp(cmd.tintColor.a, 0.0, 1.0);
         float3 premul = cmd.tintColor.rgb * tintA + (rgb * a) * (1.0 - tintA);
         float outA = tintA + a * (1.0 - tintA);
@@ -1751,8 +1762,7 @@ fragment float4 toolbar_refl_frag(
     if (accumA < 0.995 || sharpOrig4.a < 0.995) {
         float a = clamp(accumA, 0.0, 1.0);
         float3 rgb = (a > 1e-4) ? (accum / a) : float3(0.0);
-        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
-        rgb = max(float3(0.0), mix(float3(luma), rgb, vibScale));
+        rgb = max(float3(0.0), adjustSaturation(rgb, vibScale));
         float3 premul = rgb * a;
         premul = cmd.tintColor.rgb * tintAlpha + premul * (1.0 - tintAlpha);
         float outA = tintAlpha + a * (1.0 - tintAlpha);
@@ -1761,8 +1771,7 @@ fragment float4 toolbar_refl_frag(
     }
 
     // 5. Vibrancy preservation: rich body glow, restrained optical crown-glass dispersion in the curved lip
-    float luma = dot(accum, float3(0.2126, 0.7152, 0.0722));
-    accum = max(float3(0.0), mix(float3(luma), accum, vibScale));
+    accum = max(float3(0.0), adjustSaturation(accum, vibScale));
 
     // 6. Subtle top-edge luminous bevel glint & adaptive light/dark tint
     if (cmd.darkMode == 0u) {

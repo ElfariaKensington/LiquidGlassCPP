@@ -567,7 +567,8 @@ struct MetalRenderer::Impl {
     }
 
     void drawGlassCulled(const std::vector<GlassCmdGPU>& cmds,
-                         const FBO2D& sharp, const FBO2D& blurMed, const FBO2D& blurHeavy) {
+                         const FBO2D& sharp, const FBO2D& blurMed, const FBO2D& blurHeavy,
+                         const FBO2D* localFrost = nullptr) {
         if (cmds.empty()) return;
         glEnable(GL_BLEND);
         gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -575,6 +576,7 @@ struct MetalRenderer::Impl {
         gl.ActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, sharp.tex);
         gl.ActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, blurMed.tex);
         gl.ActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, blurHeavy.tex);
+        gl.ActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, localFrost ? localFrost->tex : blurHeavy.tex);
         gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboGlass);
         gl.BindVertexArray(vaoEmpty);
         for (const auto& g : cmds) {
@@ -892,6 +894,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     setTexUnit(impl_->progGlass,      "sharpTex", 0);
     setTexUnit(impl_->progGlass,      "blurMedTex", 1);
     setTexUnit(impl_->progGlass,      "blurHeavyTex", 2);
+    setTexUnit(impl_->progGlass,      "localFrostTex", 3);
 
     gl.GenVertexArrays(1, &impl_->vaoEmpty);
     gl.GenVertexArrays(1, &impl_->vaoText);
@@ -1054,7 +1057,9 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         }
         impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
         const auto& medium = region.empty() ? *current : impl_->blurHalfB;
-        impl_->drawGlassCulled(layer, *current, medium, region.deep && !region.empty() ? impl_->blurQuarterB : medium);
+        const bool deep = region.deep && !region.empty();
+        impl_->drawGlassCulled(layer, *current, medium, deep ? impl_->blurQuarterB : medium,
+                               deep ? &impl_->blurEighthB : nullptr);
         if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
         current = target;
     };

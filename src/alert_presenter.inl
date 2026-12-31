@@ -75,6 +75,7 @@ class AlertPresenter {
     AlertOptions closingOptions_;
     bool closingSuppression_ = false;
     ElasticPanelDrag drag_{};
+    int movingAction_ = none;
 
     static std::vector<std::string> wrap(Renderer& renderer, const std::string& value, float size, FontWeight weight, float width) {
         std::vector<std::string> lines;
@@ -269,6 +270,7 @@ public:
         options_ = std::move(options); completion_ = std::move(completion);
         closing_ = false; stepped_ = false; openedAt_ = -1.f; prevDrawTime_ = -1.f; closingOptions_ = {};
         drag_.reset();
+        movingAction_ = none;
         session_ = std::make_shared<char>();
         suppressionChecked_ = options_.suppression && options_.suppression->checked;
         suppressionAnim_ = suppressionChecked_ ? 1.f : 0.f;
@@ -292,7 +294,10 @@ public:
         int index = indexOf(id);
         if (index == none) return false;
         options_.actions[index].enabled = enabledValue;
-        if (!enabledValue && pressed_==index) pressed_=none;
+        if (!enabledValue && pressed_==index) {
+            pressed_=none;
+            drag_.cancel();
+        }
         if (!enabledValue && focused_==index) cycle(false);
         return true;
     }
@@ -350,16 +355,21 @@ public:
                 handled = handler(event,accessoryRect_);
                 if (session.expired()) return true;
             }
-            if (interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
-                drag_.onPointerDown(point, elasticMotion);
+            movingAction_=none;
+            if (interactiveMotion && frame_.contains(point)) {
+                if (pressed_!=none || handled) {
+                    drag_.followContent(point);
+                    movingAction_=pressed_;
+                } else drag_.onPointerDown(point,elasticMotion);
             }
             return true;
         }
         if (event.type==E::MouseMove || event.type==E::MouseUp) {
-            if (drag_.captured) {
-                drag_.onPointerMove(point, elasticMotion);
+            if (drag_.captured || drag_.followsContent) {
+                const bool owned=!drag_.followsContent;
                 if (event.type==E::MouseUp) drag_.onPointerUp();
-                return true;
+                else drag_.onPointerMove(point,elasticMotion);
+                if (owned) return true;
             }
             if (promptCaptured_) field_.input(event,seconds);
             else if (options_.accessory.input && pressed_==none) {
@@ -506,7 +516,12 @@ public:
             Vec4 bg=destructive?appearance.destructiveColor.value_or(Vec4::hex(0xd9483e)):primary?theme.accentBlue:theme.borderedIdle;
             if(state.pressed)bg=destructive?lerp4(bg,Vec4::hex(0),.14f):primary?theme.accentBlueClicked:theme.borderedClicked;
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
+            // Desktop actions share the panel spring, with a second local stretch
+            // around the pressed action's center. Hit testing stays at rest.
+            const auto start=detail::beginOverlaySurface(out);
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);
+            if (interactiveMotion && !ctx.reducedMotion && movingAction_==int(i) && state.enabled)
+                detail::finishOverlaySurface(out,start,r.center(),{},drag_.stretch(),1.f);
         }
         detail::finishOverlaySurface(out, surfaceStart, drawFrame.center(),
                                      interactiveMotion ? drag_.offset() : Vec2{0.f, 0.f},
