@@ -97,6 +97,9 @@ public:
 
     const lg::WindowConfig& windowConfig() const override { return windowCfg_; }
     void setViewport(float widthPt, float heightPt) override;
+#if defined(__EMSCRIPTEN__)
+    bool wantsTextInput() const override { return searchFocused_ || ctrlTextFocused_; }
+#endif
     void setWindowActionCallback(std::function<void(int)> cb) override { windowAction_ = std::move(cb); }
     bool isEmptyTitlebar(float x, float y) const override;
     void onInput(const lg::InputEvent& ev) override;

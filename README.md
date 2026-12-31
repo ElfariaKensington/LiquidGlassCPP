@@ -2,6 +2,17 @@
 
 A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, native frameless window chrome on **macOS**, **Windows** and **Linux**, and a UIKit + Metal host for **iOS and iPadOS 27**.
 
+## Web
+
+Build the desktop showcase, an independent [mobile player](web/mobile.cpp) using the portable iOS controls, and [HTML custom elements](web/README.md) with Emscripten. Each script includes WebAssembly and the WebGL 2 shaders by default.
+
+```sh
+emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
+cmake --build build-web
+```
+
+Open `build-web/site/index.html` to try both interfaces. Copy `liquid-glass.js` into your site and use the [standalone HTML example](web/quickstart.html) to get started.
+
 ## iOS 27 and iPadOS 27
 
 Use [the iOS guide](IOS.md) and [GlassPhone](examples/ios/main.cpp) for the mobile controls. The same C++ models work on desktop. Include `glass_app.hpp` for `lg::ios` controls, or `ios_native.hpp` in Objective-C++ for UIKit objects. The guide covers the Swift API index, iOS 27.1 vertical bars and 27.2 navigation title alignment.

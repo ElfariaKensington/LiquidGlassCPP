@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTML controls · LiquidGlassCPP</title>
+<script defer src="liquid-glass.js"></script>
+<style>
+* { box-sizing: border-box }
+:root { color-scheme: light dark; font: 15px/1.4 system-ui, sans-serif; color: light-dark(#171b27,#fafaff) }
+body { margin: 0 auto; max-width: 940px; padding: 16px; background: light-dark(#eef1f6,#121418) }
+main { display: grid; gap: 22px; grid-template-columns: repeat(2, minmax(0,1fr)) }
+lg-surface {
+    display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: 48px 42px 34px 36px 44px;
+    border-radius: 28px; padding: 28px 32px; gap: 22px; color: #132035;
+    box-shadow: inset 0 1px 0 #ffffff45, 0 12px 24px #1321350e;
+}
+lg-surface[theme="dark"] { color: white }
+lg-surface:not([ready]) { background: #a1bfe744 }
+lg-surface > * { align-self: center }
+lg-surface > :is(span, output) { pointer-events: none }
+h1 { margin: 0; font-size: 25px; letter-spacing: -.8px; line-height: 1.2 }
+h2 { margin: 0; font-weight: 600; font-size: 17px }
+lg-glass { display: grid; place-items: center; width: 100px; height: 42px; font-size: 14px; font-weight: 600 }
+lg-segmented { grid-column: 1/-1; width: 100% }
+lg-slider { width: 100% }
+lg-switch, output, lg-button, lg-glass { justify-self: end }
+lg-button { min-width: 124px }
+lg-surface[platform=desktop] lg-button { grid-column: 1/-1; justify-self: center }
+lg-pages { justify-self: start; width: 84px }
+output { font-variant-numeric: tabular-nums; font-weight: 600 }
+section { margin-top: 22px; background: light-dark(white,#202329); border-radius: 22px; padding: 20px 26px }
+pre { margin: 14px 0; font: 13px/1.6 ui-monospace, monospace; overflow: auto; color: light-dark(#224aa9,#a7ccff) }
+p { margin: 0; opacity: .76; font-size: 14px }
+@media (max-width: 740px) {
+    main { grid-template-columns: 1fr }
+    body { padding: 8px }
+    lg-surface { padding: 24px; gap: 16px }
+}
+</style>
+</head>
+<body>
+<main>
+    <lg-surface platform="desktop" theme="light" backdrop="mesh">
+        <h1>Desktop</h1>
+        <lg-glass>Glass</lg-glass>
+        <lg-segmented labels="Mesh|Sunset|Plain" aria-label="Desktop backdrop"></lg-segmented>
+        <lg-slider min="0" max="100" value="45" step="1" aria-label="Desktop level"></lg-slider>
+        <output>45%</output>
+        <span>Dark mode</span>
+        <lg-switch aria-label="Desktop dark mode"></lg-switch>
+        <lg-button icon="arrow.clockwise">Reset</lg-button>
+    </lg-surface>
+    <lg-surface platform="ios" theme="light" backdrop="sunset">
+        <h1>iOS</h1>
+        <lg-glass clear>Clear</lg-glass>
+        <lg-segmented labels="Mesh|Sunset|Plain" value="1" aria-label="iOS backdrop"></lg-segmented>
+        <lg-slider min="0" max="100" value="70" step="1" aria-label="iOS level"></lg-slider>
+        <output>70%</output>
+        <span>Dark mode</span>
+        <lg-switch aria-label="iOS dark mode"></lg-switch>
+        <lg-pages count="3" value="1" aria-label="Backdrop page"></lg-pages>
+        <lg-button icon="arrow.clockwise">Reset</lg-button>
+    </lg-surface>
+</main>
+<section>
+    <h2>Use in HTML</h2>
+    <pre>&lt;script defer src="liquid-glass.js"&gt;&lt;/script&gt;
+&lt;lg-surface platform="ios" backdrop="mesh"&gt;
+  &lt;lg-button icon="plus"&gt;Add&lt;/lg-button&gt;
+  &lt;lg-switch aria-label="Enabled" checked&gt;&lt;/lg-switch&gt;
+  &lt;lg-slider aria-label="Level" value="0.7"&gt;&lt;/lg-slider&gt;
+&lt;/lg-surface&gt;</pre>
+    <p>@lg_deployment@ Use <code>platform="desktop"</code> for desktop controls.</p>
+</section>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+    for (const surface of document.querySelectorAll("lg-surface")) {
+        const get = name => surface.querySelector(name);
+        const slider = get("lg-slider"), toggle = get("lg-switch");
+        const tabs = get("lg-segmented"), pages = get("lg-pages");
+        const initial = {level: slider.value, page: tabs.value};
+        const setPage = i => {
+            tabs.value = i;
+            if (pages) pages.value = i;
+            surface.setAttribute("backdrop", ["mesh", "sunset", "plain"][i]);
+        };
+        const theme = () => surface.setAttribute("theme", toggle.checked ? "dark" : "light");
+        const level = () => get("output").value = Math.round(slider.value) + "%";
+        tabs.addEventListener("change", () => setPage(tabs.value));
+        pages?.addEventListener("change", () => setPage(pages.value));
+        slider.addEventListener("input", level);
+        toggle.addEventListener("change", theme);
+        get("lg-button").addEventListener("click", () => {
+            toggle.checked = false;
+            slider.value = initial.level;
+            setPage(initial.page);
+            level();
+            theme();
+        });
+    }
+});
+</script>
+</body>
+</html>

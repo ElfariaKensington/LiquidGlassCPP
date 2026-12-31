@@ -4,7 +4,11 @@
 #include <functional>
 #include <list>
 #include <mutex>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#else
 #include <thread>
+#endif
 #include <unordered_map>
 
 namespace lg {
@@ -30,16 +34,20 @@ public:
     AsyncImages& operator=(const AsyncImages&) = delete;
 
     ~AsyncImages() {
+#if !defined(__EMSCRIPTEN__)
         if (!worker_.joinable()) return;
+#endif
         {
             std::lock_guard lock(state_->mutex);
             state_->stopping = true;
         }
+#if !defined(__EMSCRIPTEN__)
         state_->changed.notify_one();
         // A wake callback can release the final owner. The worker still owns
         // State and will exit on its next iteration in that case.
         if (worker_.get_id() == std::this_thread::get_id()) worker_.detach();
         else worker_.join();
+#endif
     }
 
     // Use the same call to preload or draw. No path probing or file I/O here.
@@ -168,7 +176,11 @@ private:
                 uint64_t started;
                 {
                     std::unique_lock lock(mutex);
+#if defined(__EMSCRIPTEN__)
+                    if (queue.empty()) return;
+#else
                     changed.wait(lock, [&] { return stopping || !queue.empty(); });
+#endif
                     if (stopping) return;
                     started = generation;
                     job.splice(job.begin(), queue, queue.begin());
@@ -188,12 +200,17 @@ private:
                     try { (*notify)(); }
                     catch (...) { /* A failed host notification must not kill the worker. */ }
                 }
+#if defined(__EMSCRIPTEN__)
+                return; // Yield between decodes so input and painting can run.
+#endif
             }
         }
     };
 
     std::shared_ptr<State> state_;
+#if !defined(__EMSCRIPTEN__)
     std::thread worker_;
+#endif
 
     Image lookup(const Path& path, bool retryFailed) {
         if (path.empty()) return {};
@@ -231,7 +248,9 @@ private:
             ++s.stats.dropped;
             return {};
         }
+#if !defined(__EMSCRIPTEN__)
         if (!worker_.joinable()) worker_ = std::thread([s = state_] { s->run(); });
+#endif
         if (found != s.items.end()) {
             auto& item = found->second;
             auto& history = item.status == Status::Failed ? s.failed : s.evicted;
@@ -245,7 +264,17 @@ private:
         }
         ++s.stats.pending;
         ++s.stats.misses;
+#if defined(__EMSCRIPTEN__)
+        // One callback per queued job. No pthreads or cross-origin isolation
+        // required. The cache may be cleared or destroyed before dispatch.
+        using Owner = std::shared_ptr<State>;
+        emscripten_async_call([](void* arg) {
+            std::unique_ptr<Owner> owner(static_cast<Owner*>(arg));
+            (*owner)->run();
+        }, new Owner(state_), 0);
+#else
         s.changed.notify_one();
+#endif
         return {};
     }
 };

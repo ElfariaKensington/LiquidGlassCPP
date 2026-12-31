@@ -1,0 +1,2 @@
+// Generated from the same shader sections used by the desktop GL renderer.
+inline constexpr char webShaders[] = R"GLSL(@LG_GLSL@)GLSL";

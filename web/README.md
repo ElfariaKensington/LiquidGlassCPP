@@ -1,0 +1,80 @@
+# LiquidGlassCPP for the web
+
+## Use the controls in HTML
+
+Copy the built `liquid-glass.js` beside your page. The default build embeds WebAssembly, shaders and symbol drawing. No build tool or framework is needed in the consuming site. Load the script once per document.
+
+```html
+<script defer src="liquid-glass.js"></script>
+
+<lg-surface platform="ios" backdrop="mesh">
+  <lg-button id="add" icon="plus">Add</lg-button>
+  <lg-switch id="enabled" aria-label="Enabled" checked></lg-switch>
+  <lg-slider id="level" aria-label="Level" value="0.7"></lg-slider>
+</lg-surface>
+<output id="readout"></output>
+
+<script>
+  const out = document.querySelector("#readout");
+  const add = document.querySelector("#add");
+  add.addEventListener("click", () => out.value = "Added");
+  document.querySelector("#enabled").addEventListener("change", e => {
+    add.disabled = !e.target.checked;
+  });
+  document.querySelector("#level").addEventListener("input", e => {
+    out.value = Math.round(e.target.value * 100) + "%";
+  });
+</script>
+```
+
+[Quick start](quickstart.html) is a complete page. [HTML controls](elements.html) shows both control families side by side. Use `platform="desktop"` (default) or `platform="ios"` on a surface. Place the controls directly inside it. Lay them out with CSS, including flex or grid. Each surface shares a WebGL 2 canvas among its controls, so group related controls together.
+
+| Element | Attributes and event behavior |
+| --- | --- |
+| `lg-surface` | `platform`, `theme="light\|dark\|auto"`, `backdrop="plain\|mesh\|sunset\|grid"`, optional `src="image.png"`. Emits `lg-ready` after painting and `lg-error` on startup or image errors. |
+| `lg-button` | Text label, optional `icon`, `clear` and `prominent`. Listen for `click`. |
+| `lg-switch` | Use the `checked` attribute or boolean `.checked` property. |
+| `lg-slider` | Numeric `value`, `min`, `max` and `step`. Defaults to the range 0–1. |
+| `lg-segmented` | Separate `labels` with a vertical bar, as in `labels="Day\|Week\|Month"`. `value` is the selected zero-based index. |
+| `lg-pages` | iOS page dots. Set `count` and the zero-based `value`. |
+| `lg-glass` | Touch-responsive material for a label or decoration. `clear` selects clear glass. |
+
+Read `.value` on value controls. Listen for `input` as a value changes and `change` on commit. Use `disabled` or `.disabled` to disable a control. Give unlabeled controls an `aria-label`. Changes to attributes, text, children and element sizes update the rendered surface. Call `surface.refresh()` after moving children through external CSS without resizing them.
+
+The renderer samples the surface's own backdrop. HTML outside the canvas, including CSS backgrounds and arbitrary page content, is unavailable to its refraction shader. Supply a PNG through `src` for a custom backdrop. The image must be accessible to the browser's fetch API.
+
+## Build
+
+Use CMake 3.20 or later with an activated Emscripten SDK. The browser build was verified with Emscripten 7.0.5. The first build downloads the Emscripten libpng port.
+
+```sh
+emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
+cmake --build build-web --parallel 4
+```
+
+Serve `build-web/site` as static files or open the default single-file build's `index.html` locally. Use `?demo=desktop` for the desktop showcase, `?demo=ios` for Soundscapes and `?demo=html` for the HTML controls. Soundscapes uses Web Audio on demand and has no dependency on the native iOS example.
+
+| CMake option | Default | Effect |
+| --- | --- | --- |
+| `LG_WEB_SINGLE_FILE` | ON | Embeds WebAssembly in each script. Turn off for separate `.wasm` files. Serve both files over HTTP with the `application/wasm` MIME type. |
+| `LG_BUILD_HTML` | ON | Builds `LiquidGlassHTML`, `quickstart.html` and `elements.html`. |
+| `LG_BUILD_DEMO` | ON | Builds the demo launcher, desktop showcase and mobile player. |
+| `LG_BUILD_STARTER` | OFF | Builds the existing C++ starter as `starter.js`. |
+| `LG_BUILD_TESTS` | OFF | Builds `tests.html` and seven browser test executables. |
+
+For the HTML package alone, configure with `-DLG_BUILD_DEMO=OFF` and build the `LiquidGlassHTML` target. Use a fresh build directory when switching packaging modes to avoid stale files.
+
+## C++ applications
+
+Link your own executable to the `LiquidGlass` CMake target. Include `glass_app.hpp` and run `lg::runPlatformApp(app)` as in the starter. The web backend handles browser events, pixel density, CSS resizing, system appearance, reduced motion, focus, text composition, pointer capture and frame scheduling. Give the host canvas an explicit CSS size. A minimal host for the starter is shown below.
+
+```html
+<canvas id="canvas" style="width:100%;height:360px"></canvas>
+<script src="starter.js"></script>
+```
+
+The C++ API exposes the portable controls and drawing commands. The HTML tags cover the subset listed above. Each application owns a single canvas and supports one primary pointer. The WebGL 2 backend renders SDR, uses browser system fonts, and decodes virtual filesystem PNG requests on the event loop. Native UIKit views, OS notification and authentication services, separate windows and system menus require a native host.
+
+## Verification
+
+Build with `-DLG_BUILD_TESTS=ON`, then open `site/tests.html` from that build. The runner exercises desktop controls, value controls, render planning, iOS controls, bars and presentation, then draws both control families through WebGL, measures text, checks PNG readback and validates asynchronous image loading. The native CTest suite uses its own build directory.

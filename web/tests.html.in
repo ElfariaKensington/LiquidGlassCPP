@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>LiquidGlassCPP browser tests</title>
+<canvas id="canvas" width="640" height="320" hidden></canvas>
+<pre id="report" role="status"></pre>
+<script>
+const report = document.getElementById("report");
+async function run(name) {
+    const script = document.createElement("script");
+    script.src = name + ".js";
+    await new Promise((resolve, reject) => {
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.append(script);
+    });
+    await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject("timeout"), 30000);
+        LGTest({
+            canvas: document.getElementById("canvas"),
+            onAbort: reject,
+            onExit(code) {
+                clearTimeout(timeout);
+                if (code) reject(code);
+                else resolve();
+            }
+        }).catch(reject);
+    });
+}
+(async () => {
+    for (const name of "@web_tests@".split(";")) {
+        report.textContent += name + "  ";
+        try { await run(name); report.textContent += "PASS\n"; }
+        catch (err) { report.textContent += "FAIL " + err + "\n"; }
+    }
+    report.textContent += "Done";
+})();
+</script>

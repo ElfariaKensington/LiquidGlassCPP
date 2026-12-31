@@ -1,4 +1,4 @@
-#if defined(__linux__)
+#if defined(__linux__) || defined(__EMSCRIPTEN__)
 #include "renderer.hpp"
 #include "behind_window_tint.hpp"
 #include "text_metrics.hpp"
@@ -7,6 +7,11 @@
 #include "sf_icons.hpp"
 #include "png_writer.hpp"
 
+#if defined(__EMSCRIPTEN__)
+#include <GLES3/gl3.h>
+#include <emscripten.h>
+#include "shaders_web.hpp"
+#else
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <GL/glx.h>
@@ -14,6 +19,7 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +51,9 @@ Image loadImage(std::span<const uint8_t> encoded) {
 
 namespace {
 
+#if defined(__EMSCRIPTEN__)
+#include "web_gl.inl"
+#else
 // Minimal GL 3.3 Core function table loaded dynamically via glXGetProcAddressARB (zero external loader deps)
 struct GLProcs {
     PFNGLGENFRAMEBUFFERSPROC         GenFramebuffers = nullptr;
@@ -127,8 +136,12 @@ struct GLProcs {
         return ok;
     }
 };
+#endif
 
 std::unordered_map<std::string, std::string> loadShaderSections() {
+#if defined(__EMSCRIPTEN__)
+    const std::string raw(webShaders);
+#else
     char exeBuf[4096]{};
     ssize_t n = readlink("/proc/self/exe", exeBuf, sizeof(exeBuf) - 1);
     std::filesystem::path exeDir = (n > 0) ? std::filesystem::path(std::string(exeBuf, (size_t)n)).parent_path()
@@ -150,6 +163,7 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
             break;
         }
     }
+#endif
     std::unordered_map<std::string, std::string> map;
     if (raw.empty()) return map;
 
@@ -171,6 +185,7 @@ std::unordered_map<std::string, std::string> loadShaderSections() {
     return map;
 }
 
+#if !defined(__EMSCRIPTEN__)
 std::string findFontPath(int fcWeight) {
     FcPattern* pat = FcPatternCreate();
     FcPatternAddString(pat, FC_FAMILY, reinterpret_cast<const FcChar8*>("sans-serif"));
@@ -214,6 +229,7 @@ std::vector<uint32_t> decodeUTF8(const std::string& s) {
     return cps;
 }
 
+#endif
 struct FBO2D {
     GLuint fbo = 0;
     GLuint tex = 0;
@@ -288,9 +304,11 @@ struct MetalRenderer::Impl {
     std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
     detail::TextMetricsCache textMetrics;
 
+#if !defined(__EMSCRIPTEN__)
     FT_Library ftLib = nullptr;
     FT_Face ftFaces[4]{nullptr, nullptr, nullptr, nullptr};
     FT_Face symbolFace = nullptr;
+#endif
 
     int pixelW = 0;
     int pixelH = 0;
@@ -312,7 +330,12 @@ struct MetalRenderer::Impl {
         r.h = std::max(1, h);
         glGenTextures(1, &r.tex);
         glBindTexture(GL_TEXTURE_2D, r.tex);
+#if defined(__EMSCRIPTEN__)
+        // Renderable and linearly filterable without float color extensions.
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+#else
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, r.w, r.h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+#endif
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -632,6 +655,15 @@ struct MetalRenderer::Impl {
             return textCache.emplace(key, run).first->second;
         }
 
+#if defined(__EMSCRIPTEN__)
+        const float px = std::max(1.0f, sizePt * scale);
+        const float advance = webTextWidth(text.c_str(), px, int(weight));
+        const int pw = std::clamp(int(std::ceil(advance)) + 6, 1, kAtlasSize - 6);
+        const int ph = std::clamp(int(std::ceil(px * 1.45f)) + 4, 1, kAtlasSize - 6);
+        std::vector<uint8_t> alpha(size_t(pw) * ph);
+        webTextMask(text.c_str(), px, pw, ph, alpha.data());
+        CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, advance / scale);
+#else
         FT_Face primary = ftFaces[(int)weight] ? ftFaces[(int)weight] : ftFaces[0];
         if (!primary) {
             CachedTextRun empty{};
@@ -709,6 +741,7 @@ struct MetalRenderer::Impl {
             }
         }
         CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, (float)std::max(penX - pad, 0) / scale);
+#endif
         return textCache.emplace(key, run).first->second;
     }
 
@@ -796,6 +829,13 @@ struct MetalRenderer::Impl {
             if (tc->align == 1) x0 -= w * 0.5f;
             else if (tc->align == 2) x0 -= w;
             float y0 = tc->y - h * 0.5f;
+#if defined(__EMSCRIPTEN__)
+            x0 += (int(tc->align) - 1) * (w - r.advancePt * scDrawX) * 0.5f;
+            if (tc->snapToPixels) {
+                x0 = std::round(x0 * scale) / scale;
+                y0 = std::round(y0 * scale) / scale;
+            }
+#endif
             float x1 = x0 + w, y1 = y0 + h;
             float cr = tc->color.x, cg = tc->color.y, cb = tc->color.z, ca = tc->color.w;
             verts.push_back({x0, y0, r.u0, r.v0, cr, cg, cb, ca});
@@ -813,7 +853,13 @@ struct MetalRenderer::Impl {
         if (!finalRT.fbo || pixelW <= 0 || pixelH <= 0) return {};
         gl.BindFramebuffer(GL_FRAMEBUFFER, finalRT.fbo);
         std::vector<float> fp((size_t)pixelW * pixelH * 4);
+#if defined(__EMSCRIPTEN__)
+        std::vector<uint8_t> bytes(fp.size());
+        glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+        std::transform(bytes.begin(), bytes.end(), fp.begin(), [](uint8_t b) { return b / 255.f; });
+#else
         glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_FLOAT, fp.data());
+#endif
         gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
 
         std::vector<uint8_t> rgba((size_t)pixelW * pixelH * 4);
@@ -847,9 +893,11 @@ struct MetalRenderer::Impl {
         if (progImage) gl.DeleteProgram(progImage);
         destroyAllTargets();
         if (atlasTex) glDeleteTextures(1, &atlasTex);
+#if !defined(__EMSCRIPTEN__)
         for (int i = 0; i < 4; ++i) if (ftFaces[i]) FT_Done_Face(ftFaces[i]);
         if (symbolFace) FT_Done_Face(symbolFace);
         if (ftLib) FT_Done_FreeType(ftLib);
+#endif
     }
 };
 
@@ -957,6 +1005,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+#if !defined(__EMSCRIPTEN__)
     if (FT_Init_FreeType(&impl_->ftLib) == 0) {
         if (const auto* fonts = embeddedFonts()) {
             for (size_t i = 0; i < fonts->weights.size(); ++i) {
@@ -976,17 +1025,27 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
             }
         }
     }
+#endif
 
     return true;
 }
 
 void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
-    if (std::fabs(impl_->scale - scaleFactor) > 0.05f && scaleFactor > 0.0f) {
+#if defined(__EMSCRIPTEN__)
+    // Fractional CSS zoom changes the conversion from points to pixels.
+    constexpr float scaleTolerance = .0001f;
+#else
+    constexpr float scaleTolerance = .05f;
+#endif
+    if (std::fabs(impl_->scale - scaleFactor) > scaleTolerance && scaleFactor > 0.0f) {
         impl_->scale = scaleFactor;
         impl_->textCache.clear();
         impl_->textMetrics.clear();
         impl_->atlasX = 2; impl_->atlasY = 2; impl_->atlasRowH = 0;
     }
+#if defined(__EMSCRIPTEN__)
+    if (impl_->pixelW == pixelW && impl_->pixelH == pixelH) return;
+#endif
     impl_->rebuildTargets(pixelW, pixelH);
 }
 
@@ -1017,6 +1076,10 @@ bool MetalRenderer::hasPendingCapture() const {
 
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
     return impl_->textMetrics.measure(text, sizePt, weight, [&] {
+#if defined(__EMSCRIPTEN__)
+        if (!text.starts_with("sf:") && !text.starts_with("lg:"))
+            return webTextWidth(text.c_str(), std::max(1.f, sizePt * impl_->scale), int(weight)) / impl_->scale;
+#endif
         return impl_->getOrRasterizeText(text, sizePt, weight).advancePt;
     });
 }
