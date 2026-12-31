@@ -275,7 +275,10 @@ public:
             effect.overlay = overlay;
             effect.clip = clip;
             effect.radius = s.material.shape.radius(s.frame);
-            effect.draw(c, out, s.frame, s.state);
+            // A shared material must not spread one item's focus to every shape.
+            auto backdrop = s.state;
+            backdrop.focused = false;
+            effect.draw(c, out, s.frame, backdrop);
             auto& cmd = layer.back();
             auto found = std::find_if(batches.begin(), batches.end(), [&](const Batch& b) {
                 return b.glass == s.material.glass && b.alpha == s.alpha &&
@@ -286,7 +289,6 @@ public:
                 batch.shapes[batch.shapeCount++] = cmd.shapes[0];
                 batch.pressAmount = std::max(batch.pressAmount, cmd.pressAmount);
                 batch.hoverAmount = std::max(batch.hoverAmount, cmd.hoverAmount);
-                batch.focusAmount = std::max(batch.focusAmount, cmd.focusAmount);
                 layer.pop_back();
             } else {
                 // At the midpoint of a gap g, cubic smin gives g/2 - k/6.

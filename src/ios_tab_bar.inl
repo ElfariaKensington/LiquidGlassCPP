@@ -172,8 +172,10 @@ class TabBar : public internal::BarControl {
             if (slot.opacity > .5f && internal::contains(slot.frame,p) && available(slot.id)) return key(slot.id);
         return {};
     }
-    void reset() {
+    void reset(bool rebound = false) {
+        const auto returning = rebound ? activeSurface() : std::string{};
         cancelTracking();
+        if (!returning.empty()) returning_=returning;
         preview_.clear();
         dragging_ = false;
         returnGlide();
@@ -245,6 +247,11 @@ public:
     using Item = Tab;
     TabBarPlacement preferredPlacement = TabBarPlacement::Automatic;
     std::optional<std::vector<std::string>> compactTabIdentifiers;
+    // The most recent standard tab can remain visible while Search detaches.
+    std::optional<std::string> minimizedTabIdentifier;
+    // An optional trailing tab separates from a full-width rail when
+    // minimization makes room for an inline bottom accessory.
+    std::optional<std::string> minimizedProminentIdentifier;
     std::optional<SidebarAccessory> sidebarHeader, sidebarFooter, sidebarBottomBar;
     TabSidebarLayout preferredSidebarLayout = TabSidebarLayout::Automatic;
     bool sidebarHidden = false;
@@ -255,6 +262,12 @@ public:
     GlassStyleOverride lensGlass;
     float height = 62, spacing = 8, minimumItemWidth = 54, sidebarRowHeight = 52;
     float labelSize = 10.5f, imageSize = 21;
+    bool stretchesRail = false; // Carry the whole rail and its moving selection during a drag.
+    float accessoryOpacity = 1; // Preserve layout during transitions to a larger surface.
+    // Optional visual spacing for wide bottom rails. Keep the original full
+    // hit regions and move the traveling lens with the painted labels.
+    float contentInset = 0, selectionInset = 5, selectionExpansion = 0;
+    FontWeight labelWeight = FontWeight::Semibold;
     int maximumVisibleTabs = 5;
     bool showsLabels = true, tracksOutside = true;
     const std::vector<Tab>& tabs() const { return tabs_; }
@@ -395,7 +408,21 @@ public:
             return plan;
         }
         const Tab* prominent = resolvedProminent(items);
+        bool splitting = !prominent && minimizedProminentIdentifier && t>0 &&
+            plan.placement==TabBarPlacement::BottomBar && items.size()>1 &&
+            items.back()->id==*minimizedProminentIdentifier &&
+            items.size()<=size_t(std::max(1,maximumVisibleTabs)) &&
+            r.w>=items.size()*std::max(1.f,minimumItemWidth);
+        if (splitting) prominent=items.back();
         if (prominent) std::erase(items,prominent);
+        // Finish narrowing before descending. Interpolating both dimensions
+        // at once would pass the accessory through the tab labels.
+        float narrow=splitting ? clampf(t/.60f,0,1) : t;
+        float drop=splitting ? clampf((t-.60f)/.40f,0,1) : t;
+        if (splitting) {
+            narrow=narrow*narrow*(3-2*narrow);
+            drop=drop*drop*(3-2*drop);
+        }
         float gap = clampf(spacing,0,r.w*.1f);
         float side = prominent ? std::min(r.h, items.empty() ? r.w : r.w*.36f) : 0;
         float span = r.w - side - (prominent && !items.empty() ? gap : 0);
@@ -409,22 +436,25 @@ public:
             items.erase(firstOverflow,items.end());
         }
         float collapsed = std::min(r.h,span);
-        float w = lerpf(span,collapsed,t);
+        float w = lerpf(splitting?r.w:span,collapsed,narrow);
         if (!items.empty() || !plan.overflow.empty()) plan.track = {r.x,r.y,w,r.h};
         auto n = items.size() + !plan.overflow.empty();
-        float itemW = n ? span/n : 0;
+        float itemW = n ? (splitting ? r.w/(n+1) : span/n) : 0;
         auto active = std::find_if(items.begin(),items.end(),[&](auto* item){ return item->id == value(); });
+        if (active==items.end() && minimizedTabIdentifier)
+            active=std::find_if(items.begin(),items.end(),[&](auto* item){return item->id==*minimizedTabIdentifier;});
         if (active == items.end()) active = items.begin();
         for (size_t i = 0; i < n; ++i) {
             bool keep = i < items.size() ? items[i] == *active : items.empty();
             Rect slot{r.x+itemW*i,r.y,itemW,r.h};
-            slot = Interpolate<Rect>{}(slot,{r.x,r.y,collapsed,r.h},t);
+            slot = Interpolate<Rect>{}(slot,{r.x,r.y,collapsed,r.h},narrow);
             if (rtl) slot = internal::mirror(slot,r);
             if (i == items.size()) { if (t < .5f || keep) plan.more = slot; }
-            else plan.slots.push_back({items[i]->id,slot,false,keep ? 1.f : 1-t});
+            else plan.slots.push_back({items[i]->id,slot,false,keep ? 1.f : splitting ? clampf(1-1.7f*narrow,0,1) : 1-t});
         }
         if (prominent) {
             Rect slot{r.right()-side,r.y,side,r.h};
+            if (splitting) slot=Interpolate<Rect>{}({r.right()-itemW,r.y,itemW,r.h},slot,narrow);
             plan.slots.push_back({prominent->id, rtl ? internal::mirror(slot,r) : slot,true,1});
         }
         if (accessory_ && accessory_->enabled && plan.placement == TabBarPlacement::BottomBar) {
@@ -433,7 +463,11 @@ public:
             float left = plan.track.w > 0 ? collapsed + gap : 0;
             Rect middle{r.x+left,r.y,std::max(0.f,span-left),r.h};
             if (middle.w >= 44) {
-                plan.accessory = Interpolate<Rect>{}(above,middle,t);
+                plan.accessory = Interpolate<Rect>{}(above,middle,narrow);
+                if (splitting) {
+                    plan.accessory.y=lerpf(above.y,middle.y,drop);
+                    plan.accessory.h=lerpf(above.h,middle.h,drop);
+                }
                 if (t >= .5f) plan.accessoryPlacement = BottomAccessoryPlacement::Inline;
             } else plan.accessory = above;
             plan.accessory.y += (1-accessoryReveal_.value())*12;
@@ -489,7 +523,7 @@ public:
         if (routeMenu(e)) return true;
         if (e.type == E::FocusLost || e.type == E::Cancel || (e.type == E::KeyDown && e.keyCode == KeyCode::Escape)) {
             bool wasPressed = state_.pressed;
-            reset();
+            reset(e.type!=E::FocusLost);
             if (e.type == E::FocusLost) blur();
             return wasPressed;
         }
@@ -597,7 +631,19 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
     // and capture coordinates stay unchanged for both layout directions.
     float spread=track.w/std::max(1.f,plan.track.w);
     auto trackIndex=out.glassOverlay.size();
-    paintSurface(c,out,track,false,side ? GlassShape::rect(26) : GlassShape::capsule());
+    // Sample the local backdrop under a bottom bar. Deep blur draws in
+    // distant accent buttons, and regular glass boosts their chroma again.
+    auto trackContext=c;
+    if (plan.placement==TabBarPlacement::BottomBar && material.style==Glass::Style::Regular &&
+        glassStyle.variant.value_or(GlassVariant::Regular)==GlassVariant::Regular) {
+        const auto regular=makeGlassParams(GlassVariant::Regular,c.darkMode,{},c.materialStyle);
+        trackContext.optBlur*=.5f/regular.blurMix;
+        trackContext.optSaturation/=regular.saturation;
+    }
+    auto capturedSlot = isTab(active) ? plan.find(active.substr(1)) : nullptr;
+    const bool movingRail = !side && stretchesRail && capturedSlot && !capturedSlot->prominent;
+    auto railMotion=paintSurface(trackContext,out,track,movingRail,
+                                 side ? GlassShape::rect(26) : GlassShape::capsule());
     SurfaceMotion detached;
     if (side) {
         auto paint=[&](const std::string& id,Rect box) {
@@ -623,18 +669,26 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
     }
     if (internal::visible(plan.accessory) && accessory_) {
         detail::PaintRange mark(out);
-        paintSurface(c,out,plan.accessory,active == accessory);
+        auto motion=paintSurface(c,out,plan.accessory,active == accessory);
+        // The callback paints into the translated visual frame. Apply the
+        // remaining stretch once, to the complete two-line accessory.
+        detail::ControlContent content(out);
         ControlState s{.hovered=hovered_==accessory,.pressed=held_==accessory,.focused=focusId_==accessory && state_.focused,
                        .enabled=state_.enabled};
-        if (accessory_->content) accessory_->content(c,out,plan.accessory,s,plan.accessoryPlacement);
-        mark.apply(out,accessoryReveal_.value(),{});
+        if (accessory_->content)
+            accessory_->content(c,out,motion.translated(plan.accessory),s,plan.accessoryPlacement);
+        motion.apply(content,out);
+        mark.apply(out,accessoryReveal_.value()*clampf(accessoryOpacity,0,1),{});
     }
     for (auto& slot : plan.slots) if (slot.prominent) {
         detail::PaintRange mark(out);
         auto tab=find(slot.id);
         bool searchMotion=tab && tab->role==Tab::Role::Search;
         detached=paintSurface(c,out,slot.frame,key(slot.id)==active,{},{},searchMotion);
-        mark.apply(out,prominence_.value(),{});
+        float opacity=prominence_.value();
+        if(minimizedProminentIdentifier==slot.id)
+            opacity*=clampf((minimization.progress()-.15f)*4.f,0,1);
+        mark.apply(out,opacity,{});
         // Let the two surfaces meet without moving their hit targets.
         if (!side && out.glassOverlay.size()==trackIndex+2 && prominence_.value()>=.999f &&
             internal::visible(track) && !internal::visible(plan.accessory) && !internal::visible(exitingAccessory_)) {
@@ -665,6 +719,22 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
             }
         }
     }
+    detail::ControlContent railContent(out);
+    bool railApplied=false;
+    auto applyRail=[&] {
+        if (!movingRail || railApplied) return;
+        // The selected lens, both glyphs and their tint mask use the same
+        // center as the glass. Keep detached controls outside this range.
+        const auto& pose=railMotion.pose;
+        railContent.transform(out,track.center(),pose.contentScale(),{},nullptr,pose.offset);
+        railApplied=true;
+    };
+    auto positionContent = [&](Rect box) {
+        if (side || contentInset <= 0 || plan.track.w <= 0) return box;
+        float inset=std::min(contentInset,box.w*.2f)*(1-minimization.progress());
+        box.x+=(plan.track.center().x-box.center().x)*(2*inset/plan.track.w);
+        return box;
+    };
     Rect mask{};
     if (selected && !selected->prominent) {
         Rect slot = selection_.running() && !state_.pressed && !c.reducedMotion ?
@@ -673,8 +743,13 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
             if (side) slot.y=plan.track.center().y+(travel_.value-.5f)*slot.h;
             else slot.x=plan.track.center().x+(travel_.value-.5f)*slot.w;
         }
-        float inset=std::min({5.f,slot.w*.15f,slot.h*.15f});
+        slot=positionContent(slot);
+        float inset=std::min({side?5.f:std::max(0.f,selectionInset),slot.w*.15f,slot.h*.15f});
         Rect mark=slot.inset(inset);
+        if (!side && selectionExpansion>0) {
+            float room=std::min(mark.x-track.x,track.right()-mark.right())-inset;
+            mark=mark.inset(-std::max(0.f,std::min(selectionExpansion,room)),0);
+        }
         if (internal::visible(mark)) {
             auto tint=selectionColor.value_or(toolbarInk(c,c.darkMode ? .14f : .06f));
             if (lift<.99f) out.uiOverlayRects.push_back(makeRectCmd(c,mark,std::min(mark.w,mark.h)/2,
@@ -684,6 +759,7 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
         }
     }
     for (auto& slot : plan.slots) {
+        if (slot.prominent) applyRail();
         auto tab = find(slot.id);
         auto box = slot.frame;
         if (!tab || !internal::visible(box) || slot.opacity <= 0) continue;
@@ -693,7 +769,10 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                        .focused=state_.focused && focusId_==id,.enabled=state_.enabled && tab->enabled};
         detail::PaintRange mark(out);
         if (slot.prominent) box=detached.translated(box);
-        else if (!side && lift>0) box.x+=(box.center().x-plan.track.center().x)*(spread-1);
+        else if (!side) {
+            box=positionContent(box);
+            if (lift>0) box.x+=(box.center().x-plan.track.center().x)*(spread-1);
+        }
         if (c.showButtonFocusRings && s.focused)
             paintContact(c,out,box.inset(5),id,false,s,false);
         detail::ControlContent content(out);
@@ -713,14 +792,17 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 ink.w*=search ? touch_.contactInk(.19f) : touch_.symbolOpacity();
             if (follows) ink=normal;
             const auto firstText=out.texts.size();
-            bool showTitle = baseImage.empty() || (showsLabels && !slot.prominent &&
-                (side || (minimization.progress() < .6f && box.h >= 45)));
+            float titleVisibility=minimizedProminentIdentifier && !side ?
+                clampf(1-minimization.progress()*2.4f,0,1) : 1;
+            bool showTitle = baseImage.empty() || (showsLabels &&
+                (!slot.prominent || minimizedProminentIdentifier==slot.id) &&
+                (side || (minimization.progress() < .6f && titleVisibility>0 && box.h >= 45)));
             float font = side ? 16 : labelSize;
             float iconSize = std::min({imageSize,box.w*.72f,box.h*.65f});
             float iconScale=slot.prominent && !search && !c.reducedMotion && !reduced_
                 ? 1+.10f*touch_.effectivePress(active==id) : 1.f;
             float iconX = side ? (rtl ? box.right()-28 : box.x+28) : box.center().x;
-            float iconY = box.center().y - (!side && showTitle ? font*.7f : 0);
+            float iconY = box.center().y - (!side && showTitle ? font*.7f*titleVisibility : 0);
             size_t outlineIdx = SIZE_MAX;
             if (hasFillMask) {
                 outlineIdx = out.texts.size();
@@ -738,8 +820,9 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 float textX = side ? (rtl ? box.right()-50 : box.x+50) : box.center().x;
                 float textY = box.center().y + (side ? (subtitle ? -8.f : 0.f) : baseImage.empty() ? 0.f : iconSize*.58f);
                 float room = box.w - (side ? 70.f : 6.f);
-                auto text = internal::fit(renderer,tab->title,room,font,FontWeight::Semibold);
-                putTextCmd(c,out,text,textX,textY,font,FontWeight::Semibold,ink,
+                auto weight=side ? FontWeight::Semibold : labelWeight;
+                auto text = internal::fit(renderer,tab->title,room,font,weight);
+                putTextCmd(c,out,text,textX,textY,font,weight,internal::opacity(ink,titleVisibility),
                            side ? (rtl ? 2 : 0) : 1,2,internal::clip(box));
                 if (subtitle) putTextCmd(c,out,internal::fit(renderer,tab->subtitle,room,12,FontWeight::Regular),
                     textX,textY+17,12,FontWeight::Regular,theme.textSecondary,rtl ? 2 : 0,2,internal::clip(box));
@@ -779,6 +862,7 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
         putTextCmd(c,out,"sf:ellipsis",plan.more.center().x,plan.more.center().y,
                    imageSize,FontWeight::Semibold,theme.textPrimary,1,2,internal::clip(plan.more));
     }
+    applyRail();
     drawMenu(c,out,renderer);
 }
 } // namespace lg::ios

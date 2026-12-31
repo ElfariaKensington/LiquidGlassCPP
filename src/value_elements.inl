@@ -145,7 +145,7 @@ template<class D, class T, class Config> class ValueControl {
             float sy = 1 / std::sqrt(sx);
             if (vertical) std::swap(sx, sy);
             auto cmd = makeGlassCmd(c, r, std::min(r.h, r.w) / 2, variant, {}, {}, state_.hovered, state_.pressed,
-                                    c.showButtonFocusRings && state_.focused, 1, sx, sy);
+                                    c.showButtonFocusRings && showsFocusRing && state_.focused, 1, sx, sy);
             applyGlassOverride(cmd, style, variant == GlassVariant::LensKnob && c.windowActive);
             if (cmd.lensContentScale > 0) cmd.lensSoftness = 5.f * (1-t);
             detail::fadeBubble(cmd, t);
@@ -854,7 +854,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
     }
     void paintThumb(const ElementContext& c, DrawList& out, Rect slot, ControlState s) const {
         if (slot.w <= 0) return;
-        s.focused &= c.showButtonFocusRings;
+        s.focused &= c.showButtonFocusRings && showsFocusRing;
         Rect thumb = scaled(slot.inset(std::min({2.f, slot.w / 4, slot.h / 4})));
         if (drawThumb) drawThumb(c, out, thumb, s);
         else if (crystalTracking && config.useGlassThumb && trackingMode==TrackingMode::SelectOne &&
@@ -872,6 +872,7 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
             effect.radius = config.thumbRadius;
             effect.style = config.thumbGlass;
             if (config.activeColor) effect.style.fillColor = ink(*config.activeColor);
+            if (crystalTracking) s.focused = false;
             effect.draw(c, out, thumb, s);
         } else {
             (overlay ? out.uiOverlayRects : out.uiMainRects).push_back(makeRectCmd(c, thumb, resolveCornerRadius(config.thumbRadius, thumb.h),
@@ -980,10 +981,9 @@ class SegmentedControl : public detail::ValueControl<SegmentedControl, int, Segm
             track.style = config.trackGlass;
             if (config.trackColor) track.style.fillColor = ink(*config.trackColor);
             auto trackState=group;
-            if (crystalTracking) {
-                trackState.hovered=trackState.pressed=false;
-                trackState.focused &= c.showButtonFocusRings;
-            }
+            // The control draws its own focus outline. Do not outline the glass again.
+            if (crystalTracking) trackState.hovered=trackState.pressed=false;
+            trackState.focused &= !crystalTracking && c.showButtonFocusRings && showsFocusRing;
             track.draw(c, out, r, trackState);
             for (size_t i = 1; i < labels.size(); ++i) {
                 if (isSegmentSelected(i) || isSegmentSelected(i - 1) || slots[i].w <= 0) continue;

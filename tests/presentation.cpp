@@ -239,7 +239,33 @@ static void elasticDrag() {
         assert(alert.input(pointerEvent(InputEvent::MouseUp, grab.x + 200.f, grab.y)));
         ctx.reducedMotion = false;
 
-        // Clicking an action button activates it normally without dragging the alert.
+        // Dragging a button stretches its parent and child, without moving hit targets.
+        const Vec2 start=restBtn.center();
+        for (const auto delta : {Vec2{220,0},Vec2{0,-180}}) {
+            assert(alert.input(pointerEvent(InputEvent::MouseDown,start.x,start.y)));
+            alert.tick(.1f);
+            assert(alert.dragStretch().x==1 && alert.dragStretch().y==1);
+            assert(alert.input(pointerEvent(InputEvent::MouseMove,start.x+delta.x,start.y+delta.y)));
+            for (int i=0;i<30;++i) alert.tick(1.f/60);
+            dragged.clear();
+            alert.draw(ctx,dragged,renderer);
+            const auto stretch=alert.dragStretch();
+            assert(delta.x ? stretch.x>1.01f : stretch.y>1.01f);
+            assert(dragged.glassOverlay[0].shapes[0].stretchX==stretch.x);
+            assert(dragged.uiOverlayRects[0].w==restDimmer.w);
+            assert(alert.actionFrame(1)==restBtn && alert.frame()==restFrame);
+            if (delta.x) assert(dragged.uiOverlayRects[1].w>restBtnDrawW*stretch.x);
+            assert(alert.input(pointerEvent(InputEvent::MouseUp,start.x+delta.x,start.y+delta.y)));
+            assert(alert.isOpen() && fired==0);
+            for (int i=0;i<120;++i) alert.tick(1.f/60);
+            assert(!alert.isAnimating() && std::abs(alert.dragOffset().x)<.001f);
+        }
+        alert.input(pointerEvent(InputEvent::MouseDown,start.x,start.y));
+        alert.input(pointerEvent(InputEvent::MouseMove,start.x+120,start.y));
+        alert.tick(.1f,true);
+        assert(alert.dragStretch().x==1 && alert.dragStretch().y==1);
+        alert.input(InputEvent::signal(InputEvent::Cancel));
+        // A short tap still activates the original action exactly once.
         assert(alert.input(pointerEvent(InputEvent::MouseDown, restBtn.center().x, restBtn.center().y)));
         assert(alert.input(pointerEvent(InputEvent::MouseMove, restBtn.center().x + 4.f, restBtn.center().y)));
         assert(alert.input(pointerEvent(InputEvent::MouseUp, restBtn.center().x + 4.f, restBtn.center().y)));
@@ -252,6 +278,7 @@ static void elasticDrag() {
         sheet.size = {320, 200};
         Rect childRect{};
         bool childConsumed = false;
+        int moves=0, releases=0;
         sheet.content = [&](const ElementContext& c, DrawList& dl, Rect r, ControlState) {
             childRect = {r.x + 20.f, r.y + 20.f, 100.f, 28.f};
             dl.uiOverlayRects.push_back(makeRectCmd(c, childRect, 8.f, Vec4::hex(0x007aff)));
@@ -259,6 +286,8 @@ static void elasticDrag() {
                        FontWeight::Medium, Vec4::hex(0xffffff), 1, 2);
         };
         sheet.onInput = [&](const InputEvent& e) {
+            if (e.type==InputEvent::MouseMove) ++moves;
+            if (e.type==InputEvent::MouseUp) ++releases;
             if (e.type == InputEvent::MouseDown && childRect.contains({e.x, e.y})) {
                 childConsumed = true;
                 return true;
@@ -274,15 +303,18 @@ static void elasticDrag() {
         sheet.draw(ctx, dl);
         assert(!sheet.animating());
 
-        // Clicking child control is owned by onInput, not panel drag.
+        // A consumed press keeps child input ownership while the sheet follows.
         assert(sheet.input(pointerEvent(InputEvent::MouseDown, childRect.center().x, childRect.center().y)));
-        assert(childConsumed);
+        assert(childConsumed && !sheet.animating());
         assert(sheet.input(pointerEvent(InputEvent::MouseMove, childRect.center().x + 180.f, childRect.center().y)));
         ctx.time += 0.10f;
         dl.clear();
         sheet.draw(ctx, dl);
-        assert(std::abs(sheet.dragOffset().x) < 1e-4f);
+        assert(sheet.dragOffset().x>2 && sheet.dragStretch().x>1.01f && moves==1);
         assert(sheet.input(pointerEvent(InputEvent::MouseUp, childRect.center().x + 180.f, childRect.center().y)));
+        assert(releases==1);
+        for (int i=0;i<120;++i) sheet.tick(1.f/60);
+        assert(!sheet.animating());
 
         // Clicking empty sheet surface stretches and bounces on release.
         const Vec2 bg{sheet.frame().right() - 24.f, sheet.frame().bottom() - 24.f};

@@ -33,8 +33,8 @@ inline bool constantGlassInput(const DrawList& list, GlassInput input) {
     return true;
 }
 
-// sampleDualBlur uses just sharp and medium below 0.5. Rim bleed can
-// independently select the deep texture on menus and arrow popovers.
+// The bevel uses medium blur. Reserve the deeper samples for frosted
+// glass, including menu and popover layers.
 inline bool needsDeepBlur(std::span<const GlassCmdGPU> layer) {
     return std::any_of(layer.begin(), layer.end(), [](const auto& g) {
         return !(g.blurMix < .5f) || g.menuSurface || (g.shapeCount == 2 && g.shapes[1].radius < -.5f);
@@ -74,11 +74,11 @@ struct BlurRegion {
     bool empty() const { return left >= right || top >= bottom; }
 
     // Upper bounds from glass_frag: unit normal, interactive bevel,
-    // dispersion, 14pt rim bleed and the scroll-edge lip reflection.
+    // dispersion, 9pt rim bleed and the scroll-edge lip reflection.
     static Vec2 samplingReach(const GlassCmdGPU& g) {
         const float press = std::fabs(g.pressAmount);
         const float boost = 1.f + .22f * press + .04f * std::fabs(g.hoverAmount);
-        const float reach = std::max(14.f, std::fabs(g.refractionAmount) * boost +
+        const float reach = std::max(9.f, std::fabs(g.refractionAmount) * boost +
                                            std::fabs(g.dispersion) * (1.f + .35f * press));
         return {reach, g.refractionHeight < .5f ? std::max(reach, 41.f) : reach};
     }
@@ -146,15 +146,14 @@ struct BlurRegion {
     }
 };
 
-// Keep the original texture sizes, tap offsets and UV grid. Walk the kernel
-// chain backwards to include every input texel needed by the following pass.
+// Walk the kernel chain backwards to include every input texel needed by the following pass.
 // This also handles odd texture sizes and successive writes to the same mip.
 struct BlurPlan {
     enum Target { Source, HalfA, HalfB, QuarterA, QuarterB, EighthA, EighthB,
-                  SixteenthA, SixteenthB, ThirtySecondA, ThirtySecondB, TargetCount };
+                  SixteenthA, SixteenthB, ThirtySecondA, TargetCount };
 
     static constexpr int divisor(Target target) {
-        // Each resolution has an A/B pair after the full-resolution source.
+        // The A/B pairs start after the full-resolution source.
         return 1 << ((int(target) + 1) / 2);
     }
     struct Pass {
@@ -202,20 +201,23 @@ struct BlurPlan {
                     add(EighthB, 1.50f * scale, true);
                     add(QuarterB, 1.65f * scale, true);
                 }
-            } else if (use32) {
-                add(SixteenthA, 2.f);
-                add(ThirtySecondA, 2.f);
-                add(ThirtySecondB, 2.f, true);
-                add(ThirtySecondA, 2.2f, true);
-                add(SixteenthB, 2.2f, true);
-                add(EighthB, 2.f, true);
-                add(QuarterB, 1.8f, true);
             } else {
-                add(SixteenthA, 2.f);
-                add(SixteenthB, 2.2f, true);
-                add(SixteenthA, 2.5f, true);
-                add(EighthB, 2.2f, true);
-                add(QuarterB, 2.f, true);
+                // Retain a local frost in EighthB for compact glass. Keep
+                // downsampling the same image for the wider panel diffusion.
+                if (scale >= 1.5f) {
+                    add(SixteenthA, 1.6f);
+                    add(EighthB, .64f * scale, true);
+                } else {
+                    add(QuarterA, 1.16f * scale, true);
+                    add(EighthB, 1.f);
+                }
+                add(SixteenthA, 1.6f);
+                if (use32) {
+                    add(ThirtySecondA, 1.6f);
+                    add(SixteenthB, .87f * scale, true);
+                }
+                add(EighthA, (use32 ? .8f : 1.5f) * scale, true);
+                add(QuarterB, 1.5f, true);
             }
         }
 

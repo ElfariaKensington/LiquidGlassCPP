@@ -9,10 +9,14 @@ class SearchBar : public SearchField {
     enum class Part { None, Field, Search, Cancel, Bookmark, Results, Scopes };
     Part captured_ = Part::None;
     Spring1D fieldLift_{0,.20f,.82f};
+    GlassInteractionState fieldPull_;
     float fieldTime_=0;
     Vec2 contact_{};
     Button search_, cancel_, bookmark_, results_;
     bool scrolled_ = false;
+    // A search can stay open after the editor relinquishes keyboard focus.
+    // Do not reclaim the cancel slot when a different control is pressed.
+    bool searchActive_ = false;
     static void configure(Button& button, const char* symbol) {
         button.overlay = true;
         button.searchMotion = true;
@@ -56,7 +60,8 @@ class SearchBar : public SearchField {
     }
     void stopTracking() {
         captured_ = Part::None;
-        fieldLift_.snap(0);
+        fieldPull_.reset();
+        if(!stretchesField) fieldLift_.snap(0);
         fieldTime_=0;
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_}) b->blur();
         scopes.blur();
@@ -74,6 +79,9 @@ public:
     float spacing = 8, minimumFieldWidth = 100;
     std::string prompt;
     SegmentedControl scopes;
+    // Optional coordinated transition for the field, cancel button and scopes.
+    float reveal = 1;
+    bool stretchesField = false; // Move the editor and its glass as a unit.
     std::function<void()> onBookmark, onResults;
     std::function<bool(Rect,Vec2)> hitTest;
 
@@ -92,10 +100,11 @@ public:
         configure(results_,"sf:list.bullet");
         scopes.overlay = true;
     }
+    bool searchActive() const { return searchActive_ || SearchField::state().focused; }
     Rect bounds() const {
         if (!config.visible) return {};
         auto r = frame;
-        if (r.w <= 0) r.w = SearchField::state().focused ? config.focusedWidth : config.width;
+        if (r.w <= 0) r.w = searchActive() ? config.focusedWidth : config.width;
         if (r.h <= 0) r.h = config.height;
         return r;
     }
@@ -105,7 +114,7 @@ public:
                                                                    SearchBarPlacement::Stacked;
     }
     bool minimized() const {
-        return !SearchField::state().focused && (placement()==SearchBarPlacement::IntegratedButton ||
+        return !searchActive() && (placement()==SearchBarPlacement::IntegratedButton ||
             (scrolled_ && hidesSearchBarWhenScrolling && placement()==SearchBarPlacement::Stacked) ||
             bounds().w < minimumFieldWidth);
     }
@@ -124,15 +133,20 @@ public:
             return slot;
         };
         if (minimized()) { plan.search=take(); return plan; }
-        bool focused = SearchField::state().focused;
+        bool active = searchActive();
         if (!prompt.empty()) plan.prompt = {r.x,r.y-24,r.w,20};
         if (showsScopeBar && !scopes.labels.empty()) plan.scopes={r.x,r.bottom()+gap,r.w,scopes.config.height};
         auto fits = [&] { return r.w >= side+gap+std::max(60.f,minimumFieldWidth); };
-        if ((showsCancelButton || (automaticallyShowsCancelButton && focused)) && fits()) plan.cancel=take();
+        if ((showsCancelButton || (automaticallyShowsCancelButton && active)) && fits()) {
+            plan.cancel=take();
+            float returning=(side+gap)*(1-clampf(reveal,0,1));
+            r.w+=returning;
+            if (rtl) r.x-=returning;
+        }
         if (showsSearchResultsButton && fits()) plan.results=take();
         if (showsBookmarkButton && fits()) plan.bookmark=take();
         if (placement()==SearchBarPlacement::IntegratedCentered) {
-            float w = std::min(r.w,focused ? config.focusedWidth : config.width);
+            float w = std::min(r.w,active ? config.focusedWidth : config.width);
             r.x += (r.w-w)/2;
             r.w=w;
         }
@@ -147,15 +161,17 @@ public:
         if (!internal::visible(bounds())) return;
         editorFrame_=bounds();
         SearchField::focus();
+        if (SearchField::state().focused) searchActive_=true;
         arrange();
     }
     void blur() { stopTracking(); SearchField::blur(); }
     void setEnabled(bool value) {
-        if (!value) stopTracking();
+        if (!value) { stopTracking(); searchActive_=false; }
         SearchField::setEnabled(value);
         scopes.setEnabled(value);
     }
     void cancelSearch() {
+        searchActive_=false;
         blur();
         if (clearsOnCancel && !value().empty()) {
             setValue({});
@@ -183,7 +199,7 @@ public:
                 input(E::signal(E::Cancel));
                 return true;
             }
-            if (e.keyCode==KeyCode::Escape && state().focused) { cancelSearch(); return true; }
+            if (e.keyCode==KeyCode::Escape && searchActive()) { cancelSearch(); return true; }
             return SearchField::input(e,seconds);
         }
         if (e.type!=E::MouseDown && e.type!=E::MouseMove && e.type!=E::MouseUp && e.type!=E::PointerLeave)
@@ -203,9 +219,17 @@ public:
         }
         if (part==Part::Scopes) return scopes.input(e);
         if (part==Part::Field) {
+            if(stretchesField) {
+                Vec2 pt{e.x,e.y};
+                if(e.type==E::MouseDown) fieldPull_.onPointerDown(pt);
+                if(e.type==E::MouseMove) fieldPull_.onPointerMove(pt,hit==Part::Field,layout().field);
+                if(e.type==E::MouseUp) fieldPull_.onPointerUp(pt,false,layout().field);
+            }
             if (e.type==E::MouseDown) fieldTime_=0;
             if (e.type!=E::PointerLeave) contact_={e.x,e.y};
-            return SearchField::input(e,seconds);
+            bool handled=SearchField::input(e,seconds);
+            if (SearchField::state().focused) searchActive_=true;
+            return handled;
         }
         auto* b=button(part);
         if (!b) return false;
@@ -223,6 +247,7 @@ public:
     }
     void tick(float seconds,bool reducedMotion = false) {
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_}) b->tick(seconds,reducedMotion);
+        if (stretchesField) fieldPull_.stepControl(seconds,config.glass.effectIsInteractive.value_or(true),reducedMotion,DragStretchStyle::Liquid,false);
         if (seconds>0) {
             bool held=captured_==Part::Field && config.glass.effectIsInteractive.value_or(true);
             fieldLift_.target=held && !reducedMotion;
@@ -235,7 +260,7 @@ public:
         SearchField::tick(seconds);
     }
     bool needsAnimation() const {
-        return fieldLift_.moving() || (fieldLift_.target>0 && fieldTime_<.55f) ||
+        return (stretchesField && fieldPull_.moving()) || fieldLift_.moving() || (fieldLift_.target>0 && fieldTime_<.55f) ||
                search_.needsAnimation() || cancel_.needsAnimation() || bookmark_.needsAnimation() ||
                results_.needsAnimation() || scopes.needsAnimation() || searchPending();
     }
@@ -244,17 +269,27 @@ public:
         auto l = layout();
         auto& surfaces=overlay ? out.glassOverlay : out.glassMain;
         auto first=surfaces.size();
+        detail::ControlContent editorContent(out);
         if (internal::visible(l.field)) SearchField::draw(c,out,renderer);
         bool single=surfaces.size()==first+1 && surfaces[first].shapeCount==1;
         float lift=clampf(fieldLift_.value,0,1);
-        if(single && (lift>0 || captured_==Part::Field) && config.glass.effectIsInteractive.value_or(true)) {
+        if(single && (lift>0 || captured_==Part::Field || (stretchesField && fieldPull_.moving())) && config.glass.effectIsInteractive.value_or(true)) {
             auto& field=surfaces[first];
             if (c.reducedMotion || !c.windowActive) lift=0;
             field.shapes[0].scale=1+.044f*lift;
+            if (stretchesField) {
+                auto pose=fieldPull_.buttonPose(l.field,c.windowActive && !c.reducedMotion,DragStretchStyle::Liquid);
+                pose.scale=field.shapes[0].scale;
+                field.shapes[0].cx+=pose.offset.x;
+                field.shapes[0].cy+=pose.offset.y;
+                field.shapes[0].stretchX=pose.stretch.x;
+                field.shapes[0].stretchY=pose.stretch.y;
+                editorContent.transform(out,l.field.center(),pose.contentScale(),{},&field,pose.offset);
+            }
             detail::placeGlassShine(field,contact_);
             if(lift>0 && field.hdrPressShine>0 && !c.darkMode){
                 // The long surface collects a narrow highlight at the finger.
-                // Keep the text editor, caret and selection in layout space.
+                // Hit testing and text selection use resting coordinates.
                 float flash=clampf((.54f-fieldTime_)/.22f,0,1);
                 field.contactExposure=1-toolbarGlassCeiling(field,1+(.22f+.10f*flash)*lift);
                 field.hdrPressShine=0;
@@ -264,8 +299,12 @@ public:
             l.prompt.center().x,l.prompt.center().y,13,FontWeight::Regular,themeFor(c).textSecondary,1,overlay?2:1);
         auto firstIcon=out.texts.size();
         for (auto* b : {&search_,&cancel_,&bookmark_,&results_})
-            if (internal::visible(b->frame)) b->draw(c,out,&renderer);
-        if (single && internal::visible(l.cancel) && surfaces.size()==first+2 &&
+            if (internal::visible(b->frame)) {
+                detail::PaintRange part(out);
+                b->draw(c,out,&renderer);
+                if (b==&cancel_) part.apply(out,clampf((reveal-.7f)/.3f,0,1),{});
+            }
+        if (reveal>=.999f && single && internal::visible(l.cancel) && surfaces.size()==first+2 &&
             !internal::visible(l.bookmark) && !internal::visible(l.results) && !c.reducedMotion) {
             auto& field=surfaces[first];
             auto& button=surfaces.back();
@@ -299,7 +338,11 @@ public:
                 surfaces.pop_back();
             }
         }
-        if (internal::visible(l.scopes)) scopes.draw(c,out);
+        if (internal::visible(l.scopes)) {
+            detail::PaintRange part(out);
+            scopes.draw(c,out);
+            part.apply(out,clampf(reveal,0,1),{});
+        }
     }
 };
 } // namespace lg::ios

@@ -297,6 +297,32 @@ static void menus() {
     assert(highlights==0 && !menu.needsAnimation());
 }
 
+static void tabBackdrop() {
+    ios::TabBar bar;
+    bar.frame={16,700,370,62};
+    bar.setTabs({{"a","First","sf:heart"},{"b","Second","sf:clock"}});
+    auto track=[&](ElementContext c) {
+        DrawList out;
+        bar.draw(c,out);
+        assert(!out.glassOverlay.empty());
+        return out.glassOverlay.front();
+    };
+    for (bool dark : {false,true}) {
+        auto g=track({.darkMode=dark});
+        assert(std::abs(g.blurMix-.5f)<.0001f && std::abs(g.saturation-1.f)<.0001f);
+    }
+    bar.glassStyle.blurMix=.85f;
+    bar.glassStyle.saturation=1.25f;
+    auto custom=track({});
+    assert(custom.blurMix==.85f && custom.saturation==1.25f);
+    bar.glassStyle={};
+    bar.material=ios::Glass::clear();
+    assert(track({}).blurMix==makeGlassParams(GlassVariant::Clear,false).blurMix);
+    bar.material=ios::Glass::regular();
+    bar.preferredPlacement=ios::TabBarPlacement::TopBar;
+    assert(track({}).blurMix==makeGlassParams(GlassVariant::Regular,false).blurMix);
+}
+
 static void crystalGlide() {
     ios::TabBar bar;
     bar.frame={20,640,362,63};
@@ -458,9 +484,152 @@ static void morphingMenus() {
     assert(sawOutline && sawFill);
 }
 
+static void tabSpacing() {
+    ios::TabBar bar;
+    bar.frame={20,792,362,62};
+    bar.setTabs({{"a","First"},{"b","Second"},{"c","Third"},{"d","Fourth"}});
+    const auto left=bar.layout().find("a")->frame;
+    bar.contentInset=12;
+    bar.selectionInset=4;
+    bar.selectionExpansion=9;
+    bar.labelWeight=FontWeight::Medium;
+    DrawList out;
+    bar.draw({},out);
+    assert(bar.layout().find("a")->frame==left);
+    assert(out.texts.front().x==left.center().x+9);
+    assert(out.texts.front().weight==FontWeight::Medium);
+    assert(out.uiOverlayRects.front().x==left.x+4);
+    assert(out.uiOverlayRects.front().w==left.w+10);
+    bar.direction=ios::LayoutDirection::RightToLeft;
+    out.clear();
+    bar.draw({},out);
+    assert(out.texts.front().x==bar.frame.right()-left.w/2-9);
+    bar.minimization.setMinimized(true,false);
+    out.clear();
+    bar.draw({},out);
+    assert(out.uiOverlayRects.front().w==bar.frame.h-8);
+}
+
+// The player must remain disjoint from both halves of the rail, even
+// on the way back to the expanded layout or after a rapid reversal.
+static void inlineAccessoryMotion() {
+    for (bool rtl : {false,true}) {
+        ios::TabBar bar;
+        bar.frame={20,792,362,62};
+        bar.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        bar.setTabs({{"a","First"},{"b","Second"},{"c","Third"},{"d","Fourth"}});
+        bar.minimizedProminentIdentifier="d";
+        bar.setBottomAccessory(ios::TabAccessory{.action=[] {},.height=48});
+        bar.select("c");
+        settle(bar);
+        auto start=bar.layout();
+        auto separate=[](Rect a,Rect b){
+            return a.right()<=b.x || b.right()<=a.x || a.bottom()<=b.y || b.bottom()<=a.y;
+        };
+        for (int step=0;step<164;++step) {
+            if (step==0 || step==13) bar.minimization.setMinimized(true);
+            if (step==8 || step==85) bar.minimization.setMinimized(false);
+            bar.tick(1.f/120);
+            const auto layout=bar.layout();
+            assert(layout.slots.size()==4);
+            assert(separate(layout.accessory,layout.track));
+            assert(separate(layout.accessory,layout.find("d")->frame));
+            if (step==0) {
+                for(auto &item:layout.slots)
+                    assert(std::abs(item.frame.x-start.find(item.id)->frame.x)<5);
+            }
+            if(step==83)assert(layout.find("d")->prominent && layout.find("c")->opacity==1);
+        }
+        settle(bar);
+        auto end=bar.layout();
+        assert(start.track==end.track && start.accessory==end.accessory);
+        assert(!end.find("d")->prominent);
+        // Minimization does not resize the expanded rail when an external
+        // presentation takes over the accessory.
+        bar.accessoryOpacity=0;
+        DrawList dl;
+        bar.draw({},dl);
+        assert(bar.layout().accessory==start.accessory);
+    }
+    ios::SearchBar search;
+    search.frame={20,90,362,38};
+    search.showsCancelButton=true;
+    search.showsScopeBar=true;
+    search.scopes.labels={"A","B"};
+    auto end=search.layout();
+    for(int i=0;i<=12;++i){
+        search.reveal=i/12.f;
+        auto layout=search.layout();
+        assert(layout.scopes==end.scopes && layout.cancel==end.cancel);
+        assert(layout.field.w>=end.field.w && layout.field.w<=search.frame.w);
+    }
+}
+
+// Compare the captured accessory's paint commands to its actual glass in
+// both placements, during cross-axis drag, cancellation and spring return.
+static void accessoryContentMotion() {
+    for (bool compact : {false,true}) for (bool rtl : {false,true}) {
+        ios::TabBar bar;
+        bar.frame={20,792,362,62};
+        bar.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        bar.setTabs({{"a","First"},{"b","Second"},{"c","Third"},{"d","Fourth"}});
+        bar.minimizedProminentIdentifier="d";
+        bar.setBottomAccessory(ios::TabAccessory{
+            .content=[](const auto& c,auto& out,Rect box,auto,auto){
+                for (int i=0;i<2;++i)
+                    putTextCmd(c,out,"Row",box.x+40,box.center().y-7+14*i,13,FontWeight::Medium,
+                               {0,0,0,1},0,2,{box.x+40,box.y,box.w-70,box.h});
+            },.action=[] {},.height=48});
+        bar.minimization.setMinimized(compact,false);
+        settle(bar);
+        auto rest=bar.layout().accessory;
+        auto origin=rest.center();
+        auto near=[](float a,float b){ return std::abs(a-b)<.002f; };
+        auto draw=[&](bool reduced=false) {
+            DrawList dl;
+            ElementContext context;
+            context.reducedMotion=reduced;
+            bar.draw(context,dl);
+            assert(bar.layout().accessory==rest);
+            auto g=dl.glassOverlay.at(1).shapes[0];
+            float sx=g.scale*g.stretchX, sy=g.scale*g.stretchY;
+            int i=0;
+            for(auto& t:dl.texts) if(t.text=="Row"){
+                assert(near(t.x,g.cx+(40-rest.w/2)*sx) && near(t.y,g.cy+(-7+14*i)*sy));
+                assert(near(t.drawScale,sx) && near(t.drawScaleY ? t.drawScaleY : t.drawScale,sy));
+                assert(near(t.clipRect.x,t.x) && near(t.clipRect.y,g.cy-rest.h/2*sy));
+                assert(near(t.clipRect.z,(rest.w-70)*sx) && near(t.clipRect.w,rest.h*sy));
+                ++i;
+            }
+            assert(i==2);
+            return Vec2{g.cx-origin.x,g.cy-origin.y};
+        };
+        assert(bar.input(event(E::MouseDown,origin)));
+        for (float dx : {88.f,-90.f}) {
+            assert(bar.input(event(E::MouseMove,origin+Vec2{dx,43})));
+            for (int i=0;i<24;++i) { bar.tick(1.f/120); draw(); }
+            assert(draw().x*dx>100 && draw().y>1);
+        }
+        assert(bar.input(event(E::Cancel)));
+        bar.tick(1.f/120);
+        assert(draw().x<-1);
+        for (int i=0;i<80;++i) { bar.tick(1.f/120); draw(); }
+        assert(near(draw().x,0) && near(draw().y,0));
+        assert(bar.input(event(E::MouseDown,origin)));
+        assert(bar.input(event(E::MouseMove,origin+Vec2{70,60})));
+        bar.tick(1.f/120,true);
+        auto fixed=draw(true);
+        assert(fixed.x==0 && fixed.y==0);
+    }
+}
+
 int main() {
+    accessoryContentMotion();
+    inlineAccessoryMotion();
+    tabSpacing();
     policies();
     tabs();
+    tabBackdrop();
     crystalGlide();
     toolbars();
     spacesAndRoles();

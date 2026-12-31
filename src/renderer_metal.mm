@@ -75,14 +75,17 @@ Image loadImage(std::span<const uint8_t> encoded) {
     }
 }
 
+enum class TextCoverage : uint8_t { Standard, Toolbar, OverlayToolbar, MobileLabel };
+constexpr float textPaddingPt = 2.f;
+
 template<class String>
 struct TextKey {
     String text;
     int size10; // sizePt * 10
     uint8_t weight;
-    uint8_t toolbarCoverage;
+    TextCoverage coverage;
     template<class T> bool operator==(const TextKey<T>& o) const {
-        return size10 == o.size10 && weight == o.weight && toolbarCoverage == o.toolbarCoverage && text == o.text;
+        return size10 == o.size10 && weight == o.weight && coverage == o.coverage && text == o.text;
     }
 };
 
@@ -94,7 +97,7 @@ struct TextRunKeyHash {
     template<class T> size_t operator()(const TextKey<T>& k) const {
         size_t h = std::hash<std::string_view>{}(k.text);
         h ^= (size_t)k.size10 * 2654435761u + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= (size_t)k.toolbarCoverage << 16;
+        h ^= (size_t)k.coverage << 16;
         h ^= (size_t)k.weight * 1315423911u;
         return h;
     }
@@ -364,7 +367,7 @@ struct MetalRenderer::Impl {
     }
 
     CTLineRef createLine(const std::string& text, int size10, FontWeight weight,
-                         uint8_t toolbarCoverage, float rasterScale) {
+                         TextCoverage coverage, float rasterScale) {
         const auto nsWeight = fontWeight(weight);
         PlatformFont* font = sharedMetalState().fontFor(size10, (uint8_t)weight, nsWeight);
         NSString* str = [NSString stringWithUTF8String:text.c_str()];
@@ -374,20 +377,21 @@ struct MetalRenderer::Impl {
             NSForegroundColorAttributeName: [PlatformColor whiteColor]
         };
         // Strengthen the ink without changing glyph advances or truncation.
-        if (toolbarCoverage && rasterScale >= 1.5f && weight == FontWeight::Regular) {
+        if ((coverage == TextCoverage::Toolbar || coverage == TextCoverage::OverlayToolbar) &&
+            rasterScale >= 1.5f && weight == FontWeight::Regular) {
             attrs = @{ NSFontAttributeName: font, NSForegroundColorAttributeName: [PlatformColor whiteColor],
-                       NSStrokeWidthAttributeName: @(toolbarCoverage == 2 ? -1.30 : -0.94) };
+                       NSStrokeWidthAttributeName: @(coverage == TextCoverage::OverlayToolbar ? -1.30 : -0.94) };
         }
         NSAttributedString* astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
         return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
     }
 
     const CachedTextRun& prepareText(const std::string& text, float sizePt, FontWeight weight,
-                                     uint8_t toolbarCoverage, bool measureOnly = false) {
+                                     TextCoverage coverage, bool measureOnly = false) {
         if (!atlas) atlas = sharedMetalState().atlasForScale(scale);
         constexpr int kAtlasSize = SharedTextAtlas::kAtlasSize;
         int size10 = (int)std::round(sizePt * 10.0f);
-        TextLookup lookup{text, size10, (uint8_t)weight, toolbarCoverage};
+        TextLookup lookup{text, size10, (uint8_t)weight, coverage};
         auto it = atlas->cache.find(lookup);
         if (it != atlas->cache.end() && (it->second.ready || measureOnly)) return it->second;
         auto* existing = it == atlas->cache.end() ? nullptr : &it->second;
@@ -395,7 +399,7 @@ struct MetalRenderer::Impl {
         if (existing) sizePt = existing->sizePt;
         auto reserveRun = [&](int w, int h) -> CachedTextRun& {
             if (existing) return *existing;
-            return atlas->place({text, size10, (uint8_t)weight, toolbarCoverage}, w, h, rasterScale, sizePt);
+            return atlas->place({text, size10, (uint8_t)weight, coverage}, w, h, rasterScale, sizePt);
         };
 
         // Use the same analytic masks as GL and D3D for library artwork.
@@ -419,7 +423,7 @@ struct MetalRenderer::Impl {
 #endif
                 if (img) {
                     CGSize sz = img.size;
-                    float padPt = 2.0f;
+                    constexpr float padPt = textPaddingPt;
                     wPx = std::max(2, (int)std::ceil((sz.width + padPt * 2.0) * rasterScale));
                     hPx = std::max(2, (int)std::ceil((sz.height + padPt * 2.0) * rasterScale));
                     std::vector<uint8_t> rgba((size_t)wPx * hPx * 4, 0);
@@ -453,11 +457,11 @@ struct MetalRenderer::Impl {
             return run;
         }
 
-        CTLineRef line = createLine(text, size10, weight, toolbarCoverage, rasterScale);
+        CTLineRef line = createLine(text, size10, weight, coverage, rasterScale);
         CGFloat ascent = 0, descent = 0, leading = 0;
         double widthPt = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
 
-        float padPt = 2.0f;
+        constexpr float padPt = textPaddingPt;
         int wPx = std::clamp(int(std::ceil((widthPt + padPt * 2.0) * rasterScale)), 2, kAtlasSize - 4);
         int hPx = std::max(2, (int)std::ceil((ascent + descent + padPt * 2.0) * rasterScale));
         hPx = std::min(hPx, kAtlasSize - 4);
@@ -482,6 +486,8 @@ struct MetalRenderer::Impl {
                 break;
             }
         }
+        const bool smooth = coverage == TextCoverage::Standard ||
+                            (coverage != TextCoverage::MobileLabel && rasterScale < 1.5f);
         if (hasColor) {
             // Preserve emoji in tab titles. Ordinary white glyphs in the same
             // line are tinted by color_text_frag at draw time.
@@ -489,7 +495,7 @@ struct MetalRenderer::Impl {
             auto cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             auto ctx = CGBitmapContextCreate(rgba.data(), wPx, hPx, 8, wPx*4, cs,
                 (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
-            CGContextSetShouldSmoothFonts(ctx, !toolbarCoverage || rasterScale < 1.5f);
+            CGContextSetShouldSmoothFonts(ctx, smooth);
             CGContextScaleCTM(ctx, rasterScale, rasterScale);
             CGContextSetTextPosition(ctx, padPt, descent + padPt);
             CTLineDraw(line, ctx);
@@ -512,8 +518,8 @@ struct MetalRenderer::Impl {
         CGContextSetShouldAntialias(ctx, true);
         // Use grayscale coverage for Retina masks. Subpixel smoothing on a gray
         // bitmap overweights small regular labels after the second compositing pass.
-        CGContextSetAllowsFontSmoothing(ctx, !toolbarCoverage || rasterScale < 1.5f);
-        CGContextSetShouldSmoothFonts(ctx, !toolbarCoverage || rasterScale < 1.5f);
+        CGContextSetAllowsFontSmoothing(ctx, smooth);
+        CGContextSetShouldSmoothFonts(ctx, smooth);
         CGContextScaleCTM(ctx, rasterScale, rasterScale);
         CGContextSetTextPosition(ctx, padPt, descent + padPt);
         CTLineDraw(line, ctx);
@@ -582,7 +588,11 @@ struct MetalRenderer::Impl {
         };
         for (const auto& tc : calls) {
             if (tc.tier != tier || tc.text.empty()) continue;
-            const CachedTextRun& run = prepareText(tc.text, tc.sizePt, tc.weight, tc.toolbarCoverage ? (tc.tier == 2 ? 2 : 1) : 0);
+            auto coverage = TextCoverage::Standard;
+            if (tc.mobileLabel) coverage = TextCoverage::MobileLabel;
+            else if (tc.toolbarCoverage)
+                coverage = tc.tier == 2 ? TextCoverage::OverlayToolbar : TextCoverage::Toolbar;
+            const CachedTextRun& run = prepareText(tc.text, tc.sizePt, tc.weight, coverage);
             float dsX = tc.drawScale > 0.01f ? tc.drawScale : 1.0f;
             float dsY = tc.drawScaleY > 0.01f ? tc.drawScaleY : dsX;
             float wPt = run.wPt * dsX;
@@ -591,6 +601,11 @@ struct MetalRenderer::Impl {
             if (tc.align == 1) x0 -= wPt * 0.5f;
             else if (tc.align == 2) x0 -= wPt;
             float y0 = tc.y - hPt * 0.5f;
+            if (tc.mobileLabel) {
+                // The leading and trailing anchors refer to the line, excluding atlas padding.
+                x0 += (tc.align - 1) * textPaddingPt * dsX;
+                y0 -= dsY;
+            }
             if (tc.snapToPixels && std::fabs(dsX - 1.0f) < 0.001f && std::fabs(dsY - 1.0f) < 0.001f) {
                 x0 = std::round(x0 * scale) / scale;
                 y0 = std::round(y0 * scale) / scale;
@@ -732,7 +747,7 @@ struct MetalRenderer::Impl {
 
     void drawGlassCulled(id<MTLRenderCommandEncoder> enc, const std::vector<GlassCmdGPU>& cmds,
                          id<MTLTexture> sharp, id<MTLTexture> blurMed, id<MTLTexture> blurHeavy,
-                         Vec4 sourceRect = {}) {
+                         Vec4 sourceRect = {}, id<MTLTexture> localFrost = nil) {
         if (cmds.empty()) return;
         [enc setRenderPipelineState:pipeGlass];
         std::array<Vec4, 2> pass{sourceRect, darkBevel};
@@ -740,6 +755,7 @@ struct MetalRenderer::Impl {
         [enc setFragmentTexture:sharp atIndex:0];
         [enc setFragmentTexture:blurMed atIndex:1];
         [enc setFragmentTexture:blurHeavy atIndex:2];
+        [enc setFragmentTexture:(localFrost ? localFrost : blurHeavy) atIndex:3];
         for (const auto& g : cmds) {
             const auto b = detail::metalRasterBounds(g, pixelW, pixelH, scale);
             if (!setScissorBounds(enc, b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
@@ -1038,8 +1054,8 @@ void MetalRenderer::resize(int pixelW, int pixelH, float scaleFactor) {
 
 float MetalRenderer::measureTextWidth(const std::string& text, float sizePt, FontWeight weight) {
     return impl_->metrics().measure(text, sizePt, weight, [&] {
-        const auto& run = impl_->prepareText(text, sizePt, weight, 0, true);
-        return std::max(0.0f, run.wPt - 4.0f);
+        const auto& run = impl_->prepareText(text, sizePt, weight, TextCoverage::Standard, true);
+        return std::max(0.0f, run.wPt - 2 * textPaddingPt);
     });
 }
 
@@ -1242,7 +1258,8 @@ void MetalRenderer::renderPopup(void* handle, const DrawList& popup) {
             const bool skip = region.empty() || (!local && impl_->solidParent);
             auto medium = skip ? sharp : blur[detail::BlurPlan::HalfB];
             auto heavy = skip || !region.deep ? medium : blur[detail::BlurPlan::QuarterB];
-            impl_->drawGlassCulled(enc, batch, sharp, medium, heavy, local ? Vec4{} : parentRect);
+            auto frost = skip || !region.deep ? medium : blur[detail::BlurPlan::EighthB];
+            impl_->drawGlassCulled(enc, batch, sharp, medium, heavy, local ? Vec4{} : parentRect, frost);
         }
     };
     auto ui = [&](std::span<const UIRectCmdGPU> commands, std::span<const ImageCall> images,
@@ -1545,7 +1562,8 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
             } else copyScene(current, target);
             auto medium = region.empty() ? current : impl_->sceneBlur[detail::BlurPlan::HalfB];
             auto heavy = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medium;
-            impl_->drawGlassCulled(enc, layer, current, medium, heavy);
+            auto localFrost = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::EighthB] : medium;
+            impl_->drawGlassCulled(enc, layer, current, medium, heavy, {}, localFrost);
             if (hasFrost) impl_->drawGlassCulled(enc, frost->vertical, current, scratch, current);
             changes = {};
             if (!last && !hasFrost && layer.size() <= 8) {
@@ -1623,10 +1641,11 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                 }
                 auto medium = region.empty() ? sceneCur : impl_->sceneBlur[detail::BlurPlan::HalfB];
                 auto heavy = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::QuarterB] : medium;
+                auto localFrost = region.deep && !region.empty() ? impl_->sceneBlur[detail::BlurPlan::EighthB] : medium;
 
                 {
                     auto fgEnc = begin(drawable.texture, MTLLoadActionLoad);
-                    impl_->drawGlassCulled(fgEnc, layer, sceneCur, medium, heavy);
+                    impl_->drawGlassCulled(fgEnc, layer, sceneCur, medium, heavy, {}, localFrost);
                     if (hasFrost) impl_->drawGlassCulled(fgEnc, frost->vertical, sceneCur, scratch, sceneCur);
                     [fgEnc endEncoding];
                 }
@@ -1635,7 +1654,7 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                     id<MTLTexture> sceneNext = (sceneCur == impl_->midSceneTex) ? impl_->sceneTex : impl_->midSceneTex;
                     changes = {};
                     copyScene(sceneCur, sceneNext);
-                    impl_->drawGlassCulled(enc, layer, sceneCur, medium, heavy);
+                    impl_->drawGlassCulled(enc, layer, sceneCur, medium, heavy, {}, localFrost);
                     if (hasFrost) impl_->drawGlassCulled(enc, frost->vertical, sceneCur, scratch, sceneCur);
                     [enc endEncoding];
                     enc = nil;

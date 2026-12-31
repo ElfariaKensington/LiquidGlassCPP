@@ -48,31 +48,43 @@ struct ElasticPanelMotion {
 // bouncy spring return for modal alerts and floating sheets.
 struct ElasticPanelDrag {
     bool captured = false;
+    bool followsContent = false;
     Vec2 origin{};
     Vec2 pointer{};
     Spring2D offsetSpring{{0.f, 0.f}, 0.14f, 0.86f};
     Spring2D stretchSpring{{1.f, 1.f}, 0.14f, 0.86f};
 
     void reset() {
-        captured = false;
+        captured = followsContent = false;
         origin = pointer = {};
         offsetSpring.snap({0.f, 0.f});
         stretchSpring.snap({1.f, 1.f});
     }
     void onPointerDown(Vec2 pt, const ElasticPanelMotion& cfg = {}) {
+        followsContent = false;
         captured = true;
         origin = pointer = pt;
         offsetSpring.setTarget({0.f, 0.f});
         stretchSpring.setTarget(targetStretch(cfg));
     }
+    // The child retains capture. Alert actions can lift the panel on contact,
+    // while scrollable content waits for a drag.
+    void followContent(Vec2 pt, bool liftOnPress = false) {
+        onPointerUp();
+        followsContent = true;
+        captured = liftOnPress;
+        origin = pointer = pt;
+    }
     void onPointerMove(Vec2 pt, const ElasticPanelMotion& cfg = {}) {
+        if (followsContent && !captured && std::hypot(pt.x-origin.x,pt.y-origin.y)>5.f)
+            captured = true;
         if (!captured) return;
         pointer = pt;
         offsetSpring.setTarget(targetOffset(cfg));
         stretchSpring.setTarget(targetStretch(cfg));
     }
     void onPointerUp() {
-        captured = false;
+        captured = followsContent = false;
         offsetSpring.setTarget({0.f, 0.f});
         stretchSpring.setTarget({1.f, 1.f});
     }
@@ -341,11 +353,18 @@ public:
         using E = InputEvent;
         const bool lifecycle = e.type == E::FocusLost || e.type == E::FocusGained || e.type == E::Cancel;
         if (e.type == E::FocusLost || e.type == E::Cancel) drag_.cancel();
-        if (drag_.captured) {
-            if (e.type == E::MouseMove) { drag_.onPointerMove({e.x, e.y}, elasticMotion); return true; }
-            if (e.type == E::MouseUp) { drag_.onPointerMove({e.x, e.y}, elasticMotion); drag_.onPointerUp(); return true; }
+        const Vec2 point{e.x,e.y};
+        if (drag_.captured || drag_.followsContent) {
+            const bool owned = !drag_.followsContent;
+            if (e.type == E::MouseMove) drag_.onPointerMove(point, elasticMotion);
+            if (e.type == E::MouseUp) drag_.onPointerUp();
+            if (owned && (e.type == E::MouseMove || e.type == E::MouseUp)) return true;
         }
-        if (onInput && onInput(e)) return !lifecycle;
+        if (onInput && onInput(e)) {
+            if (visible_ && interactiveMotion && e.type == E::MouseDown && frame_.contains(point))
+                drag_.followContent(point);
+            return !lifecycle;
+        }
         if ((e.type == E::KeyDown && e.keyCode == KeyCode::Escape && dismissOnEscape) ||
             ((e.type == E::MouseDown || e.type == E::ContextMenu || e.type == E::MiddleMouseDown) &&
              dismissOnOutsideClick && !frame_.contains({e.x,e.y}))) dismiss();

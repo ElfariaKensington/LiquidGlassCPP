@@ -14,6 +14,135 @@ static void tap(auto& control,Rect r) {
     assert(control.input(pointer(E::MouseDown,r.center())));
     assert(control.input(pointer(E::MouseUp,r.center())));
 }
+static void alertLayout() {
+    Renderer renderer;
+    for (bool rtl : {false,true}) {
+        ios::Alert panel;
+        panel.appearance.rightToLeft=rtl;
+        AlertOptions options;
+        options.headline="Reset this clock?";
+        options.informativeText="This will restore the original shape, tint, and material.";
+        options.actions={{1,"Reset",AlertActionRole::Default},{2,"Cancel",AlertActionRole::Cancel}};
+        assert(panel.present(options,[](AlertResult){}));
+        ElementContext ctx{.vpW=rtl?320.f:402.f,.vpH=640};
+        ctx.reducedMotion=true;
+        DrawList out;
+        panel.draw(ctx,out,renderer);
+        const auto box=panel.bounds(), reset=panel.actionFrame(1), cancel=panel.actionFrame(2);
+        assert(box.w==(rtl?288:300) && reset.h==48 && reset.w==cancel.w);
+        assert(box.bottom()-reset.bottom()==14);
+        assert(std::min(reset.x,cancel.x)==box.x+14 && (reset.x<cancel.x)==rtl);
+        assert(out.texts.size()>=4 && out.texts.front().text==options.headline);
+        for (size_t i=0;i<out.texts.size()-2;++i) {
+            const auto& text=out.texts[i];
+            assert(text.align==(rtl?2:0));
+            assert(text.x==(rtl?box.right()-28:box.x+28));
+            assert(text.y<reset.y);
+        }
+        assert(out.texts.back().align==1);
+        for (const auto& text : out.texts) assert(text.mobileLabel && !text.toolbarCoverage);
+        const auto& title=out.texts.front();
+        const auto& message=out.texts[1];
+        assert(title.sizePt==17 && title.weight==FontWeight::Semibold);
+        assert(message.sizePt==15 && message.weight==FontWeight::Regular);
+        assert(title.y==box.y+34 && message.y==title.y+29);
+        const auto& primary=out.texts[out.texts.size()-2];
+        const auto& secondary=out.texts.back();
+        assert(primary.sizePt==17 && primary.weight==FontWeight::Semibold);
+        assert(secondary.sizePt==17 && secondary.weight==FontWeight::Medium);
+        assert(title.color==Vec4::hex(0) && message.color==title.color && secondary.color==title.color);
+        ctx.darkMode=true;
+        out={};
+        panel.draw(ctx,out,renderer);
+        assert(out.texts.front().color==Vec4::hex(0xffffff));
+    }
+}
+static void destructiveAction() {
+    Renderer renderer;
+    for (bool dark : {false,true}) {
+        ElementContext ctx{.vpW=402,.vpH=874};
+        ctx.darkMode=dark;
+        ctx.reducedMotion=true;
+        ios::Alert alert;
+        AlertOptions options;
+        options.actions={{1,"Remove",AlertActionRole::Destructive},{2,"Cancel",AlertActionRole::Cancel}};
+        AlertResult result;
+        assert(alert.present(options,[&](AlertResult r){result=r;}));
+        DrawList out;
+        alert.draw(ctx,out,renderer);
+        assert(out.glassOverlay.size()==3 && out.texts.size()==2);
+        const auto fill=out.glassOverlay[1].fillColor;
+        assert(fill.x>.7f && fill.y<.2f && fill.z<.2f && fill.w>.9f);
+        assert(out.texts[0].color==Vec4::hex(0xffffff) && out.texts[0].weight==FontWeight::Semibold);
+        assert(out.glassOverlay[2].fillColor.w<.2f);
+        auto key=E::signal(E::KeyDown);
+        key.keyCode=KeyCode::Return;
+        assert(alert.input(key) && result.kind==AlertResultKind::Cancelled && result.actionID==2);
+    }
+}
+static void anchoredConfirmation() {
+    Renderer renderer;
+    ios::ConfirmationDialog dialog;
+    dialog.anchored=true;
+    dialog.frame={110,620,160,44};
+    ElementContext ctx{.vpW=390,.vpH=720};
+    ctx.reducedMotion=true;
+    AlertOptions options;
+    options.actions={{2,"Cancel",AlertActionRole::Cancel},{1,"Remove",AlertActionRole::Destructive}};
+    AlertResult result;
+    int count=0;
+    auto present=[&] {
+        assert(dialog.present(options,[&](AlertResult r){result=r; ++count;}));
+        DrawList out;
+        dialog.draw(ctx,out,renderer);
+        assert(dialog.bounds().bottom()<dialog.frame.y && dialog.bounds().h==76);
+        assert(dialog.actionFrame(2)==Rect{} && dialog.actionFrame(1).y==dialog.bounds().y+14);
+        assert(out.texts.size()==1 && out.texts[0].text=="Remove" && out.texts[0].mobileLabel);
+    };
+    present();
+    assert(dialog.input(pointer(E::MouseDown,dialog.frame.center())));
+    assert(!dialog.isOpen());
+    assert(count==1 && result.actionID==2 && result.kind==AlertResultKind::Cancelled);
+    present();
+    auto enter=E::signal(E::KeyDown);
+    enter.keyCode=KeyCode::Return;
+    assert(dialog.input(enter) && count==2 && result.kind==AlertResultKind::Cancelled);
+    present();
+    tap(dialog,dialog.actionFrame(1));
+    assert(count==3 && result.actionID==1 && result.kind==AlertResultKind::Action);
+}
+static void sheetContentDrag() {
+    for (bool reduced : {false,true}) {
+        ios::Popover pop;
+        pop.frame={0,0,900,760};
+        pop.sourceView=Rect{420,90,40,40};
+        int downs=0,moves=0,ups=0;
+        pop.onContentInput=[&](const InputEvent& e,Rect) {
+            downs+=e.type==E::MouseDown;
+            moves+=e.type==E::MouseMove;
+            ups+=e.type==E::MouseUp;
+            return true;
+        };
+        assert(pop.present(false));
+        const auto box=pop.bounds();
+        assert(pop.input(pointer(E::MouseDown,box.center())));
+        assert(!pop.needsAnimation());
+        auto outside=box.center()+Vec2{220,0};
+        assert(pop.input(pointer(E::MouseMove,outside)));
+        for (int i=0;i<30;++i) pop.tick(1.f/60,reduced);
+        DrawList out;
+        ElementContext c{.vpW=900,.vpH=760};
+        c.reducedMotion=reduced;
+        pop.draw(c,out);
+        const auto& shape=out.glassOverlay.at(0).shapes[0];
+        assert(reduced ? shape.stretchX==1 : shape.stretchX>1.01f);
+        assert(pop.bounds()==box);
+        assert(pop.input(pointer(E::MouseUp,outside)));
+        assert(downs==1 && moves==1 && ups==1 && pop.isOpen());
+        for (int i=0;i<120;++i) pop.tick(1.f/60,reduced);
+        assert(!pop.needsAnimation());
+    }
+}
 static void sheetGeometry() {
     using D=ios::PresentationDetent;
     ios::Sheet sheet;
@@ -34,6 +163,10 @@ static void sheetGeometry() {
     assert(!sheet.setDetents({D::medium(),D::medium()}) && !sheet.setDetents({}));
     assert(sheet.present(false));
     assert(!sheet.present(false) && sheet.isOpen() && sheet.isModal());
+    sheet.focus();
+    DrawList surface;
+    sheet.draw({},surface);
+    assert(sheet.state().focused && surface.glassOverlay.at(0).focusAmount==0);
     assert(sheet.selectedDetentIdentifier()=="small");
     order=sheet.orderedDetents();
     assert(order.size()==5 && order[0].identifier=="small" && order[1].identifier=="medium" &&
@@ -191,6 +324,44 @@ static void search() {
     search.setEnabled(false);
     assert(!search.contains(search.layout().search.center()));
 }
+static void persistentCancel() {
+    Renderer renderer;
+    for (bool rtl : {false,true}) {
+        ios::SearchBar bar;
+        bar.frame={16,93,370,44};
+        bar.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        int cancels=0;
+        bar.onCancel=[&]{ ++cancels; };
+        assert(!bar.searchActive() && bar.layout().cancel.w==0);
+        tap(bar,bar.layout().field);
+        auto cancel=bar.layout().cancel;
+        assert(cancel.w==44 && bar.searchActive());
+        assert(bar.endEditing());
+        bar.blur();
+        assert(!bar.state().focused && bar.layout().cancel==cancel);
+        bar.input(E::signal(E::FocusLost));
+        assert(bar.layout().cancel==cancel);
+        for (bool dark : {false,true}) {
+            DrawList dl;
+            ElementContext c;
+            c.darkMode=dark;
+            bar.draw(c,dl,renderer);
+            assert(dl.glassOverlay.size()==2 && dl.texts.back().text=="sf:xmark");
+        }
+        bar.setValue("reef");
+        bar.input(pointer(E::MouseDown,cancel.center()));
+        bar.input(pointer(E::MouseUp,{180,12}));
+        assert(!cancels && bar.value()=="reef" && bar.layout().cancel==cancel);
+        tap(bar,cancel);
+        assert(cancels==1 && bar.value().empty() && !bar.searchActive() && bar.layout().cancel.w==0);
+        bar.focus();
+        bar.blur();
+        auto escape=E::signal(E::KeyDown); escape.keyCode=KeyCode::Escape;
+        assert(bar.input(escape) && cancels==2 && !bar.searchActive());
+        bar.showsCancelButton=true;
+        assert(bar.layout().cancel==cancel);
+    }
+}
 static void searchGlass() {
     Renderer renderer;
     for (bool rtl : {false,true}) {
@@ -268,6 +439,7 @@ static void dialogs() {
     menu.present(app.context());
     settle();
     assert(menu.presentedItemCount()==2 && !menu.presentedItem(2) && menu.presentedItemRect(2).w==0);
+    assert(!out.glassOverlay.empty());
     auto top=menu.presentedItemRect(0);
     assert(top.w>0 && menu.presentedItem(0)->label=="Select");
     app.onInput(pointer(E::MouseDown,top.center()));
@@ -303,7 +475,54 @@ static void dialogs() {
     assert(alert.promptFrame().h>=44);
     auto save=alert.actionFrame(1),cancel=alert.actionFrame(2);
     assert(save.w==cancel.w && save.h>=44 && save.x>cancel.x);
+    assert(save.x-cancel.right()==8);
+    assert(alert.appearance.surface.cornerRadius==40);
     assert(out.glassOverlay.size()>=3);
+    // Captured actions follow the pointer on both sides of the resting frame.
+    // Release outside disarms the action, and only the painted geometry moves.
+    auto pull=[&](auto& panel,int id) {
+        int before=callbacks;
+        auto r=panel.actionFrame(id);
+        auto glass=[&] {
+            return out.glassOverlay[out.glassOverlay.size()-2+size_t(id-1)];
+        };
+        app.onInput(pointer(E::MouseDown,r.center()));
+        for (float sign : {1.f,-1.f}) {
+            app.onInput(pointer(E::MouseMove,{r.center().x+sign*(r.w/2+60),r.center().y}));
+            for (int i=0;i<40;++i) frame();
+            auto g=glass();
+            const auto& shape=g.shapes[0];
+            assert(g.pressAmount>.98f && g.hdrPressShine>0 && g.hoverAmount<.01f);
+            // Undo the panel transform to check the child's independent drag budget.
+            const auto pivot=panel.bounds().center();
+            const auto scale=panel.dragStretch(), offset=panel.dragOffset();
+            assert(scale.x>1.01f && sign*offset.x>2);
+            const float localX=pivot.x+(shape.cx-pivot.x-offset.x)/scale.x;
+            const float travel=(localX-r.center().x)*sign;
+            assert(shape.stretchX>scale.x && shape.stretchY<scale.y);
+            if (panel.appearance.placement==AlertAppearance::Placement::Center) {
+                assert(travel>.5f && travel<.65f);
+                assert(std::abs(shape.scale-1)<.005f);
+            } else assert(travel>7 && travel<=8.01f);
+            assert(std::abs(g.pointerX-shape.cx-sign*shape.hx*shape.scale*shape.stretchX)<.1f);
+            assert(panel.actionFrame(id)==r);
+            assert((shape.stretchX/scale.x-1)*r.w<=4.81f);
+            if (panel.actionFrame(1).y==panel.actionFrame(2).y) {
+                float half=shape.hx*shape.scale*shape.stretchX/scale.x;
+                if (id==1) assert(localX-half>cancel.right());
+                else assert(localX+half<save.x);
+            }
+            auto& label=out.texts[out.texts.size()-2+size_t(id-1)];
+            assert(std::abs(label.x-shape.cx)<.1f && label.drawScale>label.drawScaleY);
+        }
+        app.onInput(pointer(E::MouseUp,{r.x-60,r.center().y}));
+        settle();
+        assert(panel.isOpen() && callbacks==before && glass().pressAmount<.01f);
+        assert(std::abs(glass().shapes[0].stretchX-1)<.001f);
+        assert(panel.dragOffset().len()<.001f && !panel.needsAnimation());
+    };
+    pull(alert,1);
+    pull(alert,2);
     // Pointer focus omits the ring. A hardware key can show it in the padding
     // around the glass action, outside its resting bounds.
     DrawList actions;
@@ -330,6 +549,7 @@ static void dialogs() {
     app.invalidate(dialog);
     settle();
     assert(dialog.bounds().bottom()<=800 && dialog.actionFrame(1).bottom()<dialog.actionFrame(2).y);
+    pull(dialog,2);
     app.onInput(pointer(E::MouseDown,{50,100}));
     app.onInput(pointer(E::MouseUp,{50,100}));
     settle();
@@ -339,10 +559,11 @@ static void dialogs() {
     app.invalidate(dialog);
     settle();
     assert(dialog.bounds().y>dialog.frame.bottom() && dialog.bounds().right()<=380);
+    assert(dialog.bounds().w==240 && dialog.actionFrame(1).w==212 && dialog.actionFrame(2)==Rect{});
     key.keyCode=KeyCode::Escape;
     app.onInput(key);
     settle();
-    assert(!dialog.isRendered() && callbacks==5);
+    assert(!dialog.isRendered() && callbacks==5 && result.kind==AlertResultKind::Cancelled && result.actionID==2);
     app.setViewport(320,370);
     dialog.anchored=false;
     for (int i=3;i<15;++i) options.actions.push_back({i,"Other"});
@@ -355,6 +576,7 @@ static void dialogs() {
     frame();
     app.onInput(pointer(E::MouseUp,p));
     assert(dialog.isOpen() && callbacks==5 && !covered);
+    assert(dialog.dragOffset().len()<.001f);
     app.onInput(key);
     settle();
     assert(callbacks==6 && !covered);
@@ -437,10 +659,15 @@ static void host() {
     assert(!app.wantsTextInput() && !secure.state().focused);
 }
 int main() {
+    alertLayout();
+    destructiveAction();
+    anchoredConfirmation();
+    sheetContentDrag();
     sheetGeometry();
     popovers();
     dialogs();
     search();
     searchGlass();
+    persistentCancel();
     host();
 }

@@ -65,6 +65,12 @@ struct AlertAppearance {
 // draw it after the host content. It owns the transient input and result only;
 // the recipient decides whether/how to remember suppression or perform actions.
 class AlertPresenter {
+protected:
+    static Vec4 mobileLabelColor(const ElementContext& ctx) {
+        if (ctx.custom && ctx.custom->theme.textPrimary) return *ctx.custom->theme.textPrimary;
+        return Vec4::hex(ctx.darkMode ? 0xffffff : 0x000000);
+    }
+private:
     static constexpr int none = -1, promptTarget = -2, suppressionTarget = -3;
     AlertOptions options_;
     AlertCompletion completion_;
@@ -77,6 +83,13 @@ class AlertPresenter {
     float scrollAtPress_ = 0;
     Rect frame_{}, viewport_{}, promptRect_{}, suppressionRect_{}, accessoryRect_{};
     std::vector<Rect> buttons_;
+    // Touch actions keep their resting hit regions while the glass moves.
+    std::vector<GlassInteractionState> actionMotion_;
+    void stepMotion(float seconds, bool reducedMotion) {
+        drag_.step(seconds, interactiveMotion, reducedMotion, elasticMotion);
+        for (auto& motion : actionMotion_)
+            motion.stepControl(seconds, interactiveMotion, reducedMotion, DragStretchStyle::Liquid);
+    }
     float scroll_ = 0, maxScroll_ = 0;
     bool closing_ = false, stepped_ = false;
     float openedAt_ = -1.f, closedAt_ = -1.f, closeStartP_ = 1.f, lastP_ = 0.f, lastTime_ = 0.f;
@@ -84,6 +97,7 @@ class AlertPresenter {
     AlertOptions closingOptions_;
     bool closingSuppression_ = false;
     ElasticPanelDrag drag_{};
+    int movingAction_ = none;
 
     static std::vector<std::string> wrap(Renderer& renderer, const std::string& value, float size, FontWeight weight, float width) {
         std::vector<std::string> lines;
@@ -91,18 +105,26 @@ class AlertPresenter {
         TextEditState text(value);
         size_t first = 0;
         while (first < value.size()) {
-            size_t last = first, afterSpace = first;
-            float used = 0;
+            size_t last = first;
             while (last < value.size() && value[last] != '\n') {
-                size_t next = text.nextChar(last);
-                float advance = renderer.measureTextWidth(value.substr(last,next-last),size,weight);
-                if (last != first && used+advance > width) {
-                    if (afterSpace > first) last = afterSpace;
+                // Shape each candidate line as a run. Summing rounded glyph
+                // widths loses kerning and can push a fitting word to the next line.
+                size_t end = value.find_first_of(" \t\n", last);
+                if (end == std::string::npos) end = value.size();
+                if (renderer.measureTextWidth(value.substr(first,end-first),size,weight) > width) {
+                    if (last == first) {
+                        // Split an oversized word only at a character boundary.
+                        last = text.nextChar(first);
+                        while (last < end) {
+                            size_t next = text.nextChar(last);
+                            if (renderer.measureTextWidth(value.substr(first,next-first),size,weight) > width) break;
+                            last = next;
+                        }
+                    }
                     break;
                 }
-                used += advance;
-                if (value[last]==' ' || value[last]=='\t') afterSpace = next;
-                last = next;
+                last = end;
+                while (last < value.size() && (value[last]==' ' || value[last]=='\t')) ++last;
             }
             std::string line = value.substr(first,last-first);
             while (!line.empty() && (line.back()==' ' || line.back()=='\t' || line.back()=='\r')) line.pop_back();
@@ -121,6 +143,13 @@ class AlertPresenter {
         if (!id) return none;
         for (size_t i=0;i<options_.actions.size();++i) if (options_.actions[i].id == *id) return int(i);
         return none;
+    }
+    // A popover dismisses on an outside tap. Keep the cancel action in the
+    // model for Escape, shortcuts and completion, but omit it from the rows.
+    bool hiddenCancel(const AlertOptions& opts, const AlertAction& item) const {
+        return appearance.touchLayout && appearance.placement==AlertAppearance::Placement::Anchored &&
+               item.role==AlertActionRole::Cancel && std::any_of(opts.actions.begin(),opts.actions.end(),
+                    [](const auto& a){return a.role!=AlertActionRole::Cancel;});
     }
     int defaultIndex() const {
         if (enabled(indexOf(options_.defaultActionID))) return indexOf(options_.defaultActionID);
@@ -163,6 +192,7 @@ class AlertPresenter {
         field_.blur(); field_.setValue({});
         field_.frame = {}; frame_ = {}; viewport_ = {};
         options_ = {};
+        actionMotion_.clear();
         buttons_.clear(); promptRect_ = suppressionRect_ = accessoryRect_ = {};
         pressed_ = focused_ = none; promptCaptured_ = pendingFocus_ = false; scroll_ = maxScroll_ = 0;
         completion(std::move(result));
@@ -188,7 +218,7 @@ class AlertPresenter {
         std::vector<int> targets;
         if (options_.prompt) targets.push_back(promptTarget);
         if (options_.suppression) targets.push_back(suppressionTarget);
-        for (size_t i=0;i<options_.actions.size();++i) if (enabled(int(i))) targets.push_back(int(i));
+        for (size_t i=0;i<options_.actions.size();++i) if (enabled(int(i)) && !hiddenCancel(options_,options_.actions[i])) targets.push_back(int(i));
         if (targets.empty()) return;
         auto it = std::find(targets.begin(),targets.end(),focused_);
         int i = it==targets.end() ? (reverse?0:-1) : int(it-targets.begin());
@@ -199,7 +229,7 @@ class AlertPresenter {
         if (viewport_.w<=0 || !viewport_.contains(point)) return none;
         if (options_.prompt && promptRect_.contains(point)) return promptTarget;
         if (options_.suppression && suppressionRect_.contains(point)) return suppressionTarget;
-        for (size_t i=0;i<buttons_.size();++i) if (enabled(int(i)) && buttons_[i].contains(point)) return int(i);
+        for (size_t i=0;i<buttons_.size();++i) if (enabled(int(i)) && buttons_[i].w>0 && buttons_[i].contains(point)) return int(i);
         return none;
     }
     static bool intersects(Rect a, Rect b) {
@@ -246,6 +276,7 @@ public:
         if (!isOpen()) return false;
         if (openedAt_ < 0.f || lastP_ < 0.999f) return true;
         if (interactiveMotion && drag_.animating()) return true;
+        for (const auto& motion : actionMotion_) if (motion.moving()) return true;
         if (options_.suppression) {
             const float target = suppressionChecked_ ? 1.f : 0.f;
             if (std::abs(suppressionAnim_ - target) > 0.001f) return true;
@@ -262,7 +293,7 @@ public:
     Vec2 dragOffset() const { return drag_.offset(); }
     Vec2 dragStretch() const { return drag_.stretch(); }
     void tick(float seconds, bool reducedMotion = false) {
-        drag_.step(seconds, interactiveMotion, reducedMotion, elasticMotion);
+        stepMotion(seconds,reducedMotion);
         stepped_ = true;
     }
     bool suppressionChecked() const { return suppressionChecked_; }
@@ -285,6 +316,8 @@ public:
         options_ = std::move(options); completion_ = std::move(completion);
         closing_ = false; stepped_ = false; openedAt_ = -1.f; prevDrawTime_ = -1.f; closingOptions_ = {};
         drag_.reset();
+        movingAction_ = none;
+        if (appearance.touchLayout && appearance.drawAction) actionMotion_.resize(options_.actions.size());
         session_ = std::make_shared<char>();
         suppressionChecked_ = options_.suppression && options_.suppression->checked;
         suppressionAnim_ = suppressionChecked_ ? 1.f : 0.f;
@@ -308,7 +341,11 @@ public:
         int index = indexOf(id);
         if (index == none) return false;
         options_.actions[index].enabled = enabledValue;
-        if (!enabledValue && pressed_==index) pressed_=none;
+        if (!enabledValue && size_t(index)<actionMotion_.size()) actionMotion_[index]={};
+        if (!enabledValue && pressed_==index) {
+            pressed_=none;
+            drag_.cancel();
+        }
         if (!enabledValue && focused_==index) cycle(false);
         return true;
     }
@@ -319,6 +356,7 @@ public:
             pressed_=none; promptCaptured_=false;
             touchScrolling_=canScroll_=false;
             drag_.cancel();
+            for (auto& motion : actionMotion_) motion.reset();
             if (options_.prompt) field_.input(event,seconds);
             if (auto handler=options_.accessory.input) handler(event,accessoryRect_);
             return false;
@@ -359,6 +397,10 @@ public:
             if (options_.dismissOnOutsideClick && !frame_.contains(point) && frame_.w>0) { dismiss(); return true; }
             pressed_=hit(point); promptCaptured_=pressed_==promptTarget;
             if (pressed_!=none) focus(pressed_);
+            for (size_t i=0;i<actionMotion_.size();++i) {
+                if (int(i)==pressed_) actionMotion_[i].onPointerDown(point);
+                else actionMotion_[i].reset();
+            }
             bool handled = false;
             if (promptCaptured_) { field_.input(event,seconds); handled = true; }
             else if (options_.accessory.input && viewport_.contains(point) && accessoryRect_.contains(point)) {
@@ -371,9 +413,19 @@ public:
             canScroll_ = appearance.touchLayout && maxScroll_>0 && !handled && frame_.contains(point);
             touchStart_ = point;
             scrollAtPress_ = scroll_;
-            if (!canScroll_ && interactiveMotion && pressed_==none && !handled && frame_.contains(point)) {
-                drag_.onPointerDown(point, elasticMotion);
+            movingAction_=none;
+            if (interactiveMotion && frame_.contains(point)) {
+                if (pressed_!=none || handled) {
+                    const bool alertAction=pressed_>=0 && appearance.touchLayout &&
+                        appearance.placement==AlertAppearance::Placement::Center && !canScroll_;
+                    drag_.followContent(point,alertAction);
+                    movingAction_=pressed_;
+                } else if (!canScroll_) drag_.onPointerDown(point,elasticMotion);
             }
+            return true;
+        }
+        if (event.type==E::PointerLeave) {
+            for (auto& motion : actionMotion_) if (!motion.captured) motion.reset();
             return true;
         }
         if (event.type==E::MouseMove || event.type==E::MouseUp) {
@@ -382,15 +434,28 @@ public:
                 touchScrolling_|=std::abs(dy)>5;
                 if (event.type==E::MouseUp) canScroll_=false;
                 if (touchScrolling_) {
+                    drag_.cancel();
+                    for (auto& motion : actionMotion_) motion.reset();
                     pressed_=none;
                     scroll_=clampf(scrollAtPress_-dy,0,maxScroll_);
                     return true;
                 }
             }
-            if (drag_.captured) {
-                drag_.onPointerMove(point, elasticMotion);
+            if (!actionMotion_.empty()) {
+                const int target=hit(point);
+                for (size_t i=0;i<actionMotion_.size() && i<buttons_.size();++i) {
+                    if (buttons_[i].w<=0) continue;
+                    auto& motion=actionMotion_[i];
+                    bool inside=int(i)==target && (pressed_==none || pressed_==target);
+                    if (event.type==E::MouseUp) motion.onPointerUp(point,inside,buttons_[i]);
+                    else motion.onPointerMove(point,inside,buttons_[i]);
+                }
+            }
+            if (drag_.captured || drag_.followsContent) {
+                const bool owned=!drag_.followsContent;
                 if (event.type==E::MouseUp) drag_.onPointerUp();
-                return true;
+                else drag_.onPointerMove(point,elasticMotion);
+                if (owned) return true;
             }
             if (promptCaptured_) field_.input(event,seconds);
             else if (options_.accessory.input && pressed_==none) {
@@ -417,7 +482,7 @@ public:
         prevDrawTime_ = ctx.time;
         lastTime_ = ctx.time;
         if (!isOpen() && !closing_) return;
-        if (!stepped_) drag_.step(dt, interactiveMotion, ctx.reducedMotion, elasticMotion);
+        if (!stepped_) stepMotion(dt,ctx.reducedMotion);
         stepped_ = false;
         float p = 1.f;
         if (isOpen()) {
@@ -450,36 +515,59 @@ public:
         const bool rtl=appearance.rightToLeft;
         const float left=rtl?safe.trailing:safe.leading;
         const float availableW=ctx.vpW-safe.leading-safe.trailing, availableH=ctx.vpH-safe.top-safe.bottom;
-        float margin=std::max(0.f,appearance.margin), width=std::min(appearance.width,std::max(0.f,availableW-2*margin));
+        const bool popover=touch && appearance.placement==AlertAppearance::Placement::Anchored;
+        const float preferredWidth=popover ? std::min(240.f,appearance.width) : appearance.width;
+        float margin=std::max(0.f,appearance.margin), width=std::min(preferredWidth,std::max(0.f,availableW-2*margin));
         float pad=clampf(appearance.padding,0,width*.25f), contentWidth=width-2*pad;
         if (contentWidth<=0 || availableH<=2*margin) { frame_ = {}; viewport_ = {}; return; }
         float gap=std::max(0.f,appearance.gap), iconSize=std::min(appearance.iconSize,contentWidth*.2f);
-        float headingWidth=std::max(1.f,contentWidth-iconSize-(iconSize>0?gap:0));
+        const bool plainTouch=touch && iconSize<=0;
+        const bool alert=plainTouch && appearance.placement==AlertAppearance::Placement::Center;
+        const bool destructiveAlert=alert && std::any_of(opts.actions.begin(),opts.actions.end(),
+            [](const auto& a){return a.role==AlertActionRole::Destructive;});
+        const bool leadingText=alert || (plainTouch && popover);
+        const bool centerText=plainTouch && !leadingText;
+        const bool hasText=!opts.headline.empty() || !opts.informativeText.empty();
+        const float textInset=leadingText ? std::min({pad,14.f,contentWidth*.25f}) : 0.f;
+        const float textWidth=contentWidth-2*textInset;
+        const float topInset=popover ? (hasText ? 6.f : 0.f) : alert ? std::min(destructiveAlert?7.f:10.f,gap) : 0.f;
+        float messageGap=gap;
+        if (leadingText) messageGap=opts.headline.empty() ? 0.f : std::min(destructiveAlert?4.f:8.f,gap);
+        const bool plainContent=!opts.prompt && !opts.accessory.draw && !opts.suppression;
+        float actionSpacing=gap;
+        if (plainContent && alert) actionSpacing += (destructiveAlert ? 3.f : topInset);
+        if (plainContent && popover && !hasText) actionSpacing=0;
+        constexpr float actionGap=8.f;
+        const float rowGap=popover?10.f:6.f;
+        float headingWidth=std::max(1.f,textWidth-iconSize-(iconSize>0?gap:0));
         auto headline=wrap(renderer,opts.headline,appearance.headlineSize,FontWeight::Semibold,headingWidth);
-        auto message=wrap(renderer,opts.informativeText,appearance.messageSize,FontWeight::Regular,contentWidth);
+        auto message=wrap(renderer,opts.informativeText,appearance.messageSize,FontWeight::Regular,textWidth);
         auto suppression=opts.suppression?wrap(renderer,opts.suppression->title,appearance.messageSize,FontWeight::Regular,std::max(1.f,contentWidth-25)):std::vector<std::string>{};
-        float headingLine=appearance.headlineSize+5, messageLine=appearance.messageSize+5;
+        float headingLine=appearance.headlineSize+5, messageLine=appearance.messageSize+(alert && !destructiveAlert ? 3 : 5);
         float headingHeight=std::max(iconSize,float(headline.size())*headingLine);
         float messageHeight=float(message.size())*messageLine;
         float suppressionHeight=opts.suppression?std::max(18.f,float(suppression.size())*messageLine):0;
         float accessoryHeight=opts.accessory.draw?std::max(0.f,opts.accessory.height):0;
         float buttonHeight=std::max(20.f,appearance.buttonHeight), total=0;
         std::vector<float> widths;
+        size_t rows=0;
         for (const auto& action:opts.actions) {
+            if (hiddenCancel(opts,action)) { widths.push_back(0); continue; }
+            ++rows;
             float w=std::min(contentWidth,std::max(76.f,renderer.measureTextWidth(action.title,touch?17:13,FontWeight::Medium)+26));
-            total+=w+ (widths.empty()?0:8);widths.push_back(w);
+            total+=w+ (widths.empty()?0:actionGap);widths.push_back(w);
         }
         bool stacked=total>contentWidth || (touch && (widths.size()>2 ||
                      appearance.placement!=AlertAppearance::Placement::Center));
         if (touch && !stacked && !widths.empty()) {
-            float equal=(contentWidth-(widths.size()-1)*8)/widths.size();
+            float equal=(contentWidth-(widths.size()-1)*actionGap)/widths.size();
             if (*std::max_element(widths.begin(),widths.end())>equal) stacked=true;
             else std::fill(widths.begin(),widths.end(),equal);
         }
         float promptHeight=touch?44.f:30.f;
-        float actionsHeight=stacked?float(widths.size())*buttonHeight+float(widths.size()-1)*6:buttonHeight;
-        float natural=headingHeight+(messageHeight?gap+messageHeight:0)+(opts.prompt?gap+promptHeight:0)+
-            (accessoryHeight?gap+accessoryHeight:0)+(suppressionHeight?gap+suppressionHeight:0)+gap+actionsHeight;
+        float actionsHeight=stacked?float(rows)*buttonHeight+float(rows-1)*rowGap:buttonHeight;
+        float natural=topInset+headingHeight+(messageHeight?messageGap+messageHeight:0)+(opts.prompt?gap+promptHeight:0)+
+            (accessoryHeight?gap+accessoryHeight:0)+(suppressionHeight?gap+suppressionHeight:0)+actionSpacing+actionsHeight;
         float height=std::min(natural+2*pad,availableH-2*margin);
         if (height<=2*pad) { frame_ = {}; viewport_ = {}; return; }
         float targetX=left+(availableW-width)*.5f, targetY=safe.top+(availableH-height)*.5f;
@@ -492,7 +580,7 @@ public:
             float y=below+height<=safe.top+availableH-margin ? below : a.y-height-8;
             targetY=clampf(y,safe.top+margin,safe.top+availableH-margin-height);
         }
-        Rect drawFrame{std::round(targetX),std::round(std::round(targetY)+(bottom?36.f:-18.f)*(1.f-p)),width,height};
+        Rect drawFrame{std::round(targetX),std::round(std::round(targetY)+(popover?0.f:bottom?36.f:-18.f)*(1.f-p)),width,height};
         if (live) { frame_ = drawFrame; viewport_ = frame_.inset(pad); }
         Rect drawViewport = drawFrame.inset(pad);
         maxScroll_=std::max(0.f,natural-drawViewport.h);scroll_=clampf(scroll_,0,maxScroll_);
@@ -506,18 +594,40 @@ public:
         }
         const auto surfaceStart = detail::beginOverlaySurface(out);
         drawFloatingPanel(ctx,out,drawFrame,appearance.surface);
-        float x=drawViewport.x,y=drawViewport.y-scroll_;
+        // The controls sample the finished panel, not the wallpaper underneath it.
+        if (touch) out.beginOverlayGroup(DrawList::OverlayLayer::Alert);
+        float x=drawViewport.x,y=drawViewport.y+topInset-scroll_;
         std::string symbol=opts.icon.empty()?(opts.severity==AlertSeverity::Informational?"sf:info.circle":"sf:exclamationmark.triangle"):opts.icon;
         Vec4 iconColor=appearance.iconColor.value_or(opts.severity==AlertSeverity::Critical?Vec4::hex(0xe34f43):opts.severity==AlertSeverity::Warning?Vec4::hex(0xd38f17):theme.accentBlue);
         if (iconSize>0 && opts.iconImage) {
             ImageStyle style; style.layer=ImageLayer::Overlay; style.clipRect=clip;
             out.drawImage(opts.iconImage,{x,y,iconSize,iconSize},style);
         } else if (iconSize>0) putTextCmd(ctx,out,symbol,x+iconSize*.5f,y+iconSize*.5f,iconSize,FontWeight::Regular,iconColor,1,2,clip);
-        const bool centerText=touch && iconSize<=0;
-        for(size_t i=0;i<headline.size();++i)
-            putTextCmd(ctx,out,headline[i],centerText?drawViewport.center().x:x+iconSize+gap,y+(float(i)+.5f)*headingLine,appearance.headlineSize,FontWeight::Semibold,appearance.headlineColor.value_or(theme.textPrimary),centerText?1:0,2,clip);
+        const int alignment=centerText ? 1 : (leadingText && rtl ? 2 : 0);
+        const float textX=centerText ? drawViewport.center().x :
+                          (leadingText && rtl ? drawViewport.right()-textInset : x+textInset);
+        const float headingX=plainTouch ? textX : x+iconSize+gap;
+        const Vec4 label=leadingText ? mobileLabelColor(ctx) : theme.textPrimary;
+        const float headingY=alert ? y-1.f : y;
+        for(size_t i=0;i<headline.size();++i) {
+            putTextCmd(ctx,out,headline[i],headingX,headingY+(float(i)+.5f)*headingLine,appearance.headlineSize,
+                       FontWeight::Semibold,appearance.headlineColor.value_or(label),alignment,2,clip);
+            out.texts.back().mobileLabel=leadingText;
+        }
         y+=headingHeight;
-        if(messageHeight){ y+=gap;for(const auto& line:message){putTextCmd(ctx,out,line,centerText?drawViewport.center().x:x,y+messageLine*.5f,appearance.messageSize,FontWeight::Regular,appearance.messageColor.value_or(theme.textPrimary),centerText?1:0,2,clip);y+=messageLine;} }
+        if (messageHeight) {
+            y+=messageGap;
+            auto ink=label;
+            if (destructiveAlert) ink.w*=ctx.darkMode?.65f:.55f;
+            else if (centerText) ink.w*=.82f;
+            for (const auto& line : message) {
+                putTextCmd(ctx,out,line,textX,y+messageLine*.5f,
+                           appearance.messageSize,FontWeight::Regular,appearance.messageColor.value_or(ink),
+                           alignment,2,clip);
+                out.texts.back().mobileLabel=leadingText;
+                y+=messageLine;
+            }
+        }
         if (live) promptRect_=suppressionRect_=accessoryRect_={};
         if(opts.prompt){
             y+=gap; Rect pr{x,y,contentWidth,promptHeight};
@@ -551,10 +661,16 @@ public:
             for(size_t i=1;i<suppression.size();++i)putTextCmd(ctx,out,suppression[i],x+24,y+(float(i)+.5f)*messageLine,appearance.messageSize,FontWeight::Regular,theme.textPrimary,0,2,clip);
             y+=suppressionHeight;
         }
-        y+=gap; if (live) buttons_.clear(); float right=drawViewport.right();
+        y+=actionSpacing; if (live) buttons_.clear(); float right=drawViewport.right();
+        size_t row=0;
         for(size_t i=0;i<widths.size();++i){
-            Rect r=stacked?Rect{x,y+float(i)*(buttonHeight+6),contentWidth,buttonHeight}:Rect{right-widths[i],y,widths[i],buttonHeight};
-            if(!stacked)right=r.x-8;
+            if (widths[i]==0.f) {
+                if (live) buttons_.push_back({});
+                continue;
+            }
+            const size_t position=row++;
+            Rect r=stacked?Rect{x,y+float(position)*(buttonHeight+rowGap),contentWidth,buttonHeight}:Rect{right-widths[i],y,widths[i],buttonHeight};
+            if(!stacked)right=r.x-actionGap;
             if(rtl) r.x=drawViewport.right()-(r.right()-drawViewport.x);
             if(live) buttons_.push_back(r);
             if(!intersects(r,drawViewport))continue;
@@ -565,14 +681,61 @@ public:
             if(state.pressed)bg=destructive?lerp4(bg,Vec4::hex(0),.14f):primary?theme.accentBlueClicked:theme.borderedClicked;
             else if(state.hovered)bg=lerp4(bg,Vec4::hex(ctx.darkMode?0xffffff:0),.04f);
             if (appearance.drawAction) {
-                paintClipped(out,ringBounds,[&]{appearance.drawAction(ctx,out,r,state,action,primary);});
+                if (i>=actionMotion_.size() || !interactiveMotion || !state.enabled || !ctx.windowActive) {
+                    paintClipped(out,ringBounds,[&]{appearance.drawAction(ctx,out,r,state,action,primary);});
+                    continue;
+                }
+                const auto& motion=actionMotion_[i];
+                auto pose=motion.buttonPose(r,!ctx.reducedMotion,DragStretchStyle::Liquid);
+                if (alert) {
+                    // The whole alert follows the finger. Keep both buttons on
+                    // the same baseline and allow only a small local deflection.
+                    constexpr float local=.08f;
+                    pose.scale=1.f+(pose.scale-1.f)*local;
+                    pose.offset=pose.offset*local;
+                    pose.stretch=Vec2{1,1}+(pose.stretch-Vec2{1,1})*local;
+                }
+                // Keep a gap between adjacent actions, including on reversed layouts.
+                if (rows>1) {
+                    if (stacked) {
+                        const float room=std::max(0.f,rowGap-1-r.h*.5f*(pose.contentScale().y-1));
+                        if (position>0) pose.offset.y=std::max(pose.offset.y,-room);
+                        if (position+1<rows) pose.offset.y=std::min(pose.offset.y,room);
+                    } else {
+                        const float room=std::max(0.f,actionGap-1-r.w*.5f*(pose.contentScale().x-1));
+                        if (r.center().x<drawViewport.center().x) pose.offset.x=std::min(pose.offset.x,room);
+                        else pose.offset.x=std::max(pose.offset.x,-room);
+                    }
+                }
+                Rect visual{r.x+pose.offset.x,r.y+pose.offset.y,r.w,r.h};
+                // Let the end caps travel into the padding. Scrolling still clips hidden rows.
+                Rect bounds=maxScroll_>0 ? ringBounds : drawFrame;
+                paintClipped(out,bounds,[&] {
+                    detail::ControlContent content(out);
+                    appearance.drawAction(ctx,out,visual,state,action,primary);
+                    auto* surface=out.glassOverlay.size()>content.overlayGlass ?
+                        &out.glassOverlay[content.overlayGlass] : nullptr;
+                    content.transform(out,visual.center(),pose.contentScale(),{},surface);
+                    if (surface && surface->shapeCount) motion.applyPose(*surface,pose,true);
+                });
                 continue;
             }
+            // Desktop actions share the panel spring, with a second local stretch
+            // around the pressed action's center. Hit testing stays at rest.
+            const auto start=detail::beginOverlaySurface(out);
             drawPushButton(ctx,out,r,action.title,bg,primary||destructive?Vec4::hex(0xffffff):theme.textPrimary,controlClip,true,7,nullptr,state);
+            if (interactiveMotion && !ctx.reducedMotion && movingAction_==int(i) && state.enabled)
+                detail::finishOverlaySurface(out,start,r.center(),{},drag_.stretch(),1.f);
         }
-        detail::finishOverlaySurface(out, surfaceStart, drawFrame.center(),
-                                     interactiveMotion ? drag_.offset() : Vec2{0.f, 0.f},
-                                     interactiveMotion ? drag_.stretch() : Vec2{1.f, 1.f}, p);
+        // Grow from the trigger without moving the resting hit regions.
+        Vec2 offset=interactiveMotion ? drag_.offset() : Vec2{0.f,0.f};
+        Vec2 stretch=interactiveMotion ? drag_.stretch() : Vec2{1.f,1.f};
+        if (popover) {
+            const float travel=.22f*(1.f-p);
+            offset=offset+(appearance.anchor.center()-drawFrame.center())*travel;
+            stretch=stretch*(1.f-travel);
+        }
+        detail::finishOverlaySurface(out,surfaceStart,drawFrame.center(),offset,stretch,p);
     }
 };
 

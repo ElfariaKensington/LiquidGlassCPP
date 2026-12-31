@@ -67,27 +67,21 @@ namespace detail {
 // Painters lay out in the translated, unscaled frame. Only transform the
 // commands they append, keeping parent clips and the glass shine in world space.
 struct ControlContent {
-    size_t mainGlass, overlayGlass, mainRects, overlayRects, texts, images;
-#ifdef __APPLE__
+    size_t mainGlass, overlayGlass, topGlass, mainRects, overlayRects, texts, images;
     size_t tints;
-#endif
     explicit ControlContent(const DrawList& out)
         : mainGlass(out.glassMain.size()), overlayGlass(out.glassOverlay.size()),
-          mainRects(out.uiMainRects.size()), overlayRects(out.uiOverlayRects.size()),
-          texts(out.texts.size()), images(out.images.size())
-#ifdef __APPLE__
-          , tints(out.textTints.size())
-#endif
-    {}
+          topGlass(out.glassTopLens.size()), mainRects(out.uiMainRects.size()), overlayRects(out.uiOverlayRects.size()),
+          texts(out.texts.size()), images(out.images.size()), tints(out.textTints.size()) {}
 
     void transform(DrawList& out, Vec2 center, Vec2 scale, Vec4 parent = {},
-                   const GlassCmdGPU* surface = nullptr) const {
-        const bool scaled = scale.x != 1.f || scale.y != 1.f;
+                   const GlassCmdGPU* surface = nullptr, Vec2 offset = {}) const {
+        const bool changed = scale.x != 1.f || scale.y != 1.f || offset.x != 0 || offset.y != 0;
         const bool clipped = parent.z > 0 && parent.w > 0;
-        if (!scaled && !clipped) return;
+        if (!changed && !clipped) return;
         auto point = [&](float& x, float& y) {
-            x += (x - center.x) * (scale.x - 1.f);
-            y += (y - center.y) * (scale.y - 1.f);
+            x += offset.x + (x - center.x) * (scale.x - 1.f);
+            y += offset.y + (y - center.y) * (scale.y - 1.f);
         };
         auto box = [&](auto& r) {
             point(r.x, r.y);
@@ -108,7 +102,7 @@ struct ControlContent {
         };
         for (size_t i = texts; i < out.texts.size(); ++i) {
             auto& t = out.texts[i];
-            if (scaled) {
+            if (changed) {
                 point(t.x, t.y);
                 t.drawScaleY = (t.drawScaleY > .01f ? t.drawScaleY : t.drawScale) * scale.y;
                 t.drawScale *= scale.x;
@@ -117,12 +111,10 @@ struct ControlContent {
             clip(t.clipRect);
         }
         const float mean = .5f * (scale.x + scale.y);
-#ifdef __APPLE__
         for (size_t i = tints; i < out.textTints.size(); ++i) {
             box(out.textTints[i].frame);
             out.textTints[i].radius *= mean;
         }
-#endif
         auto rects = [&](auto& layer, size_t first) {
             for (size_t i = first; i < layer.size(); ++i) {
                 auto& r = layer[i];
@@ -164,6 +156,7 @@ struct ControlContent {
         };
         glass(out.glassMain, mainGlass);
         glass(out.glassOverlay, overlayGlass);
+        glass(out.glassTopLens, topGlass);
     }
 };
 } // namespace detail
@@ -348,6 +341,15 @@ struct GlassInteractionState {
         Vec2 stretch{1,1};
         Vec2 contentScale() const { return stretch * scale; }
     };
+    void applyPose(GlassCmdGPU& cmd, const Pose& pose, bool active) const {
+        cmd.hoverAmount = effectiveHover(active);
+        cmd.pressAmount = effectivePress(active);
+        auto& shape = cmd.shapes[0];
+        shape.scale = pose.scale;
+        shape.stretchX = pose.stretch.x;
+        shape.stretchY = pose.stretch.y;
+        applyShinePoint(cmd);
+    }
     Pose pose(Rect bounds, bool active, DragStretchStyle style, bool touch = false, bool searchMotion = false, bool originalTouch = false) const {
         if (!active) return {};
         Pose p{effectiveOffset(true, true, style), effectiveScale(true, true, style),
@@ -389,6 +391,17 @@ struct GlassInteractionState {
             return 1.f + (factor - 1.f) * (40.f / std::max(40.f, extent));
         };
         p.stretch = {limit(p.stretch.x, bounds.w), limit(p.stretch.y, bounds.h)};
+        return p;
+    }
+    Pose buttonPose(Rect bounds, bool active, DragStretchStyle style, bool searchMotion = false,
+                    bool originalTouch = false) const {
+        auto p = pose(bounds, active, style, true, searchMotion, originalTouch);
+        if (style == DragStretchStyle::Liquid && !searchMotion && !originalTouch) {
+            // Keep the press lift and contact light independent of drag travel.
+            constexpr float gain = .8f;
+            p.offset = p.offset * gain;
+            p.stretch = Vec2{1,1} + (p.stretch - Vec2{1,1}) * gain;
+        }
         return p;
     }
 };
@@ -456,14 +469,7 @@ public:
             content.transform(out, r.center(), pose.contentScale(), effect.clip,
                               effect.identity || first == layer.size() ? nullptr : &layer[first]);
         if (effect.identity || first == layer.size()) return;
-        auto& cmd = layer[first];
-        cmd.hoverAmount = motion_.effectiveHover(active);
-        cmd.pressAmount = motion_.effectivePress(active);
-        auto& shape = cmd.shapes[0];
-        shape.scale = pose.scale;
-        shape.stretchX = pose.stretch.x;
-        shape.stretchY = pose.stretch.y;
-        motion_.applyShinePoint(cmd);
+        motion_.applyPose(layer[first],pose,active);
     }
 };
 
@@ -667,7 +673,9 @@ class GlassButton {
             cfg.glass.effectIsInteractive.value_or(!ctx.custom || ctx.custom->globalGlass.effectIsInteractive != false);
         const bool liquid = dragStretchStyle == DragStretchStyle::Liquid;
         const bool motion = active && interactiveMotion && !ctx.reducedMotion;
-        const auto pose = interaction_.pose(r, motion, dragStretchStyle, touchSizing, searchMotion, originalTouch);
+        const auto pose = touchSizing
+            ? interaction_.buttonPose(r, motion, dragStretchStyle, searchMotion, originalTouch)
+            : interaction_.pose(r, motion, dragStretchStyle);
         const float scale = nativeGlassCapsule && !liquid
             ? (motion && captured_ ? .985f : 1.f) : pose.scale;
         const Vec2 stretch = pose.stretch;
@@ -726,7 +734,9 @@ class GlassButton {
                 } else {
                     if (!effect.style.variant) effect.style.variant = GlassVariant::ControlPill;
                 }
-                effect.draw(ctx, out, visualR, state);
+                auto surface = state;
+                if (touchSizing) surface.focused = false; // The button overlay draws the keyboard outline.
+                effect.draw(ctx, out, visualR, surface);
                 if (glassLayer.size() > firstGlass) {
                     paintedGlass = true;
                     auto& cmd = glassLayer.back();

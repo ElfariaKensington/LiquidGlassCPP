@@ -10,6 +10,7 @@ public:
     Style style() const { return Style::Sliding; }
     Switch() {
         animated = true;
+        showsFocusRing = false;
         config.trackWidth = 64;
         config.trackHeight = 28;
         config.knobWidth = 38;
@@ -44,6 +45,7 @@ class Slider : public lg::Slider {
 public:
     Slider() {
         animated = true;
+        showsFocusRing = false;
         config.trackHeight = 6;
         config.thumbWidth = 38;
         config.thumbHeight = 24;
@@ -64,6 +66,7 @@ public:
     const char* accessibilityRole() const { return pickerStyle==PickerStyle::Tabs ? "tab" : "button"; }
     SegmentedControl() {
         animated = true;
+        showsFocusRing = false;
         continuous = false;
         allowsEmptySelection = true;
         config.height = 36;
@@ -209,6 +212,7 @@ private:
 public:
     PageControl() {
         animated = true;
+        showsFocusRing = false;
         hitTest = [](Rect r, Vec2 p) {
             return internal::visible(r) && r.inset(std::min(0.f,(r.w-44)/2),std::min(0.f,(r.h-44)/2)).contains(p);
         };
@@ -268,6 +272,10 @@ public:
                state_.enabled && !state_.pressed && numberOfPages > 0;
     }
     bool needsAnimation() const { return Base::needsAnimation() || timerActive(); }
+    void quickPress(bool reducedMotion) {
+        if (!reducedMotion && backgroundStyle==BackgroundStyle::Automatic)
+            Base::tick(1.f/60,false);
+    }
     void tick(float seconds, bool reducedMotion = false) {
         Base::tick(seconds, reducedMotion);
         if (!(seconds > 0) || !timerActive()) return;
@@ -286,11 +294,21 @@ public:
     void draw(const ElementContext& c, DrawList& out) const {
         Rect r = bounds();
         if (!internal::visible(r)) return;
+        const bool automatic = backgroundStyle == BackgroundStyle::Automatic;
+        const float amount = c.reducedMotion ? float(state_.pressed) : lift();
         if (drawTrack) drawTrack(c,out,r,state());
-        else if (backgroundStyle == BackgroundStyle::Prominent ||
-                 (backgroundStyle == BackgroundStyle::Automatic && state_.pressed))
-        {
-            glassEffect(c, out, r, Glass::regular().interactive(), {}, {}, state(), overlay, config.glass);
+        else if (backgroundStyle == BackgroundStyle::Prominent || (automatic && amount > .001f)) {
+            auto surface=state();
+            surface.focused=false; // finish() owns the optional keyboard focus ring.
+            glassEffect(c, out, r, Glass::regular().interactive(), {}, {}, surface, overlay, config.glass);
+            if (automatic) {
+                // Animate only the glass. Dots and hit targets remain stationary.
+                auto& pill=(overlay ? out.glassOverlay : out.glassMain).back();
+                pill.transparency=1-(1-pill.transparency)*amount;
+                pill.shapes[0].scale*=lerpf(.91f,1.f,amount);
+                if (surface.enabled && c.windowActive && config.glass.effectIsInteractive!=false)
+                    pill.pressAmount=amount;
+            }
         }
         const auto theme = themeFor(c);
         auto& rects = overlay ? out.uiOverlayRects : out.uiMainRects;

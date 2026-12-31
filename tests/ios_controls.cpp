@@ -48,12 +48,14 @@ static void materials() {
     e.id="e";
     e.frame.x=150;
     e.glass=Glass::clear();
+    a.state.focused = true;
     assert(group.update({a,b,d,e}));
     assert(!group.update({a,a}));
     out.clear();
     group.draw(c,out);
     assert(out.glassMain.size()==2);
     auto& batch=out.glassMain.front();
+    assert(batch.focusAmount==0);
     assert(batch.shapeCount==2 && batch.shapes[0].hx==45 && batch.shapes[1].radius==8);
     assert(batch.mergeSmoothness==30 && batch.tintColor==*tinted.tintColor);
     a.frame.y=80;
@@ -222,6 +224,33 @@ static void buttons() {
     }
 }
 
+static void buttonTextBounds() {
+    Renderer renderer;
+    ElementContext ctx{.vpW=360,.vpH=140};
+    ios::Button save(ios::ButtonConfiguration::prominentGlass());
+    save.frame={20,40,280,44};
+    auto& cfg=save.configuration;
+    cfg.title="Save design";
+    cfg.image="sf:heart";
+    for (bool rtl : {false,true}) {
+        cfg.direction=rtl ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+        DrawList out;
+        save.draw(ctx,out,&renderer);
+        assert(out.texts.size()==2);
+        const auto& icon=out.texts.front();
+        const auto& label=out.texts.back();
+        assert(label.text==cfg.title && label.align==1);
+        const float half=renderer.measureTextWidth(label.text,label.sizePt,label.weight)/2;
+        assert(label.x-half>label.clipRect.x && label.x+half<label.clipRect.x+label.clipRect.z);
+        assert((icon.x>label.x)==rtl);
+        assert(std::abs(std::abs(label.x-icon.x)-half-icon.sizePt/2-cfg.imagePadding)<.01f);
+    }
+    save.frame.w=118;
+    DrawList narrow;
+    save.draw(ctx,narrow,&renderer);
+    assert(narrow.texts.size()==2 && narrow.texts.back().text.ends_with("…"));
+}
+
 static void primaryMenu() {
     ios::Button button;
     button.setViewport(390,700);
@@ -351,6 +380,104 @@ static void values() {
     assert(choices.numberOfSegments()==0 && choices.value()==-1);
 }
 
+static void pageBackground() {
+    ios::PageControl page;
+    page.numberOfPages=5;
+    page.frame={12,20,102,32};
+    auto first=page.indicatorRect(0);
+    auto center=first.center();
+    auto down=pointer(E::MouseDown,center.x,center.y);
+    auto up=pointer(E::MouseUp,center.x,center.y);
+    DrawList out;
+    auto opacity=[&](int frames,bool reduced=false) {
+        for (int i=0;i<frames;++i) page.tick(1.f/60,reduced);
+        out.clear();
+        page.draw({.reducedMotion=reduced},out);
+        assert(page.indicatorRect(0)==first && out.uiMainRects.size()==5);
+        return out.glassMain.empty() ? 0.f : 1-out.glassMain.front().transparency;
+    };
+    assert(opacity(1)==0 && page.input(down));
+    float start=opacity(1);
+    assert(start>0 && start<.2f && out.glassMain.front().shapes[0].scale<1);
+    float middle=opacity(4);
+    assert(middle>start && middle<1 && opacity(40)>.99f);
+    assert(page.input(up));
+    float end=opacity(3);
+    assert(end>0 && end<1 && page.needsAnimation());
+    assert(opacity(90)==0 && !page.needsAnimation());
+    assert(page.input(down));
+    page.quickPress(false);
+    assert(page.input(up) && opacity(1)>0);
+    assert(opacity(90)==0);
+    assert(page.input(down) && opacity(1,true)==1);
+    assert(page.input(E::signal(E::Cancel)) && opacity(1,true)==0);
+}
+
+static void focusOutlines() {
+    ElementContext c;
+    c.showButtonFocusRings=true;
+    DrawList out;
+    auto check = [&](auto& value) {
+        value.frame={0,0,210,44};
+        out.clear();
+        value.draw(c,out);
+        auto count=out.uiMainRects.size();
+        value.focus();
+        assert(value.state().focused && !value.showsFocusRing);
+        for (bool optIn : {false,true}) {
+            value.showsFocusRing=optIn;
+            out.clear();
+            value.draw(c,out);
+            assert(out.uiMainRects.size()==count+size_t(optIn));
+            for (auto& surface : out.glassMain) assert(surface.focusAmount==0);
+        }
+        c.showButtonFocusRings=false;
+        out.clear();
+        value.draw(c,out);
+        assert(out.uiMainRects.size()==count);
+        c.showButtonFocusRings=true;
+    };
+    ios::Switch toggle;
+    ios::Slider slider;
+    ios::SegmentedControl picker;
+    picker.labels={"One","Two"};
+    check(toggle);
+    check(slider);
+    check(picker);
+    ios::Button button;
+    button.frame={0,0,120,44};
+    button.focus();
+    for (bool keyboard : {false,true}) {
+        c.showButtonFocusRings=keyboard;
+        out.clear();
+        button.draw(c,out);
+        assert(out.glassMain.at(0).focusAmount==0);
+        assert(out.uiMainRects.size()==size_t(keyboard));
+    }
+}
+
+static void pageFocus() {
+    ElementContext c;
+    c.showButtonFocusRings=true;
+    DrawList out;
+    ios::PageControl page;
+    page.frame={0,0,92,32};
+    page.numberOfPages=4;
+    page.focus();
+    assert(page.input(key(KeyCode::End)) && page.value()==3 && page.state().focused);
+    page.tick(.1f,true);
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==4 && out.glassMain.empty());
+    assert(out.uiMainRects.back().fillColor.w>out.uiMainRects.front().fillColor.w);
+    out.clear();
+    page.backgroundStyle=ios::PageControl::BackgroundStyle::Prominent;
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==4 && out.glassMain.front().focusAmount==0);
+    out.clear();
+    page.showsFocusRing=true;
+    page.draw(c,out);
+    assert(out.uiMainRects.size()==5);
+}
 static void pages() {
     ios::PageControl page;
     page.frame={10,40,150,44};
@@ -410,8 +537,9 @@ static void keyTravel() {
     dl.clear(); key.draw({},dl);
     assert(dl.glassTopLens.empty());
     auto pull=dl.glassMain.at(0).shapes[0];
-    assert(pull.cy>61 && pull.cy<65 && pull.scale*pull.stretchX<1.02f);
-    assert(pull.scale*pull.stretchY>1.30f && pull.scale*pull.stretchY<1.39f);
+    assert(pull.cy>58 && pull.cy<60 && pull.scale*pull.stretchX<1.04f);
+    assert(pull.scale*pull.stretchY>1.28f && pull.scale*pull.stretchY<1.32f);
+    assert(std::abs(pull.scale-press.scale)<.001f);
     assert(dl.texts.at(0).drawScaleY>dl.texts.at(0).drawScale);
     key.input(E::signal(E::Cancel));
     for (int i=0;i<180 && key.needsAnimation();++i) key.tick(1.f/60);
@@ -580,8 +708,12 @@ static void lensTravel() {
 
 int main() {
     materials();
+    pageBackground();
+    focusOutlines();
+    pageFocus();
     retainedEffects();
     buttons();
+    buttonTextBounds();
     primaryMenu();
     values();
     keyTravel();

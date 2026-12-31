@@ -518,8 +518,8 @@ struct MetalRenderer::Impl {
     }
 
     void unbindSRVs() {
-        ID3D11ShaderResourceView* nulls[3] = {nullptr, nullptr, nullptr};
-        ctx->PSSetShaderResources(0, 3, nulls);
+        ID3D11ShaderResourceView* nulls[4] = {};
+        ctx->PSSetShaderResources(0, 4, nulls);
     }
 
     void blitTex(ID3D11ShaderResourceView* src, ID3D11RenderTargetView* dst, int w, int h) {
@@ -745,7 +745,8 @@ struct MetalRenderer::Impl {
     }
 
     void drawGlassCulled(const std::vector<GlassCmdGPU>& cmds,
-                         const RenderTarget2D& sharp, const RenderTarget2D& blurMed, const RenderTarget2D& blurHeavy) {
+                         const RenderTarget2D& sharp, const RenderTarget2D& blurMed, const RenderTarget2D& blurHeavy,
+                         const RenderTarget2D* localFrost = nullptr) {
         if (cmds.empty()) return;
         ctx->OMSetBlendState(blendAlpha.Get(), nullptr, 0xFFFFFFFFu);
         ctx->IASetInputLayout(nullptr);
@@ -753,8 +754,9 @@ struct MetalRenderer::Impl {
         ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
         ctx->PSSetShader(psGlass.Get(), nullptr, 0);
         ctx->PSSetConstantBuffers(0, 1, cbGlass.GetAddressOf());
-        ID3D11ShaderResourceView* srvs[3] = {sharp.srv.Get(), blurMed.srv.Get(), blurHeavy.srv.Get()};
-        ctx->PSSetShaderResources(0, 3, srvs);
+        ID3D11ShaderResourceView* srvs[4] = {sharp.srv.Get(), blurMed.srv.Get(), blurHeavy.srv.Get(),
+                                               localFrost ? localFrost->srv.Get() : blurHeavy.srv.Get()};
+        ctx->PSSetShaderResources(0, 4, srvs);
         ctx->PSSetSamplers(0, 1, samplerLinear.GetAddressOf());
         for (const auto& g : cmds) {
             const auto b = detail::rasterBounds(g);
@@ -1420,7 +1422,9 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         }
         impl_->blitTex(current->srv.Get(), target->rtv.Get(), impl_->pixelW, impl_->pixelH);
         const auto& medium = region.empty() ? *current : impl_->blurHalfB;
-        impl_->drawGlassCulled(layer, *current, medium, region.deep && !region.empty() ? impl_->blurQuarterB : medium);
+        const bool deep = region.deep && !region.empty();
+        impl_->drawGlassCulled(layer, *current, medium, deep ? impl_->blurQuarterB : medium,
+                               deep ? &impl_->blurEighthB : nullptr);
         if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
         current = target;
     };

@@ -75,6 +75,8 @@ public:
     bool widthFollowsPreferredContentSizeWhenEdgeAttached = false;
     bool prefersScrollingExpandsWhenScrolledToEdge = true;
     bool interactiveDismissDisabled = false, dismissOnOutsideClick = true, dismissOnEscape = true;
+    bool interactiveMotion = true;
+    ElasticPanelMotion elasticMotion{};
     Visibility dragIndicator = Visibility::Automatic;
     float preferredCornerRadius = 32, margin = 10, grabberHeight = 32;
     std::optional<std::string> largestUndimmedDetentIdentifier;
@@ -92,6 +94,7 @@ public:
 private:
     enum class Capture { None, Grabber, Outside, Content };
     Capture capture_ = Capture::None;
+    ElasticPanelDrag drag_;
     ControlState state_;
     std::vector<Detent> detents_{Detent::large()};
     std::optional<std::string> selected_;
@@ -180,6 +183,7 @@ private:
         height_.animateTo(to,transition,reduced_ || !animated || from==to);
     }
     void endTracking(bool animated) {
+        drag_.cancel();
         if (capture_==Capture::Grabber) animateHeight(dragHeight_,animated);
         if (capture_==Capture::Content && onContentInput) onContentInput(InputEvent::signal(InputEvent::Cancel),contentRect());
         capture_=Capture::None;
@@ -291,6 +295,7 @@ public:
     void setEnabled(bool enabled) { state_.enabled=enabled; if (!enabled) blur(); }
     bool present(bool animated = true) {
         if (presented_) return false;
+        drag_.reset();
         presented_=true;
         reveal_.animateTo(1,transition,!animated || reduced_);
         if (auto action=onPresent) action();
@@ -304,9 +309,12 @@ public:
         if (auto action=onDismiss) action();
         return true;
     }
-    bool needsAnimation() const { return height_.running() || reveal_.running(); }
+    bool needsAnimation() const {
+        return height_.running() || reveal_.running() || (isRendered() && interactiveMotion && drag_.animating());
+    }
     void tick(float seconds,bool reducedMotion = false) {
         reduced_=reducedMotion;
+        drag_.step(seconds,interactiveMotion && !fullCover(),reducedMotion,elasticMotion);
         if (reducedMotion) { height_.stop(); reveal_.snap(presented_ ? 1.f : 0.f); }
         else { reveal_.tick(seconds); height_.tick(seconds); }
     }
@@ -392,6 +400,7 @@ public:
                 capture_=Capture::Grabber;
             } else {
                 capture_=Capture::Content;
+                if (interactiveMotion && !fullCover()) drag_.followContent(p);
                 if (onContentInput) onContentInput(e,contentRect());
             }
             return true;
@@ -421,7 +430,11 @@ public:
                 state_.pressed=false;
                 if (held==Capture::Outside && !inside && dismissOnOutsideClick) requestDismiss();
             }
-            if (held==Capture::Content && onContentInput) onContentInput(e,contentRect());
+            if (held==Capture::Content) {
+                if (e.type==E::MouseMove) drag_.onPointerMove(p,elasticMotion);
+                if (e.type==E::MouseUp) drag_.onPointerUp();
+                if (onContentInput) onContentInput(e,contentRect());
+            }
             return held!=Capture::None || isModal();
         }
         if (onContentInput && onContentInput(e,contentRect())) return true;
@@ -441,6 +454,7 @@ public:
             out.uiOverlayRects.push_back(makeRectCmd(c,area(),0,internal::opacity(tint,t)));
             out.beginOverlayGroup(DrawList::OverlayLayer::Panel);
         }
+        const auto start=detail::beginOverlaySurface(out);
         detail::PaintRange mark(out);
         const auto surfaces=out.glassOverlay.size();
         if (background) background(c,out,r,state_);
@@ -451,8 +465,10 @@ public:
             if (effectiveStyle()==PresentationStyle::Popover && surface.style==Glass::Style::Regular &&
                 !surface.tintColor && !style.fillColor)
                 style.fillColor=c.darkMode ? Vec4::hex(0x1d1d23,.64f) : Vec4::hex(0xf9f9ff,.55f);
+            auto backdrop = state_;
+            backdrop.focused = false; // Keyboard focus belongs to the content.
             glassEffect(c,out,r,surface,GlassShape::rect(fullCover() ? 0 : preferredCornerRadius),
-                        {},state_,true,style);
+                        {},backdrop,true,style);
         }
         auto grab=grabberRect();
         if (internal::visible(grab)) {
@@ -471,6 +487,8 @@ public:
             content(c,out,region,state_);
             body.apply(out,1,region);
         }
+        if (interactiveMotion && !c.reducedMotion && !fullCover())
+            detail::finishOverlaySurface(out,start,r.center(),drag_.offset(),drag_.stretch(),1.f);
         mark.apply(out,t,area());
     }
 };

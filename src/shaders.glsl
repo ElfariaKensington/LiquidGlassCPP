@@ -151,6 +151,7 @@ out vec4 fragColor;
 uniform sampler2D sharpTex;
 uniform sampler2D blurMedTex;
 uniform sampler2D blurHeavyTex;
+uniform sampler2D localFrostTex;
 
 struct GlassShapeGPU {
     vec4 posHalf;         // cx, cy, hx, hy
@@ -279,20 +280,32 @@ vec2 evalGlassNormal(vec2 pt) {
 }
 
 vec3 adjustSaturation(vec3 c, float sat) {
-    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    return mix(vec3(l), c, sat);
+    // Roll off vibrancy as a channel approaches the gamut boundary. A common
+    // gain preserves hue and luma without clipping individual channels or HDR.
+    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float lo = min(c.r, min(c.g, c.b));
+    float hi = max(c.r, max(c.g, c.b));
+    float boost = max(0.0, sat - 1.0) / (1.0 + 4.0 * (hi - lo));
+    float room = max(0.0, min(lo, 1.0 - hi)) / max(hi - lo, 0.001);
+    return mix(vec3(y, y, y), c, min(sat, 1.0) + min(boost, room));
 }
 
-vec3 sampleDualBlur(vec2 uv, float bMix) {
+vec3 sampleDualBlur(vec2 uv, float bMix, float locality) {
     vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
     if (bMix <= 0.001) return texture(sharpTex, cuv).rgb;
     vec3 c1 = texture(blurMedTex, cuv).rgb;
+    if (bMix == 0.5) return c1;
     if (bMix < 0.5) {
         vec3 c0 = texture(sharpTex, cuv).rgb;
         return mix(c0, c1, bMix * 2.0);
     }
-    vec3 c2 = texture(blurHeavyTex, cuv).rgb;
+    vec3 c2 = (locality >= 1.0) ? texture(localFrostTex, cuv).rgb : texture(blurHeavyTex, cuv).rgb;
+    if (locality > 0.0 && locality < 1.0) c2 = mix(c2, texture(localFrostTex, cuv).rgb, locality);
     return mix(c1, c2, (bMix - 0.5) * 2.0);
+}
+
+vec3 sampleDualBlur(vec2 uv, float bMix) {
+    return sampleDualBlur(uv, bMix, 0.0);
 }
 
 // Separable Gaussian, truncated at three sigma. Pair adjacent taps using
@@ -742,38 +755,52 @@ void main() {
     float dispScale = cmd.dispersion * bevelSlope * (1.0 + cmd.pressAmount * pressGate * 0.35);
     vec2 dispUV = vec2(-n.x * dispScale, n.y * dispScale) / viewport;
 
-    float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
+    float rimBlurFloor = (cmd.blurMix > 0.99) ? 1.0 : ((menu || popover || cmd.blurMix > 0.75) ? 0.84 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
+    // Compact controls gather color locally. Keep the wider scatter on
+    // sheets, menus and popovers so text underneath cannot show through.
+    float span = min(cmd.shapes[0].posHalf.z, cmd.shapes[0].posHalf.w);
+    float locality = (menu || popover) ? 0.0 : 1.0 - smoothstep(26.0, 94.0, span);
+
     // With zero dispersion the three color channels have identical UVs.
-    vec3 refracted = sampleDualBlur(vTexUV + refractUV, localBlur);
+    vec3 refracted = sampleDualBlur(vTexUV + refractUV, localBlur, locality);
     if (cmd.dispersion != 0.0) {
-        vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur);
-        vec3 colB = sampleDualBlur(vTexUV + refractUV - dispUV, localBlur);
+        vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur, locality);
+        vec3 colB = sampleDualBlur(vTexUV + refractUV - dispUV, localBlur, locality);
         refracted.r = colR.r;
         refracted.b = colB.b;
     }
 
+    // Gather a short outward reflection only in the bevel. Let the material
+    // apply saturation once, and keep the negative outline sentinel out of it.
+    float bleed = clamp(cmd.bleedAmount, 0.0, 1.0);
     vec3 outwardCol = refracted;
-    if (cmd.bleedAmount > 0.001) {
-        float bleedBand = exp(-max(0.0, -d) / max(2.6, H * 0.58));
-        float bleedBlur = (menu || popover) ? 0.96 : 0.42;
-        outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (14.0 / viewport), bleedBlur);
-        outwardCol = adjustSaturation(outwardCol, 1.50);
-        refracted = mix(refracted, outwardCol, bleedBand * cmd.bleedAmount * 0.68);
+    if (bleed > 0.001) {
+        float reach = clamp(H * 0.60, 3.0, 9.0);
+        float bleedBand = exp(-distIn / (0.5 * reach));
+        outwardCol = sampleDualBlur(vTexUV + vec2(n.x, -n.y) * (reach / viewport), 0.5);
+        refracted = mix(refracted, outwardCol, bleedBand * bleed * 0.36);
     }
 
     vec3 glassCol = adjustSaturation(refracted, cmd.saturation);
     float effFaceBlack = cmd.faceBlack;
     if (!dark && !menu && !popover && effFaceBlack > 0.001) {
-        float bgLuma = dot(sampleDualBlur(vTexUV, 1.0), vec3(0.2126, 0.7152, 0.0722));
+        float bgLuma = dot(sampleDualBlur(vTexUV, 1.0, locality), vec3(0.2126, 0.7152, 0.0722));
         effFaceBlack *= mix(0.14, 1.0, smoothstep(0.06, 0.46, bgLuma));
     }
     glassCol = glassCol * (cmd.faceWhite - effFaceBlack) + effFaceBlack;
 
     float luma = dot(glassCol, vec3(0.2126, 0.7152, 0.0722));
+    // Fade out the artificial inner shade on untinted diffuse white.
+    // Use the weakest channel so bright colors keep their original contrast.
+    float faceShade = 1.0;
+    if (!dark && !menu && !popover && cmd.tintColor.a <= 0.001 && cmd.maxLuma >= 0.99 && cmd.faceWhite >= 1.0 &&
+        (cmd.fillColor.a <= 0.001 || min(cmd.fillColor.r, min(cmd.fillColor.g, cmd.fillColor.b)) >= 0.999)) {
+        faceShade -= smoothstep(0.96, 0.998, min(refracted.r, min(refracted.g, refracted.b)));
+    }
     if (luma > cmd.maxLuma) {
-        glassCol *= mix(1.0, cmd.maxLuma / max(1e-4, luma), 0.75);
+        glassCol *= mix(1.0, cmd.maxLuma / max(1e-4, luma), 0.75 * faceShade);
     }
 
     glassCol = mix(glassCol, cmd.fillColor.rgb, cmd.fillColor.a);
@@ -814,13 +841,16 @@ void main() {
         : (exp(-(ptrDist * ptrDist) / (120.0 * 120.0)) * cmd.pressAmount);
     float pressRimBoost = 1.0 + pressMask * 0.55 * pressShineGain;
 
-    vec3 rimTint = mix(vec3(1.0), clamp(outwardCol * 1.45 + 0.22, 0.0, 1.0), max(0.0, cmd.bleedAmount) * 0.75);
+    // Reflections modulate a white glint. Neutrals stay neutral and the
+    // brightest channel of each reflected hue keeps the original glint.
+    float rimPeak = max(outwardCol.r, max(outwardCol.g, outwardCol.b));
+    vec3 rimTint = 1.0 + (outwardCol - rimPeak) * (0.46 * bleed / max(1.0, rimPeak));
     float envWeight = clamp(cmd.ambientRimTint.a, 0.0, 1.0);
-    vec3 envRim = vec3(1.0);
+    vec3 envRim = vec3(1.0, 1.0, 1.0);
     if (envWeight > 0.001) {
-        vec3 envCol = adjustSaturation(clamp(cmd.ambientRimTint.rgb, 0.0, 1.0), 1.45);
-        envRim = clamp(envCol * 1.35 + (dark ? 0.14 : 0.22), 0.0, 1.0);
-        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.78 : 0.48));
+        vec3 envCol = clamp(cmd.ambientRimTint.rgb, 0.0, 1.0);
+        envRim = 1.0 + envCol - max(envCol.r, max(envCol.g, envCol.b));
+        rimTint = mix(rimTint, envRim, envWeight * (dark ? 0.64 : 0.40));
     }
     if (dark && (selectedTab || (cmd.toolbarSurface != 0u && !cancelSurface))) {
         // Horizontal highlights taper off before the vertical cap.
@@ -862,13 +892,15 @@ void main() {
             lipMask += (1.0 - lipMask) * side * 0.68;
             trough += wall * 0.035 + 0.005 * smoothstep(0.36, 0.75, yNorm);
         }
-        glassCol -= vec3(trough * lipMask);
+        glassCol -= vec3(trough * lipMask * faceShade);
     } else {
         float botShade = smoothstep(2.4, 0.0, distIn) * max(0.0, n.y) * (dark ? 0.025 : 0.015);
         glassCol -= vec3(botShade);
     }
 
     glassCol = clamp(glassCol, 0.0, 1.0);
+    // Attenuate the HDR edge independently of the face and pointer halo.
+    const float hdrRimScale = 0.75;
     float effHoverAmt = cmd.hoverAmount * hGate;
     float effPressAmt = cmd.pressAmount * pGate;
     if (effHoverAmt > 0.005 || effPressAmt > 0.005) {
@@ -882,7 +914,7 @@ void main() {
                            + hoverMask * 0.09 * min(1.0, hoverShineGain), 0.0, 0.55);
         glassCol = mix(glassCol, litCol, sdrMix);
 
-        float rimEdge   = crispRim * 1.15 + exp(-distIn / 3.0) * 0.24;
+        float rimEdge   = hdrRimScale * (crispRim * 1.15 + exp(-distIn / 3.0) * 0.24);
         float hoverRim  = rimEdge * exp(-(ptrDist * ptrDist) / (80.0 * 80.0)) * effHoverAmt;
         float touchRim  = rimEdge * exp(-(ptrDist * ptrDist) / (98.0 * 98.0)) * effPressAmt;
 
@@ -921,7 +953,7 @@ void main() {
                 ? smoothstep(0.24, 0.46, abs(yNorm - 0.5)) * (1.0 - n.x * n.x * 0.75) * 0.10
                 : smoothstep(0.72, 0.96, yNorm) * (1.0 - n.x * n.x * 0.80) * 0.08;
         }
-        float emission = max(0.0, ceiling - 1.0) * (rimMask + botBevel + lowerBody) * strength;
+        float emission = max(0.0, ceiling - 1.0) * (hdrRimScale * (rimMask + botBevel) + lowerBody) * strength;
         glassCol += min(vec3(emission), max(vec3(0.0), vec3(ceiling) - glassCol));
     }
 

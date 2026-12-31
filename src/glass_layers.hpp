@@ -14,9 +14,9 @@ struct GlassBounds {
         y1 = std::max(y1, y + hy);
     }
 
-    bool overlaps(const GlassBounds& b) const {
-        return x0 < b.x1 + 2.f && x1 + 2.f > b.x0 &&
-               y0 < b.y1 + 2.f && y1 + 2.f > b.y0;
+    bool overlaps(const GlassBounds& b, float margin = 2.f) const {
+        return x0 < b.x1 + margin && x1 + margin > b.x0 &&
+               y0 < b.y1 + margin && y1 + margin > b.y0;
     }
 };
 
@@ -70,22 +70,46 @@ inline GlassBounds metalRasterBounds(const GlassCmdGPU& g, int w, int h, float s
             s.cx + x, s.cy + hy + std::max(4.5f, radius + offset) + guard};
 }
 
+// A tinted sibling must already be in the backdrop when the first blur
+// tap reaches it. Waiting for geometric overlap switches the whole reflection
+// on at once. Keep the normal batching for neutral material and distant pairs.
+inline bool castsGlassColor(const GlassCmdGPU& g) {
+    const auto& c = g.fillColor;
+    const float chroma = std::max({c.x, c.y, c.z}) - std::min({c.x, c.y, c.z});
+    // Exclude the slight cool bias of the default dark neutral fills.
+    return g.tintColor.w > 0.f || c.w * chroma > .02f;
+}
+
+inline float reflectionReach(const GlassCmdGPU& g) {
+    // Conservative support in points for HalfB, EighthB and QuarterB,
+    // including bilinear taps at 1x. Only the receiver's kernel matters.
+    const bool compact = !g.menuSurface && g.shapeCount == 1 &&
+                         std::min(g.shapes[0].hx, g.shapes[0].hy) <= 26.f;
+    const float radius = g.blurMix <= .5f ? 16.f : (compact ? 80.f : 320.f);
+    const float offset = 1.26f * std::fabs(g.refractionAmount) + 1.35f * std::fabs(g.dispersion);
+    return radius + std::max(9.f, offset);
+}
+
 // A layer is always a contiguous run. Compare compact bounds, then copy the
 // commands only once when the run closes (toolbar and popup passes edit them).
 inline std::vector<std::vector<GlassCmdGPU>> splitIntoDepthLayers(std::span<const GlassCmdGPU> cmds) {
     std::vector<std::vector<GlassCmdGPU>> layers;
     if (cmds.empty()) return layers;
-    std::vector<GlassBounds> bounds;
+    struct Source { GlassBounds box; bool colored; };
+    std::vector<Source> bounds;
     bounds.reserve(cmds.size());
     auto first = cmds.begin();
     for (auto it = first; it != cmds.end(); ++it) {
         const auto box = depthBounds(*it);
-        if (std::any_of(bounds.begin(), bounds.end(), [&](const auto& b) { return b.overlaps(box); })) {
+        const float reach = reflectionReach(*it);
+        if (std::any_of(bounds.begin(), bounds.end(), [&](const Source& source) {
+                return source.box.overlaps(box, source.colored ? reach : 2.f);
+            })) {
             layers.emplace_back(first, it);
             first = it;
             bounds.clear();
         }
-        bounds.push_back(box);
+        bounds.push_back({box, castsGlassColor(*it)});
     }
     layers.emplace_back(first, cmds.end());
     return layers;

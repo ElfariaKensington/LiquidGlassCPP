@@ -207,6 +207,7 @@ struct DrawList {
         bool snapToPixels = true; // Disable for continuously translated scroll content.
         float drawScaleY = 0.0f; // Optional vertical GPU quad scale (<= 0 inherits drawScale)
         uint16_t tint = 0; // One-based index into the owning draw list.
+        bool mobileLabel = false; // System label coverage and typographic alignment on Metal.
     };
     struct TextTint {
         Rect frame;
