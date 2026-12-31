@@ -1,5 +1,6 @@
 // Single-canvas host for Emscripten. See web/host.js for browser events.
 #include "platform.hpp"
+#include "web_lighting.hpp"
 #include <emscripten.h>
 #include <emscripten/html5.h>
 
@@ -11,6 +12,7 @@ struct Browser {
     MetalRenderer renderer;
     DrawList list;
     double previous = 0;
+    web::PointerLight light;
     std::string clipboard;
     MenuBarStyleConfig style;
     MenuBarToggleBinding binding;
@@ -25,7 +27,13 @@ bool createContext() {
     // Bind the supplied element, including canvases inside a shadow root.
     EM_ASM({ specialHTMLTargets["!lg"] = Module.canvas || document.getElementById("canvas"); });
     auto context = emscripten_webgl_create_context("!lg", &attributes);
-    return context > 0 && emscripten_webgl_make_context_current(context) == EMSCRIPTEN_RESULT_SUCCESS;
+    if (context <= 0 || emscripten_webgl_make_context_current(context) != EMSCRIPTEN_RESULT_SUCCESS)
+        return false;
+    EM_ASM({
+        Module.lgFloat = !!(Module.lgEmbedded && navigator.gpu && matchMedia("(dynamic-range: high)").matches &&
+            (GLctx.getExtension("EXT_color_buffer_float") || GLctx.getExtension("EXT_color_buffer_half_float")));
+    });
+    return true;
 }
 
 void wake() { EM_ASM({ Module.lgWake?.(); }); }
@@ -42,6 +50,18 @@ void send(InputEvent event, unsigned mods = 0) {
 } // namespace
 
 extern "C" {
+EMSCRIPTEN_KEEPALIVE void lg_extended(bool enabled) {
+    if (!host.app) return;
+    detail::WindowAccess::updateDisplayHeadroom(*host.app, enabled ? 1.7f : 1.f);
+    wake();
+}
+
+EMSCRIPTEN_KEEPALIVE void lg_light(float x, float y, bool present) {
+    host.light.position = {x,y};
+    host.light.visible = present;
+    wake();
+}
+
 EMSCRIPTEN_KEEPALIVE void lg_resize(int w, int h, float scale, bool rtl) {
     if (!host.app || w < 1 || h < 1 || scale <= 0) return;
     host.renderer.resize(w, h, scale);
@@ -66,6 +86,7 @@ EMSCRIPTEN_KEEPALIVE void lg_pointer(int type, float x, float y, float dx, float
     e.dx = dx; e.dy = dy;
     e.clickCount = clicks;
     e.precise = e.type == InputEvent::Scroll;
+    host.light.input(e);
     send(std::move(e), mods);
 }
 
@@ -98,6 +119,7 @@ EMSCRIPTEN_KEEPALIVE double lg_frame(double now) {
         detail::WindowAccess::FrameScope scope(&app);
         app.tick(std::clamp(dt, .0001f, .1f));
         app.buildDrawList(host.list, host.renderer);
+        host.light.apply(host.list);
         host.renderer.render(host.list);
     }
     EM_ASM({ Module.lgPainted($0); }, int(host.list.cursorShape));

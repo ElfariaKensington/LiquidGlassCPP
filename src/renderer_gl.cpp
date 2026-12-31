@@ -271,6 +271,8 @@ struct MetalRenderer::Impl {
     GLProcs gl;
 #if defined(__EMSCRIPTEN__)
     bool keyboardFocus = false;
+    bool wideTargets = false;
+    GLint encodeExtended = -1;
 #endif
     bool headless = false;
 
@@ -334,8 +336,8 @@ struct MetalRenderer::Impl {
         glGenTextures(1, &r.tex);
         glBindTexture(GL_TEXTURE_2D, r.tex);
 #if defined(__EMSCRIPTEN__)
-        // Renderable and linearly filterable without float color extensions.
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, r.w, r.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, wideTargets ? GL_RGBA16F : GL_RGBA8, r.w, r.h, 0,
+                     GL_RGBA, wideTargets ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, nullptr);
 #else
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, r.w, r.h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
 #endif
@@ -455,6 +457,10 @@ struct MetalRenderer::Impl {
         glDisable(GL_BLEND);
         bindFullViewport(w, h);
         gl.UseProgram(progBlit);
+#if defined(__EMSCRIPTEN__)
+        if (encodeExtended >= 0)
+            gl.Uniform1i(encodeExtended, dstFBO == 0 && EM_ASM_INT({ return !!Module.lgExtended; }));
+#endif
         gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src.tex);
         gl.BindVertexArray(vaoEmpty);
@@ -861,9 +867,12 @@ struct MetalRenderer::Impl {
         gl.BindFramebuffer(GL_FRAMEBUFFER, finalRT.fbo);
         std::vector<float> fp((size_t)pixelW * pixelH * 4);
 #if defined(__EMSCRIPTEN__)
-        std::vector<uint8_t> bytes(fp.size());
-        glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
-        std::transform(bytes.begin(), bytes.end(), fp.begin(), [](uint8_t b) { return b / 255.f; });
+        if (wideTargets) glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_FLOAT, fp.data());
+        else {
+            std::vector<uint8_t> bytes(fp.size());
+            glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_UNSIGNED_BYTE, bytes.data());
+            std::transform(bytes.begin(), bytes.end(), fp.begin(), [](uint8_t b) { return b / 255.f; });
+        }
 #else
         glReadPixels(0, 0, pixelW, pixelH, GL_RGBA, GL_FLOAT, fp.data());
 #endif
@@ -947,6 +956,9 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->progUIRect     = impl_->linkProgram(vsFull, fsUr, "ui_rect");
     impl_->progText       = impl_->linkProgram(vsText, fsTx, "text");
     impl_->progBlit       = impl_->linkProgram(vsFull, fsBl, "blit");
+#if defined(__EMSCRIPTEN__)
+    impl_->wideTargets = EM_ASM_INT({ return !!Module.lgFloat; });
+#endif
 
     GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsImg, fsUr, fsTx, fsBl};
     for (GLuint s : shaders) if (s) gl.DeleteShader(s);
@@ -977,6 +989,10 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     setTexUnit(impl_->progKawaseDown, "srcTex", 0);
     setTexUnit(impl_->progKawaseUp,   "srcTex", 0);
     setTexUnit(impl_->progBlit,       "srcTex", 0);
+#if defined(__EMSCRIPTEN__)
+    if (impl_->wideTargets)
+        impl_->encodeExtended = gl.GetUniformLocation(impl_->progBlit, "encodeExtended");
+#endif
     setTexUnit(impl_->progImage,      "pixels", 0);
     setTexUnit(impl_->progText,       "atlasTex", 0);
     setTexUnit(impl_->progGlass,      "sharpTex", 0);

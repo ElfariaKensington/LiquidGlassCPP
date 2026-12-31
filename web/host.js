@@ -17,6 +17,93 @@ Module.lgStart = function(minWidth, minHeight) {
                       (e.altKey ? 4 : 0) | (e.ctrlKey ? 8 : 0);
     let frame = 0, timer = 0, scale = 1, ready = false, lost = false, connected = false;
 
+    // WebGL presents through an 8-bit default framebuffer. On HDR displays
+    // transfer its packed frame directly on the GPU to an extended canvas.
+    // No pixel readback, and the ordinary canvas remains the input target.
+    const highRange = matchMedia("(dynamic-range: high)");
+    let output, generation = 0;
+    function stopHDR() {
+        ++generation;
+        if (!output) return;
+        output.texture?.destroy();
+        output.ctx.unconfigure();
+        output.view.remove();
+        canvas.style.opacity = output.opacity;
+        output = null;
+        Module.lgExtended = false;
+        Module._lg_extended(false);
+    }
+    async function startHDR() {
+        stopHDR();
+        if (!connected || !Module.lgFloat || !highRange.matches) return;
+        const token = generation;
+        try {
+            const key = Symbol.for("LiquidGlassCPP.webgpu");
+            if (!globalThis[key]) {
+                globalThis[key] = navigator.gpu.requestAdapter().then(a => a?.requestDevice());
+            }
+            const device = await globalThis[key];
+            if (!device || generation !== token) return;
+            const view = document.createElement("canvas");
+            const ctx = view.getContext("webgpu");
+            if (!ctx?.getConfiguration) return;
+            ctx.configure({device, format:"rgba16float", alphaMode:"opaque", colorSpace:"srgb",
+                           toneMapping:{mode:"extended"}});
+            if (ctx.getConfiguration()?.toneMapping?.mode !== "extended") {
+                ctx.unconfigure();
+                return;
+            }
+            const shader = device.createShaderModule({code:`
+                @group(0) @binding(0) var frame: texture_2d<f32>;
+                @vertex fn vertexMain(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                    let corners = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
+                    return vec4f(corners[i],0,1);
+                }
+                @fragment fn fragmentMain(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                    let rgb = textureLoad(frame, vec2i(p.xy), 0).rgb;
+                    return vec4f(rgb * (255.0/200.0),1);
+                }`});
+            const pipeline = await device.createRenderPipelineAsync({
+                layout:"auto", vertex:{module:shader,entryPoint:"vertexMain"},
+                fragment:{module:shader,entryPoint:"fragmentMain",targets:[{format:"rgba16float"}]}
+            });
+            if (generation !== token) { ctx.unconfigure(); return; }
+            view.setAttribute("part", "canvas");
+            view.setAttribute("aria-hidden","true");
+            view.style.pointerEvents = "none";
+            canvas.insertAdjacentElement("afterend",view);
+            output = {ctx, view, device, pipeline, opacity:canvas.style.opacity};
+            canvas.style.opacity = "0";
+            Module.lgExtended = true;
+            Module._lg_extended(true);
+            device.lost.then(() => {
+                if (generation === token) { delete globalThis[key]; stopHDR(); }
+            });
+        } catch { if (generation === token) stopHDR(); }
+    }
+    function presentHDR() {
+        const {device, pipeline, view, ctx} = output;
+        const {width, height} = canvas;
+        if (!output.texture || view.width !== width || view.height !== height) {
+            output.texture?.destroy();
+            view.width = width;
+            view.height = height;
+            output.texture = device.createTexture({size:[width,height], format:"rgba8unorm",
+                usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST});
+            output.group = device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+                entries:[{binding:0,resource:output.texture.createView()}]});
+        }
+        device.queue.copyExternalImageToTexture({source:canvas},{texture:output.texture},[width,height]);
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginRenderPass({colorAttachments:[{view:ctx.getCurrentTexture().createView(),
+            clearValue:[0,0,0,1],loadOp:"clear",storeOp:"store"}]});
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0,output.group);
+        pass.draw(3);
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+    }
+
     function draw(now) {
         if (document.hidden || lost) { frame = 0; return; }
         Module.lgBeforeFrame?.();
@@ -32,6 +119,10 @@ Module.lgStart = function(minWidth, minHeight) {
     }
     Module.lgWake = wake;
     Module.lgPainted = function(cursor) {
+        if (output) {
+            try { presentHDR(); }
+            catch { stopHDR(); }
+        }
         const next = cursors[cursor] || "default";
         if (canvas.style.cursor !== next) canvas.style.cursor = next;
         if (!ready) {
@@ -63,8 +154,23 @@ Module.lgStart = function(minWidth, minHeight) {
     function preferences() {
         Module._lg_preferences(dark.matches, reduced.matches, !!document.fullscreenElement);
     }
+    // Nearby HTML can cover the canvas. Light glass below the cursor without
+    // giving the covered control focus or synthesizing a click.
+    let nearby = false;
+    function outside(e) {
+        if (!Module.lgEmbedded || owner !== null || e.pointerType === "touch" ||
+            e.composedPath().includes(canvas)) return;
+        const r = canvas.getBoundingClientRect();
+        const x = e.clientX-r.left, y = e.clientY-r.top;
+        const visible = r.width && r.height && x > -86 && x < r.width+86 && y > -86 && y < r.height+86;
+        if (visible) Module._lg_light(x*canvas.width/(scale*r.width),y*canvas.height/(scale*r.height),true);
+        else if (nearby) Module._lg_light(0,0,false);
+        nearby = !!visible;
+    }
     const observer = new ResizeObserver(resize);
     const listeners = [
+        [window, "pointermove", outside],
+        [highRange, "change", startHDR],
         [window, "resize", resize],
         [dark, "change", preferences],
         [reduced, "change", preferences],
@@ -197,10 +303,12 @@ Module.lgStart = function(minWidth, minHeight) {
         observer.observe(canvas);
         preferences();
         resize();
+        startHDR();
         wake();
     };
     Module.lgDisconnect = () => {
         connected = false;
+        stopHDR();
         cancel();
         for (const [target, type, fn] of listeners) target.removeEventListener(type, fn);
         observer.disconnect();

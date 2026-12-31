@@ -7,9 +7,18 @@
   const days = byId("days"), savedOnly = byId("saved-only"), field = byId("trip-name");
   const packs = [0,1,2].map(i => byId("pack" + i));
   const featured = itineraries.slice(0,4);
+  const coordinates = ["46°36′ N   11°44′ E","35°01′ N   135°46′ E","40°38′ N   14°36′ E","31°06′ N   4°01′ W"];
+  const views = ["route","plan","packing","journal"];
+  const agenda = ["start-date","start-time","party","notes"];
+  const local = new Date();
+  const today = [local.getFullYear(),String(local.getMonth()+1).padStart(2,"0"),String(local.getDate()).padStart(2,"0")].join("-");
   const collection = [itineraries[2], itineraries[4], itineraries[1], itineraries[0], itineraries[5], itineraries[3]];
   const categories = category.getAttribute("labels").split("|");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  document.addEventListener("keydown", e => {
+    if (e.key === "Tab") document.documentElement.classList.add("keyboard");
+  },true);
+  document.addEventListener("pointerdown", () => document.documentElement.classList.remove("keyboard"),true);
   const clean = t => String(t || "").replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, " ")
     .replace(/\s+/gu," ").trim().normalize("NFC");
   const normalize = text => clean(text).normalize("NFD").replace(/\p{M}/gu,"").toLowerCase();
@@ -28,11 +37,15 @@
     const item = cached?.[route.id];
     records.set(route.id, {
       saved: item?.saved === true, planned: item?.planned === true,
+      "start-date": /^\d{4}-\d\d-\d\d$/.test(item?.["start-date"]) ? item["start-date"] : today,
+      "start-time": /^\d\d:\d\d$/.test(item?.["start-time"]) ? item["start-time"] : "09:00",
+      party: Number.isInteger(item?.party) && item.party>=0 && item.party<5 ? item.party : 0,
+      notes: typeof item?.notes === "string" ? item.notes : "",
       name: typeof item?.name === "string" ? clean(item.name) : "",
       packed: packs.map((_,i) => item?.packed?.[i] === true)
     });
   }
-  let toastTimer, limit = 6, onlySaved = false, current = 0, selected = null;
+  let toastTimer, limit = 6, onlySaved = false, shortest = false, current = 0, selected = null, results = [];
   const record = route => records.get(route.id);
   function announce(message) {
     clearTimeout(toastTimer);
@@ -80,26 +93,42 @@
       painter.fillStyle = grad;
       painter.fillRect(0,0,w,h);
     };
-    shade(w,0,[[0,.38],[.4,.14],[.78,0]]);
-    shade(0,h,[[0,.39],[.35,0],[.55,.06],[1,.51]]);
+    shade(w,0,[[0,.42],[.35,.19],[.75,0]]);
+    shade(0,h,[[0,.4],[.32,.01],[.58,.09],[.85,.37],[1,.52]]);
+    if (w<=730) {
+      // Text extends beyond the shaded left edge of a narrow photo crop.
+      shade(0,h,[[0,.12],[.25,0],[.42,.26],[.65,.42],[.82,0]]);
+    }
     if (vista.setBackdrop(painter.getImageData(0,0,canvas.width,canvas.height))) vista.classList.add("loaded");
   }
+  const previews = featured.map((route,index)=>{
+    const tile = document.createElement("button");
+    tile.setAttribute("aria-label","Show " + route.name);
+    const img = new Image();
+    img.alt = "";
+    img.src = travelImages[route.id];
+    img.style.objectPosition = route.crop.map(x=>x*100+"%").join(" ");
+    tile.append(img);
+    tile.onclick = () => feature(index);
+    byId("film").append(tile);
+    return {tile,img};
+  });
   async function feature(index) {
     current = (index+featured.length)%featured.length;
     const token = ++revision;
-    const route = featured[current], next = featured[(current+1)%featured.length];
-    const cover = new Image();
-    cover.src = travelImages[route.id];
+    const route = featured[current], cover = previews[current].img;
     try { await cover.decode(); } catch { if (token === revision) announce("Photo unavailable."); return; }
     if (token !== revision) return;
     photo = cover;
     const heading = byId("headline");
-    heading.textContent = route.name;
-    if (route.name.startsWith("The ")) heading.replaceChildren(text("em","The"), " " + route.name.slice(4));
+    heading.textContent = route.name.replace(/^The /,"");
+    vista.dataset.place = route.id;
+    byId("length").textContent = route.steps.length+" days";
+    byId("coordinates").textContent = coordinates[current];
+    byId("number").textContent = String(current+1).padStart(2,"0");
     byId("region").textContent = route.region;
     byId("intro").textContent = route.intro;
-    byId("preview").querySelector("img").src = travelImages[next.id];
-    byId("preview").querySelector("strong").textContent = next.name;
+    previews.forEach(({tile},i)=>tile.setAttribute("aria-current",String(i===current)));
     slides.value = current;
     syncFavorite();
     paint();
@@ -114,7 +143,16 @@
   }).observe(vista);
   vista.addEventListener("lg-ready",paint);
   byId("arrows").addEventListener("change",e => feature(current + (e.target.value ? 1 : -1)));
-  byId("preview").onclick = () => feature(current+1);
+  byId("more").addEventListener("change",e=>{
+    const route = featured[current];
+    if (e.target.value===3) { byId("credits").click(); return; }
+    const panel = byId(["facts","daily","photo"][e.target.value]);
+    panel.textContent = route.name;
+    panel.setAttribute("labels",panel.id==="daily" ?
+      route.steps.map(([stop],i)=>("Day "+(i+1)+"   "+stop)).join("|") :
+      [route.region,route.category+" · "+route.steps.length+" days",coordinates[current]].join("|"));
+    panel.open=true;
+  });
   slides.addEventListener("change",() => feature(slides.value));
   favorite.addEventListener("click",() => save(featured[current]));
   byId("explore").addEventListener("click",() => showTrip(featured[current]));
@@ -146,10 +184,24 @@
     heart.onclick = () => save(route);
     return el;
   }
+  const compactTable = matchMedia("(max-width: 465px)");
+  function updateTable() {
+    const table = byId("trip-table"), compact = compactTable.matches;
+    table.setAttribute("labels", compact ? "Journey|Country|Days" : "Journey|Region|Days");
+    table.style.height = 36 + 43*results.length + "px";
+    table.rows = results.map(route=>[route.name,compact ? route.region.split(", ").at(-1) : route.region,
+                                     String(route.steps.length)]);
+  }
+  compactTable.addEventListener("change",updateTable);
   function renderTrips() {
-    const results = collection.filter(matches);
-    const filtered = limit < 6 || onlySaved || category.value !== 0 || !!clean(query.value);
-    byId("heading").textContent = ["Explore trips", "Saved trips", "Your planner"][nav.value];
+    results = collection.filter(matches);
+    if (shortest) results.sort((a,b)=>a.steps.length-b.steps.length);
+    const filtered = limit < 6 || onlySaved || shortest || category.value !== 0 || !!clean(query.value);
+    byId("heading").textContent = ["All journeys", "Saved trips", "Your planner"][nav.value];
+    byId("total").textContent = String(results.length).padStart(2,"0");
+    byId("trips").hidden = byId("layout").value === 1;
+    byId("index-view").hidden = !byId("trips").hidden || !results.length;
+    updateTable();
     byId("trips").replaceChildren(...results.map(card));
     byId("empty").hidden = !!results.length;
     const info = filtered ? ["No trips found","Try another destination or a longer trip."] :
@@ -161,13 +213,14 @@
       + (clean(query.value) ? " for “" + clean(query.value) + "”" : "")
       + (limit < 6 ? " · Up to " + limit + " days" : "") + (onlySaved ? " · Saved only" : "");
     byId("match").parentElement.hidden = !filtered;
-    byId("refine").toggleAttribute("prominent",limit < 6 || onlySaved);
+    byId("refine").toggleAttribute("prominent",limit < 6 || onlySaved || shortest);
     if (clean(query.value)) query.setAttribute("aria-description",results.length + " matching trips");
     else query.removeAttribute("aria-description");
   }
   function clearFilters() {
     limit = 6;
     onlySaved = false;
+    shortest = false;
     category.value = 0;
     query.value = "";
     renderTrips();
@@ -186,36 +239,49 @@
     if (nav.value !== 0) goToResults();
   });
   category.addEventListener("change",renderTrips);
+  byId("layout").addEventListener("change",renderTrips);
+  byId("trip-table").addEventListener("change",e=>{
+    if (results[e.target.value]) showTrip(results[e.target.value]);
+  });
   query.addEventListener("input",renderTrips);
   query.addEventListener("submit",goToResults);
 
   function openSheet(mode,heading) {
     title.textContent = heading;
     title.hidden = mode === "detail";
-    byId("detail-photo").hidden = mode !== "detail";
     for (const id of ["options","detail","sources"]) byId(id).hidden = id !== mode;
     sheet.setAttribute("aria-labelledby",mode === "detail" ? "route-title" : "sheet-title");
-    sheet.showModal();
+    if (!sheet.open) sheet.showModal();
     sheet.scrollTop = 0;
   }
   sheet.querySelector(".close").onclick = () => sheet.close();
   sheet.addEventListener("click",e => {
+    if (e.target !== sheet) return;
     const b=sheet.getBoundingClientRect();
     if (e.clientX<b.left || e.clientX>b.right || e.clientY<b.top || e.clientY>b.bottom) sheet.close();
   });
-  sheet.addEventListener("close",()=>{selected=null;});
+  sheet.addEventListener("close",()=>{ selected=null; byId("clear-check").open=false; });
   const updateLimit = () => { byId("day-label").textContent = days.value + " days"; };
   days.addEventListener("input",updateLimit);
   byId("refine").addEventListener("click",() => {
     days.value = limit;
     savedOnly.checked = onlySaved;
+    byId("original-order").checked = !shortest;
+    byId("short-order").checked = shortest;
     updateLimit();
     openSheet("options","Filter trips");
   });
-  byId("restore").onclick = () => { days.value=6; savedOnly.checked=false; updateLimit(); };
+  byId("restore").onclick = () => {
+    days.value=6;
+    savedOnly.checked=false;
+    byId("original-order").checked=true;
+    byId("short-order").checked=false;
+    updateLimit();
+  };
   byId("apply").addEventListener("click",() => {
     limit = days.value;
     onlySaved = savedOnly.checked;
+    shortest = byId("short-order").checked;
     renderTrips();
     sheet.close();
   });
@@ -224,6 +290,19 @@
     byId("packed").textContent = n + " of " + packs.length;
     byId("progress").value = n;
   }
+  function setChapter(index) {
+    byId("sections").value=index;
+    byId("compact-sections").value=index;
+    views.forEach((name,i)=>byId(name).hidden=i!==index);
+    byId("clear-check").open=false;
+    sheet.querySelector(".pages").scrollTop=0;
+  }
+  for(const panel of ["sections","compact-sections"])
+    byId(panel).addEventListener("change",e=>setChapter(e.target.value));
+  byId("turn").addEventListener("change",e=>{
+    const pos=collection.indexOf(selected);
+    showTrip(collection[(pos+(e.target.value?1:-1)+collection.length)%collection.length]);
+  });
   function showTrip(route) {
     selected = route;
     const details = byId("detail-photo");
@@ -238,12 +317,34 @@
       return li;
     }));
     const item = record(route);
+    byId("turn").textContent = (collection.indexOf(route)+1)+" / "+collection.length;
+    for (const id of agenda) byId(id).value = item[id];
+    byId("extras").rows=[
+      ["Travel essentials","Passport or ID","Copies of reservations","Local transport card"],
+      route.category==="Nature" ? ["Outdoors","Refillable bottle","Light rain jacket","Sun protection"] :
+        route.category==="Coast" ? ["By the sea","Sun protection","Quick-dry towel","Swimwear"] :
+          ["In the city","Transit pass","Day bag","Compact umbrella"]
+    ];
+    setChapter(0);
     field.value = item.name || route.name;
     packs.forEach((box,i)=>{box.checked=item.packed[i];});
     updatePacked();
-    byId("add-trip").textContent = item.planned ? "Remove from planner" : "Add to planner";
+    byId("add-trip").textContent = item.planned ? "Remove trip" : "Add to planner";
     openSheet("detail",route.name);
   }
+  for (const id of agenda) byId(id).addEventListener("input",()=>{
+    if (!selected) return;
+    record(selected)[id] = byId(id).value;
+    store();
+  });
+  byId("reset-pack").onclick=()=>{ byId("clear-check").open=true; };
+  byId("clear-check").addEventListener("close",e=>{
+    if (!selected || e.detail!==1) return;
+    record(selected).packed.fill(false);
+    packs.forEach(box=>box.checked=false);
+    updatePacked();
+    store();
+  });
   field.addEventListener("input",()=>{
     if (!selected) return;
     record(selected).name = clean(field.value);
@@ -258,13 +359,24 @@
   }));
   byId("add-trip").addEventListener("click",()=>{
     if (!selected) return;
+    if (record(selected).planned) {
+      byId("decision").showModal();
+      byId("remove").open=true;
+    } else togglePlan();
+  });
+  byId("decision").addEventListener("cancel",e=>{ e.preventDefault(); byId("remove").open=false; byId("decision").close(); });
+  byId("remove").addEventListener("close",e=>{
+    byId("decision").close();
+    if (selected && e.detail===1) togglePlan();
+  });
+  function togglePlan() {
     const item = record(selected);
     item.planned = !item.planned;
     announce(item.planned ? "Added to your planner" : "Removed from your planner");
     store();
     renderTrips();
     sheet.close();
-  });
+  }
   byId("credits").onclick = () => {
     byId("sources").replaceChildren(...itineraries.map(route=>{
       const a = text("a",route.name);

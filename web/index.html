@@ -15,8 +15,10 @@
 </head>
 <body>
 <svg class="icons" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-  <symbol id="mark" viewBox="0 0 48 36">
-    <path d="M1 31 18 3l6.4 10.6L30.7 3 47 31H29.6l-5.3-9.1L18.9 31H1Zm8.6-4.9h6.6l5.2-8.4-3.4-5.6-8.4 14Zm17.6-8.3 5.1 8.3h6.2l-7.8-14-3.5 5.7Z" stroke="none" fill="currentColor"/>
+  <symbol id="mark" viewBox="0 0 40 40">
+    <circle cx="20" cy="20" r="17.5" stroke-width="2.1"/>
+    <path d="M30.3 9.7 24 24 9.7 30.3 16 16Z" stroke-width="1.6"/>
+    <path d="m30.3 9.7-6.3 14.3-8-8Z" fill="currentColor" stroke="none"/>
   </symbol>
   <symbol id="pin" viewBox="0 0 24 24"><path d="M20 10c0 5.4-8 12-8 12s-8-6.6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="2.8"/></symbol>
   <symbol id="heart" viewBox="0 0 24 24"><path d="M12 21S2 14.6 2 8.7C2 3.2 8 1.6 12 6.4c4-4.8 10-3.2 10 2.3C22 14.6 12 21 12 21Z"/></symbol>
@@ -27,37 +29,51 @@
 </svg>
 <a href="#collection" class="skip">Skip to trips</a>
 <main>
-  <lg-surface id="vista" platform="ios" theme="dark" aria-label="Featured trips">
+  <lg-surface id="vista" platform="ios" theme="dark" aria-label="Featured journeys">
     <a class="wordmark" href="#home" aria-label="Wayfare home"><svg><use href="#mark"/></svg>Wayfare</a>
-    <lg-tabs id="navigation" labels="Explore|Saved|Planner" aria-label="Collection view"
-      clear tint="#18212058" frost="0.45" foreground="#ffffff" selection="#ffffffed" accent="#182621" font-size="14"></lg-tabs>
-    <lg-search id="query" placeholder="Search destinations" aria-label="Search destinations"
-      clear tint="#1624244d" foreground="#ffffff" frost="0.5" font-size="14"></lg-search>
+    <lg-tabs id="navigation" labels="Explore|Saved|Planner" aria-label="Collection view" clear tint="#1020262b"
+      frost="0.28" foreground="#ffffffed" accent="#ffffff" selection="#ffffff38" font-size="14"></lg-tabs>
+    <lg-search id="query" placeholder="Search trips" aria-label="Search destinations"
+      clear tint="#10202629" foreground="#ffffff" frost="0.24" font-size="14"></lg-search>
+    <lg-menu id="more" labels="Trip facts|Daily route|View photograph|Photo credits" icons="info.circle|map|photo|book" prominent prism
+      icon="ellipsis" icon-size="19" foreground="#ffffff" aria-label="More trip options"></lg-menu>
 
     <div class="story" aria-live="polite">
-      <div class="eyebrow"><svg><use href="#pin"/></svg><span id="region"></span></div>
-      <h1 id="headline"></h1>
-      <p id="intro"></p>
+      <div class="eyebrow"><svg><use href="#pin"/></svg><span id="region"></span><i></i><span id="length"></span></div>
+      <h1 id="headline"></h1><p id="intro"></p>
     </div>
-    <lg-button id="explore" clear tint="#f7f8ecf5" foreground="#172b26" font-size="16"
-       icon="arrow.right" icon-size="19" trailing>View itinerary</lg-button>
-    <lg-button id="favorite" clear tint="#ffffff27" foreground="#ffffff" frost="0.27"
-       icon="heart" icon-size="24" aria-label="Save featured trip"></lg-button>
-    <lg-pages id="slides" count="4" foreground="#ffffff" selection="#ffffff78" aria-label="Featured trip"></lg-pages>
-    <lg-glass id="preview-glass" clear radius="24" frost="0.48" tint="#10201f4d" disabled></lg-glass>
-    <button id="preview" type="button"><img alt=""><span><small>Up next</small><strong></strong></span></button>
+    <lg-button id="explore" clear tint="#fffefaff" foreground="#142120" font-size="16"
+       icon="arrow.right" icon-size="20" trailing>View itinerary</lg-button>
+    <lg-button id="favorite" prism tint="#111a2117" foreground="#ffffff" icon="heart" icon-size="24" aria-label="Save featured trip"></lg-button>
+    <div class="compass" aria-hidden="true">
+      <span>N</span><svg viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" stroke-dasharray=".7 4.012" stroke-width="3"/>
+        <path d="M32 7 39 32 32 57 25 32Z" stroke-width="1.2" transform="rotate(24 32 32)"/>
+        <path d="M32 7 39 32H25Z" fill="currentColor" transform="rotate(24 32 32)" stroke="none"/></svg>
+      <span id="coordinates"></span>
+    </div>
+    <a href="#collection" id="scroll"><svg viewBox="0 0 24 24"><path d="M12 3v17m-7-7 7 7 7-7"/></svg>All journeys</a>
+    <lg-glass id="film-glass" prism radius="27" tint="#21251c1a" disabled></lg-glass>
+    <div id="film" aria-label="Choose featured destination"></div>
+    <div class="frame-count"><span id="number">01</span><i></i>04</div>
+    <lg-pages id="slides" count="4" foreground="#ffffff" selection="#ffffff80" aria-label="Featured trip"></lg-pages>
     <lg-toolbar id="arrows" clear labels="Previous|Next" icons="chevron.left|chevron.right" aria-label="Previous or next trip"
-       foreground="#ffffff" frost="0.28" tint="#ffffff25"></lg-toolbar>
+       foreground="#ffffff" frost="0.16" tint="#ffffff18"></lg-toolbar>
+    <lg-popover id="facts" anchor="more" aria-label="Trip facts"></lg-popover>
+    <lg-sheet id="daily" aria-label="Daily route"></lg-sheet>
+    <lg-cover id="photo" aria-label="Photograph"></lg-cover>
   </lg-surface>
-
   <section id="collection" aria-labelledby="heading">
+    <div class="section-top"><h2 id="heading">All journeys</h2><span id="total"></span></div>
     <lg-surface id="browse" platform="ios" theme="light">
-      <h2 id="heading">Explore trips</h2>
       <lg-segmented id="category" labels="All|Nature|Coast|City" aria-label="Trip type"></lg-segmented>
-      <lg-button id="refine" icon="slider.horizontal.3" font-size="14" icon-size="17" aria-label="Filter trips">Filters</lg-button>
+      <lg-button id="refine" icon="slider.horizontal.3" font-size="14" icon-size="16">Filters</lg-button>
+      <lg-toolbar id="layout" selectable labels="Cards|List" icons="square.grid.2x2|list.bullet" aria-label="View as cards or list"></lg-toolbar>
     </lg-surface>
     <div class="summary" hidden><span id="match"></span><button id="clear">Clear filters</button></div>
     <div id="trips"></div>
+    <lg-surface id="index-view" theme="light" hidden>
+      <lg-table id="trip-table" labels="Journey|Region|Days" widths="auto|auto|56" aria-label="Compare trips"></lg-table>
+    </lg-surface>
     <div id="empty" hidden>
       <h3></h3><p></p><button id="back">Explore all trips</button>
     </div>
@@ -81,31 +97,66 @@
 
 <dialog id="sheet" aria-labelledby="sheet-title">
   <button class="close" aria-label="Close"><svg><use href="#close"/></svg></button>
-  <div id="detail-photo" hidden><img alt=""><div><small></small><h2></h2></div></div>
   <h2 id="sheet-title"></h2>
   <lg-surface id="options" theme="light" platform="ios">
     <div class="filter-line"><span>Maximum length</span><output id="day-label"></output></div>
     <lg-slider id="days" aria-label="Maximum days" min="2" max="6" step="1" value="6"></lg-slider>
     <span class="saved-label">Saved trips only</span>
     <lg-switch id="saved-only" aria-label="Saved trips only"></lg-switch>
-    <button id="restore">Reset</button>
-    <lg-button id="apply" clear tint="#173931ff" foreground="#ffffff">Show trips</lg-button>
+    <span class="sort-label">Sort by</span>
+    <lg-radio id="original-order" name="sort" checked>Featured</lg-radio>
+    <lg-radio id="short-order" name="sort">Shortest first</lg-radio>
+    <lg-push id="restore">Reset</lg-push>
+    <lg-button id="apply" clear tint="#19332bff" foreground="#ffffff">Show trips</lg-button>
   </lg-surface>
   <div id="detail" hidden>
-    <p id="description"></p>
-    <ol id="stops"></ol>
-    <lg-surface id="plan" platform="ios" theme="light">
-      <span class="plan-label">Trip name</span>
-      <lg-field id="trip-name" aria-label="Trip name" placeholder="Name your trip" font-size="15"></lg-field>
-      <div class="plan-label">Packing list <output id="packed"></output></div>
-      <lg-progress id="progress" max="3" value="0" aria-label="Packing progress" foreground="#267153"></lg-progress>
-      <lg-checkbox id="pack0">Travel documents</lg-checkbox>
-      <lg-checkbox id="pack1">Charging cables</lg-checkbox>
-      <lg-checkbox id="pack2">Walking shoes</lg-checkbox>
-      <lg-button id="add-trip" clear tint="#173931ff" foreground="#ffffff">Add to planner</lg-button>
+    <div id="detail-photo"><img alt=""><div><small></small><h2 id="route-title"></h2></div></div>
+    <div class="trip-body">
+      <lg-surface id="chapters" platform="ios" theme="light">
+        <lg-sidebar id="sections" labels="Itinerary|Trip details|Packing|Notes" icons="map|clock|checkmark|rectangle.and.pencil.and.ellipsis"
+          aria-label="Trip sections" accent="#1c5143" selection="#24403319"></lg-sidebar>
+        <lg-segmented id="compact-sections" labels="Route|Details|Packing|Notes" aria-label="Trip sections"></lg-segmented>
+      </lg-surface>
+      <div class="pages">
+        <div id="route"><p id="description"></p><ol id="stops"></ol></div>
+        <lg-surface id="plan" platform="ios" theme="light" hidden>
+          <label for="trip-name">Trip name</label>
+          <lg-field id="trip-name" aria-label="Trip name" placeholder="Name your trip" font-size="15"></lg-field>
+          <label for="start-date">Start date</label><label for="start-time">Time</label>
+          <lg-date id="start-date" aria-label="Start date"></lg-date>
+          <lg-time id="start-time" aria-label="Departure time" value="09:00"></lg-time>
+          <label for="party">Group size</label>
+          <lg-popup id="party" aria-label="Group size" labels="Solo|2 travelers|3 travelers|4 travelers|5+ travelers"></lg-popup>
+          <p>Click a date or time segment and type, or use the arrow keys.</p>
+        </lg-surface>
+        <lg-surface id="packing" platform="ios" theme="light" hidden>
+          <h3>Packing list <output id="packed"></output></h3>
+          <lg-progress id="progress" max="3" value="0" aria-label="Packing progress" foreground="#28644f"></lg-progress>
+          <lg-checkbox id="pack0">Travel documents</lg-checkbox>
+          <lg-checkbox id="pack1">Charging cables</lg-checkbox>
+          <lg-checkbox id="pack2">Walking shoes</lg-checkbox>
+          <lg-push id="reset-pack">Clear checklist</lg-push>
+          <lg-outline id="extras" aria-label="Expand packing suggestions"></lg-outline>
+          <lg-confirm id="clear-check" labels="Cancel|Clear" destructive message="Uncheck all three packing items.">Reset checklist?</lg-confirm>
+        </lg-surface>
+        <lg-surface id="journal" platform="ios" theme="light" hidden>
+          <h3>Travel notes</h3>
+          <lg-textarea id="notes" placeholder="Addresses, ideas, places to eat…" aria-label="Travel notes" font-size="15"></lg-textarea>
+          <small>Saved on this device</small>
+        </lg-surface>
+      </div>
+    </div>
+    <lg-surface id="actions" platform="ios" theme="light">
+      <lg-navigation id="turn" labels="Previous trip|Next trip" icons="chevron.left|chevron.right" aria-label="Browse journeys"></lg-navigation>
+      <lg-button id="add-trip" clear tint="#19332bff" foreground="#ffffff">Add to planner</lg-button>
     </lg-surface>
   </div>
   <div id="sources" hidden></div>
+</dialog>
+<dialog id="decision" aria-label="Remove trip">
+  <lg-surface theme="light" platform="ios">
+    <lg-alert id="remove" labels="Cancel|Remove" destructive message="Your notes and packing list will stay on this device.">Remove from planner?</lg-alert>
+  </lg-surface>
 </dialog>
 <div id="feedback" role="status" aria-live="polite"></div>
 </body>

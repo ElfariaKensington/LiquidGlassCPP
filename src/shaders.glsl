@@ -283,6 +283,26 @@ vec3 adjustSaturation(vec3 c, float sat) {
     return mix(vec3(l), c, sat);
 }
 
+#ifdef GL_ES
+// A compact specular reflection under the pointer. A soft highlight inside
+// the bevel survives SDR presentation without brightening the entire face.
+vec3 pointerGlint(vec3 color, vec2 pt, float depth) {
+    float hover = cmd.hoverAmount * clamp(cmd.hdrHoverShine / (cmd.darkMode != 0u ? 0.0448 : 0.008064),0.0,1.4);
+    float press = cmd.pressAmount * clamp(cmd.hdrPressShine / (cmd.darkMode != 0u ? 0.0672 : 0.051744),0.0,1.4);
+    if (max(hover,press) <= 0.001) return color;
+    vec2 delta = pt - vec2(cmd.pointerX,cmd.pointerY);
+    float d2 = dot(delta,delta);
+    float spot = exp(-d2 / 1010.0);
+    float edge = exp(-abs(depth - 0.72) / 1.05);
+    float intensity = min(1.0, hover * 0.63 + press * 0.63);
+    float reflection = intensity * spot * edge;
+    float soft = (hover * 0.095 + press * 0.13) * exp(-d2 / 1420.0) * exp(-depth / 19.0);
+    float ceiling = min(cmd.hdrMaxHeadroom, 1.055 * pow(max(cmd.hdrDisplayHeadroom,1.0),1.0/2.4) - 0.055);
+    vec3 lit = color + vec3(0.92,0.96,1.0) * (reflection * 0.61 + soft);
+    return max(color,min(lit,vec3(ceiling)));
+}
+#endif
+
 vec3 sampleDualBlur(vec2 uv, float bMix) {
     vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
     if (bMix <= 0.001) return texture(sharpTex, cuv).rgb;
@@ -721,6 +741,9 @@ void main() {
         }
 
         glassCol = clamp(glassCol, 0.0, 1.0) + highlight;
+#ifdef GL_ES
+        glassCol = mix(glassCol,pointerGlint(glassCol,pt,distIn),lensFade);
+#endif
         vec4 outCol;
         float effInside = insideMask * smoothstep(0.0, 0.22, lensFade);
         outCol.a = effInside + outsideCol.a * (1.0 - effInside);
@@ -894,6 +917,9 @@ void main() {
                        + vec3(0.68, 0.72, 0.78) * touchRim) * cmd.hdrPressShine;
         float maxHR = max(1.0, cmd.hdrMaxHeadroom);
         glassCol = clamp(glassCol + hdrHover + hdrTouch, 0.0, maxHR);
+#ifdef GL_ES
+        glassCol = pointerGlint(glassCol,pt,distIn);
+#endif
     }
 
     // A resting sheen adds extended-range light to the glass specular rim and lower caustic bevel.
@@ -1203,8 +1229,15 @@ in vec2 vTexUV;
 out vec4 fragColor;
 uniform sampler2D srcTex;
 
+#ifdef GL_ES
+uniform int encodeExtended;
+#endif
 void main() {
     fragColor = texture(srcTex, vTexUV);
+#ifdef GL_ES
+    // Reserve values 201..255 for super-white during the GPU canvas copy.
+    if (encodeExtended != 0) fragColor.rgb *= 200.0/255.0;
+#endif
 }
 
 // === SHADER: image_frag ===

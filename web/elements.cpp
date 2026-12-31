@@ -3,6 +3,7 @@
 #include "glass_app.hpp"
 #include <emscripten/bind.h>
 #include <sstream>
+#include <cstdio>
 
 namespace {
 using namespace lg;
@@ -48,6 +49,18 @@ std::optional<Vec4> color(const val& data) {
 }
 GlassStyleOverride optics(const val& data) {
     GlassStyleOverride style;
+    if (data["prism"].isTrue()) {
+        // Chromatic Prism from the desktop optics collection.
+        style.variant = GlassVariant::Clear;
+        style.refractionAmount = 54.f;
+        style.refractionHeight = 26.f;
+        style.blurMix = .03f;
+        style.saturation = 1.38f;
+        style.rimHighlightAmount = .88f;
+        style.dispersion = 4.2f;
+        style.bleedAmount = .55f;
+        style.shadowAlpha = .40f;
+    }
     if (!data["radius"].isNull()) style.cornerRadius = data["radius"].as<float>();
     if (!data["refraction"].isNull()) style.refractionAmount = data["refraction"].as<float>();
     if (!data["dispersion"].isNull()) style.dispersion = data["dispersion"].as<float>();
@@ -115,6 +128,8 @@ std::vector<std::string> split(const val& source) {
     return parts;
 }
 
+#include "additional_controls.inl"
+
 template<class Bar>
 void updateBar(Bar& bar, const val& data, int id, bool first) {
     constexpr bool tabs = std::is_same_v<Bar, ios::TabBar>;
@@ -125,6 +140,41 @@ void updateBar(Bar& bar, const val& data, int id, bool first) {
     bar.selectionColor = color(data["selection"]);
     bar.material = (data["clear"].as<bool>() ? ios::Glass::clear() : ios::Glass::regular()).interactive();
     bar.direction = app.rightToLeft ? ios::LayoutDirection::RightToLeft : ios::LayoutDirection::LeftToRight;
+    if constexpr (std::is_base_of_v<ios::NavigationBar,Bar>) {
+        bar.controlSize = std::max(1.f,bar.frame.h);
+        if constexpr (std::is_same_v<Bar,WebMenu>) {
+            // Use the same single-item navigation bar as the iOS morphing menu.
+            // setItems closes the presented menu, so retain it across value changes.
+            bar.controlId = id;
+            bar.menuPresentation = ios::MenuPresentation::Morphing;
+            bar.morphingMenu.caption = data["label"].as<std::string>();
+            bar.morphingMenu.style.promoteFirstItem = data["prominent"].isTrue();
+            bar.imageSize = data["iconSize"].as<float>();
+            if (bar.imageSize <= 0) bar.imageSize = bar.morphingMenu.style.triggerIconSize;
+            ios::BarButtonItem trigger;
+            trigger.id = "menu";
+            trigger.width = bar.frame.w;
+            trigger.image = data["icon"].as<std::string>();
+            if (trigger.image.empty()) trigger.image = "sf:ellipsis";
+            trigger.placement = ios::ToolbarItemPlacement::Leading;
+            for (size_t i=0;i<names.size();++i) {
+                auto& command = trigger.menu.emplace_back();
+                command.label = names[i];
+                if (i < icons.size() && !icons[i].empty()) command.symbol = "sf:" + icons[i];
+                command.action = [id,i]{ commit(id,int(i)); };
+            }
+            const auto* old = bar.find(trigger.id);
+            if (first || !old || trigger.width != old->width || trigger.image != old->image ||
+                !std::equal(trigger.menu.begin(),trigger.menu.end(),old->menu.begin(),old->menu.end(),
+                    [](const auto& a,const auto& b){ return a.label==b.label && a.symbol==b.symbol; }))
+                bar.setItems({std::move(trigger)});
+            return;
+        }
+        bar.groupSpacing = 4;
+        bar.minimumTitleWidth = 40;
+        const float room = bar.frame.w - names.size() * (std::min(42.f,bar.controlSize) + bar.groupSpacing);
+        bar.title = room >= bar.minimumTitleWidth ? data["label"].as<std::string>() : std::string{};
+    }
     std::vector<typename Bar::Item> entries;
     for (size_t i = 0; i < names.size(); ++i) {
         auto& entry = entries.emplace_back();
@@ -132,7 +182,10 @@ void updateBar(Bar& bar, const val& data, int id, bool first) {
         entry.title = names[i];
         if (i < icons.size() && !icons[i].empty()) entry.image = "sf:" + icons[i];
         if constexpr (!tabs) {
-            entry.width = std::max(1.f, std::floor(bar.frame.w / names.size() * 16.f) / 16.f);
+            if constexpr (std::is_same_v<Bar,ios::NavigationBar>) {
+                entry.width = std::min(42.f,bar.controlSize);
+                entry.placement = i ? ios::ToolbarItemPlacement::Trailing : ios::ToolbarItemPlacement::Leading;
+            } else entry.width = std::max(1.f, std::floor(bar.frame.w / names.size() * 16.f) / 16.f);
             entry.selected = data["selectable"].as<bool>() && int(i) == selected;
             entry.action = [id,i] { commit(id, int(i)); };
         }
@@ -160,14 +213,15 @@ Binding bindControl(int id) {
     auto& item = app.add<T>();
     constexpr bool button = std::is_base_of_v<GlassButton,T>;
     constexpr bool surface = std::is_same_v<T, InteractiveGlass> || std::is_same_v<T, ios::GlassEffectView>;
-    constexpr bool field = std::is_same_v<T,TextField> || std::is_base_of_v<SearchField,T>;
-    constexpr bool bar = std::is_same_v<T,ios::TabBar> || std::is_same_v<T,ios::Toolbar>;
+    constexpr bool field = std::is_same_v<T,TextField> || std::is_base_of_v<SearchField,T> || std::is_same_v<T,WebArea>;
+    constexpr bool bar = std::is_same_v<T,ios::TabBar> || std::is_base_of_v<ios::Toolbar,T>;
     if constexpr (button) {
         item.config.onClick = [id] { emit(id, "click"); };
     } else if constexpr (field) {
         item.onChange = [id](const std::string& v) { val::module_property("lgEmit")(id, std::string("input"), v); };
         item.onEndEditing = [id](const std::string& v) { val::module_property("lgEmit")(id, std::string("change"), v); };
-        item.onSubmit = [id](const std::string& v) { val::module_property("lgEmit")(id, std::string("submit"), v); };
+        if constexpr (!std::is_same_v<T,WebArea>)
+            item.onSubmit = [id](const std::string& v) { val::module_property("lgEmit")(id, std::string("submit"), v); };
     } else if constexpr (std::is_same_v<T,WebCheckbox>) {
         item.onChange = [id](bool value) { commit(id, value); };
     } else if constexpr (std::is_same_v<T,ios::TabBar>) {
@@ -183,7 +237,7 @@ Binding bindControl(int id) {
         app.setVisible(item, item.frame.w > 0 && item.frame.h > 0);
         const bool enabled = !data["disabled"].as<bool>();
         if (item.state().enabled != enabled) item.setEnabled(enabled);
-        const bool clear = data["clear"].as<bool>();
+        const bool clear = data["clear"].as<bool>() || data["prism"].isTrue();
         if constexpr (requires { item.overlay; }) item.overlay = data["overlay"].as<bool>();
         if constexpr (button) {
             item.config.label = data["label"].as<std::string>();
@@ -214,7 +268,15 @@ Binding bindControl(int id) {
             if (cfg.fontSize <= 0) cfg.fontSize = 16;
             cfg.cornerRadius = cfg.glass.cornerRadius.value_or(-1.f);
             auto placeholder = data["placeholder"].as<std::string>();
-            if constexpr (std::is_same_v<T,TextField>) {
+            if constexpr (std::is_same_v<T,WebArea>) {
+                item.placeholder = placeholder;
+                cfg.showFocusRing = false;
+                cfg.useGlassSurface = true;
+                cfg.lineHeight = cfg.fontSize*1.42f;
+                cfg.cornerRadius = 16;
+                cfg.padX = 14;
+                cfg.padY = 10;
+            } else if constexpr (std::is_same_v<T,TextField>) {
                 item.placeholder = placeholder;
                 item.leadingIcon = data["icon"].as<std::string>();
                 cfg.padX = 17;
@@ -227,6 +289,12 @@ Binding bindControl(int id) {
             }
             item.setValue(data["value"].as<std::string>());
         } else if constexpr (bar) {
+            if constexpr (std::is_same_v<T,ios::TabBar>) {
+                item.setSidebarAvailable(data["sidebar"].isTrue());
+                item.sidebarRowHeight = 44;
+                item.preferredPlacement = data["sidebar"].isTrue() ? ios::TabBarPlacement::Sidebar :
+                    ios::TabBarPlacement::BottomBar;
+            }
             updateBar(item,data,id,first);
         } else if constexpr (std::is_same_v<T,WebCheckbox>) {
             item.label = data["label"].as<std::string>();
@@ -291,7 +359,7 @@ Binding bindControl(int id) {
             else {
                 item.config.textColor = item.config.placeholderColor = ink;
                 if (ink) item.config.placeholderColor->w *= .84f;
-                if constexpr (!std::is_same_v<T,TextField>) item.config.iconColor = ink;
+                if constexpr (std::is_base_of_v<SearchField,T>) item.config.iconColor = ink;
             }
             app.invalidate(item);
         };
@@ -312,6 +380,21 @@ int addControl(const std::string& type, bool mobile) {
     else if (type == "lg-pages") binding = bindControl<ios::PageControl>(id);
     else if (type == "lg-tabs") binding = bindControl<ios::TabBar>(id);
     else if (type == "lg-toolbar") binding = bindControl<ios::Toolbar>(id);
+    else if (type == "lg-menu") binding = bindControl<WebMenu>(id);
+    else if (type == "lg-sidebar") binding = bindControl<ios::TabBar>(id);
+    else if (type == "lg-navigation") binding = bindControl<ios::NavigationBar>(id);
+    else if (type == "lg-textarea") binding = bindControl<WebArea>(id);
+    else if (type == "lg-radio") binding = extra<WebRadio>(id);
+    else if (type == "lg-push") binding = extra<WebPush>(id);
+    else if (type == "lg-popup") binding = extra<WebPopup>(id);
+    else if (type == "lg-date" || type == "lg-time") binding = extra<WebDate>(id);
+    else if (type == "lg-table") binding = extra<WebList<TableView>>(id);
+    else if (type == "lg-outline") binding = extra<WebList<OutlineView>>(id);
+    else if (type == "lg-sheet") binding = extra<ios::Sheet>(id);
+    else if (type == "lg-cover") binding = extra<ios::FullScreenCover>(id);
+    else if (type == "lg-popover") binding = extra<ios::Popover>(id);
+    else if (type == "lg-alert") binding = extra<ios::Alert>(id);
+    else if (type == "lg-confirm") binding = extra<ios::ConfirmationDialog>(id);
     else if (type == "lg-checkbox") binding = bindControl<WebCheckbox>(id);
     else if (type == "lg-progress") binding = bindControl<WebProgress>(id);
     else if (type == "lg-field") binding = bindControl<TextField>(id);

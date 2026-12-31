@@ -757,7 +757,9 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 // items before the upper crystal layer refracts the glyphs.
                 if (firstText<out.texts.size() && out.textTints.size()<UINT16_MAX) {
                     float maskRadius = std::min(mask.w,mask.h)/2;
-                    out.textTints.push_back({mask,tint,maskRadius});
+                    // The selection fill fades on lift. Keep its label readable
+                    // against the exposed track throughout the transition.
+                    out.textTints.push_back({mask,lerp4(tint,normal,lift),maskRadius});
                     uint16_t fillTint = uint16_t(out.textTints.size());
                     uint16_t outlineTint = 0;
                     if (hasFillMask && out.textTints.size()<UINT16_MAX) {

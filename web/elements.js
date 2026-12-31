@@ -2,15 +2,22 @@
 // surface, shared by its controls. Attributes remain the public source of truth.
 (() => {
     const types = ["lg-button", "lg-switch", "lg-slider", "lg-segmented", "lg-pages", "lg-glass",
-        "lg-field", "lg-search", "lg-toolbar", "lg-tabs", "lg-checkbox", "lg-progress"];
-    const field = type => type === "lg-field" || type === "lg-search";
-    const toggle = type => type === "lg-switch" || type === "lg-checkbox";
+        "lg-field", "lg-search", "lg-toolbar", "lg-tabs", "lg-checkbox", "lg-progress",
+        "lg-menu", "lg-sidebar", "lg-navigation", "lg-textarea", "lg-radio", "lg-push", "lg-popup",
+        "lg-date", "lg-time", "lg-table", "lg-outline", "lg-sheet", "lg-popover", "lg-cover", "lg-alert", "lg-confirm"];
+    const panels = ["lg-sheet","lg-popover","lg-cover","lg-alert","lg-confirm"];
+    const field = type => ["lg-field","lg-search","lg-textarea"].includes(type);
+    const stringValue = type => field(type) || type === "lg-date" || type === "lg-time";
+    const toggle = type => ["lg-switch","lg-checkbox","lg-radio"].includes(type);
     const roles = {"lg-button":"button", "lg-switch":"switch", "lg-checkbox":"checkbox",
-        "lg-field":"textbox", "lg-search":"searchbox", "lg-progress":"progressbar"};
+        "lg-field":"textbox", "lg-search":"searchbox", "lg-progress":"progressbar", "lg-radio":"radio",
+        "lg-textarea":"textbox","lg-push":"button","lg-menu":"button","lg-popup":"button",
+        "lg-date":"textbox","lg-time":"textbox","lg-table":"grid","lg-outline":"tree","lg-navigation":"toolbar"};
     const attributes = ["platform", "theme", "backdrop", "src", "value", "min", "max", "step",
         "radius", "refraction", "frost", "tint", "foreground", "font-size", "icon-size", "matte", "overlay", "raised",
         "labels", "count", "disabled", "checked", "clear", "prominent", "icon", "class", "style", "hidden",
-        "dispersion", "lens", "placeholder", "icons", "accent", "selection", "trailing", "selectable"];
+        "dispersion", "lens", "prism", "placeholder", "icons", "accent", "selection", "trailing", "selectable",
+        "anchor", "message", "destructive", "open", "name", "widths"];
     function number(el, name, fallback) {
         const value = Number(el.getAttribute(name) ?? fallback);
         return Number.isFinite(value) ? value : fallback;
@@ -28,9 +35,17 @@
             set checked(value) { this.toggleAttribute("checked", !!value); }
             get disabled() { return this.hasAttribute("disabled"); }
             set disabled(value) { this.toggleAttribute("disabled", !!value); }
+            get open() { return this.hasAttribute("open"); }
+            set open(value) { this.toggleAttribute("open",!!value); }
+            get rows() { return this._rows || []; }
+            set rows(value) {
+                if (!Array.isArray(value) || !value.every(Array.isArray)) throw TypeError("Expected rows of cells");
+                this._rows = value.map(row => row.map(String));
+                this.parentElement?.refresh?.();
+            }
             get value() {
                 if (toggle(type)) return Number(this.checked);
-                if (field(type)) return this.getAttribute("value") || "";
+                if (stringValue(type)) return this.getAttribute("value") || "";
                 return number(this, "value", number(this, "min", 0));
             }
             set value(v) {
@@ -70,7 +85,13 @@
                 "::slotted(lg-tabs) {width:320px;height:62px}",
                 "::slotted(lg-toolbar) {width:210px;height:46px}",
                 "::slotted(:is(lg-field,lg-search)) {width:244px;height:44px}",
-                "::slotted(lg-checkbox) {padding-inline-start:28px;height:32px}",
+                "::slotted(:is(lg-checkbox,lg-radio)) {padding-inline-start:28px;height:32px}",
+                "::slotted(:is(lg-date,lg-time,lg-popup,lg-push)) {width:152px;height:40px}",
+                "::slotted(lg-menu) {width:46px;height:46px}",
+                "::slotted(lg-navigation) {width:100%;height:52px}",
+                "::slotted(lg-textarea) {width:100%;height:92px;border-radius:16px}",
+                "::slotted(:is(lg-table,lg-outline,lg-sidebar)) {width:100%;height:260px;border-radius:12px}",
+                "::slotted(:is(" + panels.join(",") + ")) {position:absolute;inset:0;width:100%;height:100%;overflow:hidden}",
                 "::slotted(lg-progress) {width:200px;height:6px}",
                 ":host([platform=ios]) ::slotted(lg-switch) {width:64px;height:28px}",
                 ":host([platform=ios]) ::slotted(lg-button) {height:44px}",
@@ -106,6 +127,20 @@
         }
 
         connectedCallback() {
+            // Hidden dialogs do not need a WebGL context or a WASM instance
+            // until their surface has a layout box.
+            if (!this.module && !this.loading) {
+                const bounds = this.canvas.getBoundingClientRect();
+                if (!bounds.width || !bounds.height) {
+                    this.deferred ??= new ResizeObserver(entries => {
+                        if (!this.isConnected || !entries.some(e=>e.contentRect.width && e.contentRect.height)) return;
+                        this.deferred.disconnect();
+                        this.connectedCallback();
+                    });
+                    this.deferred.observe(this.canvas);
+                    return;
+                }
+            }
             this.watch.observe(this, {subtree: true, childList: true, characterData: true,
                                       attributes: true, attributeFilter: attributes});
             if (this.module) {
@@ -127,7 +162,7 @@
                 lgError: error,
                 lgMount: instance => { this.module = instance; },
                 lgFieldLabel: () => {
-                    const el = this.querySelector("lg-field:focus,lg-search:focus");
+                    const el = this.querySelector("lg-field:focus,lg-search:focus,lg-textarea:focus");
                     return el?.getAttribute("aria-label") || el?.getAttribute("placeholder");
                 },
                 lgBeforeFrame: () => { if (this.pending) this.refresh(); },
@@ -140,7 +175,20 @@
                     const el = this.slots[id]?.element;
                     if (!el || el.disabled) return;
                     if (type === "click") return el.click();
+                    if (type === "expanded") return el.setAttribute("aria-expanded",String(!!value));
                     if (type === "submit") return el.dispatchEvent(new Event("submit"));
+                    if (type === "close") {
+                        // A native dismissal can close the host dialog before
+                        // another layout pass. Reopening must always sync.
+                        this.slots[id].signature = null;
+                        el.open = false;
+                    }
+                    if (["close","expand","collapse"].includes(type))
+                        return el.dispatchEvent(new CustomEvent(type,{detail:value}));
+                    if (el.localName === "lg-radio" && value) {
+                        for (const peer of this.querySelectorAll("lg-radio"))
+                            if (peer !== el && peer.getAttribute("name") === el.getAttribute("name")) peer.checked = false;
+                    }
                     if (el.value !== value) el.value = value;
                     el.dispatchEvent(new Event(type, {bubbles: true, composed: true}));
                 },
@@ -151,6 +199,7 @@
             }).catch(error);
         }
         disconnectedCallback() {
+            this.deferred?.disconnect();
             this.watch.disconnect();
             this.size.disconnect();
             this.module?.lgDisconnect();
@@ -227,20 +276,31 @@
                 }
                 const r = el.getBoundingClientRect();
                 let value = el.value;
-                const choices = ["lg-segmented","lg-tabs","lg-toolbar"].includes(type);
+                const choices = ["lg-segmented","lg-tabs","lg-toolbar","lg-menu","lg-popup","lg-navigation","lg-sidebar"].includes(type);
                 if (type === "lg-pages" || choices) {
                     min = 0;
                     max = (type === "lg-pages" ? count : labels.length) - 1;
                     value = Math.trunc(value);
                 }
-                if (!field(type)) value = Math.min(max, Math.max(min, value));
-                if (type !== "lg-glass") {
+                if (type === "lg-table" || type === "lg-outline") max = Math.max(0,el.rows.length-1);
+                if (!stringValue(type)) value = Math.min(max, Math.max(min, value));
+                if (panels.includes(type)) {
+                    el.setAttribute("role",type === "lg-alert" ? "alertdialog" : "dialog");
+                    el.setAttribute("aria-hidden",String(!el.open));
+                } else if (type !== "lg-glass") {
                     el.tabIndex = el.disabled || type === "lg-progress" ? -1 : 0;
                     el.setAttribute("role", roles[type] || "slider");
                     el.setAttribute("aria-disabled", String(el.disabled));
+                    if (type === "lg-menu") {
+                        el.setAttribute("aria-haspopup","menu");
+                        if (!el.hasAttribute("aria-expanded")) el.setAttribute("aria-expanded","false");
+                    }
                     if (toggle(type)) el.setAttribute("aria-checked", String(el.checked));
-                    else if (field(type)) el.setAttribute("aria-placeholder", el.getAttribute("placeholder") || "");
-                    else if (type !== "lg-button") {
+                    else if (stringValue(type)) {
+                        el.setAttribute("aria-placeholder", el.getAttribute("placeholder") || "");
+                        if (type === "lg-textarea") el.setAttribute("aria-multiline","true");
+                    }
+                    else if (!roles[type] || type === "lg-progress") {
                         el.setAttribute("aria-valuemin", min);
                         el.setAttribute("aria-valuemax", max);
                         el.setAttribute("aria-valuenow", value);
@@ -248,12 +308,17 @@
                     }
                 }
                 const icon = el.getAttribute("icon") || "";
+                const a = el.hasAttribute("anchor") && document.getElementById(el.getAttribute("anchor"))?.getBoundingClientRect();
                 const props = {
+                    sidebar: type === "lg-sidebar", time: type === "lg-time",
+                    rows: el.rows, widths: el.getAttribute("widths") || "", open: el.open, message: el.getAttribute("message") || "",
+                    anchor: a ? [(a.left-bounds.left)*this.scaleX,(a.top-bounds.top)*this.scaleY,a.width*this.scaleX,a.height*this.scaleY] : null,
+                    destructive: el.hasAttribute("destructive"),
                     x: (r.left - bounds.left) * this.scaleX, y: (r.top - bounds.top) * this.scaleY,
                     width: r.width * this.scaleX, height: r.height * this.scaleY,
                     label: el.textContent.trim(), labels: labels.join("|"), count,
                     placeholder: el.getAttribute("placeholder") || "", icons: el.getAttribute("icons") || "",
-                    lens: el.hasAttribute("lens"), dispersion: optional(el, "dispersion", 0, 12),
+                    lens: el.hasAttribute("lens"), prism: el.hasAttribute("prism"), dispersion: optional(el, "dispersion", 0, 12),
                     accent: color(el.getAttribute("accent")), selection: color(el.getAttribute("selection")),
                     trailing: el.hasAttribute("trailing"), selectable: el.hasAttribute("selectable"),
                     icon: icon && !icon.includes(":") ? "sf:" + icon : icon,

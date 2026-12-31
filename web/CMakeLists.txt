@@ -38,7 +38,7 @@ endfunction()
 
 option(LG_BUILD_HTML "Build declarative HTML components" ON)
 if(LG_BUILD_HTML)
-    lg_web_app(LiquidGlassHTML liquid-glass elements.cpp)
+    lg_web_app(LiquidGlassHTML liquid-glass elements.cpp additional_controls.inl)
     target_link_options(LiquidGlassHTML PRIVATE -lembind -sMODULARIZE=1 -sEXPORT_NAME=LiquidGlassModule
         "SHELL:--extern-post-js \"${CMAKE_CURRENT_SOURCE_DIR}/elements.js\"")
     set_property(TARGET LiquidGlassHTML APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/elements.js")

@@ -4,7 +4,7 @@
 
 Open [Wayfare](index.html) from the built site in a WebGL 2 browser. Search six itineraries by destination or stop, filter by terrain and duration, save favorites, and name and pack for individual trips. The planner saves these choices in the current browser. There are no accounts or bookings.
 
-The website uses all twelve HTML control types. The header renders glass over the actual cover photo. Its text uses stable foreground colors and a shaded backdrop across slides. The collection, filters and itinerary use smaller surfaces. The **Photography** links open the original images on Unsplash. The website bundles local copies under the [Unsplash License](https://unsplash.com/license).
+The website uses 28 HTML control types. The three-dot menu opens trip facts, a day-by-day sheet, the full photo and credits. Choose **View itinerary** for dates, group size, packing and notes. The collection supports cards, a comparison table and filters. The **Photography** links open the original images on Unsplash. The website bundles local copies under the [Unsplash License](https://unsplash.com/license).
 
 ## Use the controls in HTML
 
@@ -50,6 +50,22 @@ Use `platform="desktop"` (default) or `platform="ios"` on a surface or individua
 | `lg-search` | Search field with a clear button. Listen for `input` for live results and `submit` for Return. |
 | `lg-checkbox` | Text content sets the label. Use `checked` or the boolean `.checked` property. |
 | `lg-progress` | Read-only progress track with `value`, `min`, `max` and optional `foreground`. |
+| `lg-menu` | Uses the iOS navigation bar's MorphingMenu. Set the trigger `icon`, pipe-separated action `labels` and `icons`. Optional text supplies a caption and `prominent` separates the first row. Listen for `change` to read the selected index. |
+| `lg-sidebar` | iOS sidebar with the same attributes as `lg-tabs`. |
+| `lg-navigation` | Navigation bar with a text title, action `labels` and `icons`. The first action leads. Listen for `change`. |
+| `lg-textarea` | Multiline `value` and `placeholder`. Listen for `input` or `change`. |
+| `lg-radio` | Use `checked` and group choices with a shared `name` within the surface. |
+| `lg-push` | Desktop push button with a text label and a `click` event. |
+| `lg-popup` | Desktop pop-up button. Supply pipe-separated `labels` and a zero-based `value`. |
+| `lg-date`, `lg-time` | Editable date and time segments with string values in `YYYY-MM-DD` or `HH:mm` format. |
+| `lg-table` | Supply column `labels`, optional `widths="auto\|auto\|56"` and a `.rows` array of cell arrays. Listen for `change` to read the selected row index. |
+| `lg-outline` | Each array in `.rows` starts with a group name followed by its children. The `expand` and `collapse` events carry the group index in `detail`. |
+| `lg-sheet`, `lg-popover`, `lg-cover` | Set `.open = true` to present inside the surface. Text supplies a title. Sheets and popovers accept pipe-separated `labels`. Set `anchor` to a control ID for popovers. Covers display the surface image. Listen for `close`. |
+| `lg-alert`, `lg-confirm` | Use a text title, `message`, action `labels` and optional `destructive`. Set `.open = true`. The `close` event carries an action index or -1 in `detail`. |
+
+The `prism` attribute selects the desktop Chromatic Prism preset, including 4.2 pixels of dispersion. Explicit optical attributes override those preset values. Wayfare uses it for the favorites button, photo tray and menu trigger. The menu itself retains the library's Menu material.
+
+Pointer highlights follow the rim from inside and outside the controls, including the lifted selection. For extended brightness use a secure context, a high dynamic range display, WebGL floating-point targets and [WebGPU extended tone mapping](https://developer.mozilla.org/en-US/docs/Web/API/GPUCanvasContext/configure). Other browsers keep the moving highlight in SDR. Surfaces initially hidden by layout initialize when shown.
 
 Use `dispersion` for color separation at the bevel, in logical pixels. Omitting it preserves the C++ material presets. Clear and Regular use 1.4 and the lifted lens uses 2.8. A value of 0 disables the split. The `lens` button material uses the dedicated sharp lens shader. Add `trailing` to place a button icon after its text.
 
@@ -93,7 +109,7 @@ Link your own executable to the `LiquidGlass` CMake target. Include `glass_app.h
 <script src="starter.js"></script>
 ```
 
-The C++ API exposes the portable controls and drawing commands. The HTML tags cover the subset listed above. Each application owns a single canvas and supports one primary pointer. The WebGL 2 backend renders SDR, uses browser system fonts, and decodes virtual filesystem PNG requests on the event loop. Native UIKit views, OS notification and authentication services, separate windows and system menus require a native host.
+The C++ API exposes the portable controls and drawing commands. The HTML tags cover the subset listed above. Standalone C++ applications use one SDR canvas and one primary pointer. Extended presentation is available on embedded HTML surfaces. The backend uses browser system fonts and decodes virtual filesystem PNG requests on the event loop. Native UIKit views, OS notification and authentication services, separate windows and system menus require a native host.
 
 ## Verification
 
