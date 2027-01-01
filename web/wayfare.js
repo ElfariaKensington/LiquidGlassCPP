@@ -73,7 +73,7 @@
 
   // Render the same cover crop for the page and the refracting WebGL controls.
   const canvas = document.createElement("canvas");
-  const painter = canvas.getContext("2d", {willReadFrequently:true});
+  const painter = canvas.getContext("2d");
   let photo, revision = 0, resizeTimer, painted;
   function paint() {
     if (!photo || !vista.hasAttribute("ready")) return;
@@ -101,7 +101,7 @@
       // Text extends beyond the shaded left edge of a narrow photo crop.
       shade(0,h,[[0,.12],[.25,0],[.42,.26],[.65,.42],[.82,0]]);
     }
-    if (vista.setBackdrop(painter.getImageData(0,0,canvas.width,canvas.height))) {
+    if (vista.setBackdrop(canvas)) {
       painted = {photo,w,h,dpr};
       vista.classList.add("loaded");
     }

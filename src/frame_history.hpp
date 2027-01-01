@@ -14,10 +14,14 @@ class FrameHistory {
     bool valid_ = false;
 
     template<class T>
-    static bool sameCommands(const std::vector<T>& a, const std::vector<T>& b) {
+    static bool sameCommands(std::span<const T> a, std::span<const T> b) {
         static_assert(std::is_trivially_copyable_v<T>);
         return a.size() == b.size() &&
                (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+    }
+    template<class T>
+    static bool sameCommands(const std::vector<T>& a, const std::vector<T>& b) {
+        return sameCommands(std::span<const T>(a), std::span<const T>(b));
     }
 
     // The pointer only contributes to the shaders' hover and press terms.
@@ -130,6 +134,271 @@ public:
             if (old == previous_.texts.end() || *old++ != text) return false;
         }
         return std::none_of(old, previous_.texts.end(), below);
+    }
+
+    // Reuse the input of the final overlay or lens pass even when rectangles,
+    // images, texts, or tint masks belonging to that pass (or later UI-only
+    // passes) changed. Compare only passes strictly before the final glass pass.
+    template<class OverlayPassT, class MakePasses>
+    bool matchesCompositeInput(const DrawList& list, const std::vector<OverlayPassT>& currentPasses,
+                               MakePasses makePasses, size_t& outLastIdx) const {
+        if (!valid_ || previous_.underlayPunchoutRect != list.underlayPunchoutRect) return false;
+        if (list.underlayPunchoutRect.w > 0.f && list.underlayPunchoutRect.h > 0.f) return false;
+        if (!matchesInput(list, GlassInput::Main) ||
+            !sameGlass(previous_.glassMain, list.glassMain) ||
+            !sameGlass(previous_.glassChrome, list.glassChrome)) return false;
+        const auto prevPasses = makePasses(previous_);
+        auto findLastGlass = [](const auto& passes) -> size_t {
+            for (size_t i = passes.size(); i > 0; --i)
+                if (!passes[i - 1].glass.empty()) return i - 1;
+            return passes.size();
+        };
+        const size_t prevLast = findLastGlass(prevPasses);
+        const size_t currLast = findLastGlass(currentPasses);
+        if (prevLast >= prevPasses.size() || currLast >= currentPasses.size() || prevLast != currLast)
+            return false;
+        auto sameOverlayTexts = [&](std::span<const DrawList::TextCall> a,
+                                    std::span<const DrawList::TextCall> b) {
+            auto isOverlay = [](const auto& t) { return t.tier == 2; };
+            auto ia = a.begin();
+            for (const auto& tb : b) {
+                if (!isOverlay(tb)) continue;
+                ia = std::find_if(ia, a.end(), isOverlay);
+                if (ia == a.end() || *ia != tb) return false;
+                if (tb.tint > 0) {
+                    if (tb.tint > previous_.textTints.size() || tb.tint > list.textTints.size())
+                        return false;
+                    if (previous_.textTints[tb.tint - 1] != list.textTints[tb.tint - 1])
+                        return false;
+                }
+                ++ia;
+            }
+            return std::none_of(ia, a.end(), isOverlay);
+        };
+        auto sameOverlayImages = [&](const OverlayPassT& a, const OverlayPassT& b) {
+            auto isOverlay = [](const auto& im) { return im.style.layer == ImageLayer::Overlay; };
+            auto ia = a.images.begin();
+            for (const auto& imb : b.images) {
+                if (!isOverlay(imb)) continue;
+                ia = std::find_if(ia, a.images.end(), isOverlay);
+                if (ia == a.images.end()) return false;
+                const size_t idx = size_t(&(*ia) - previous_.images.data());
+                const size_t relA = ia->afterRects > a.rectOffset ? ia->afterRects - a.rectOffset : 0;
+                const size_t relB = imb.afterRects > b.rectOffset ? imb.afterRects - b.rectOffset : 0;
+                if (idx >= revisions_.size() || imb.image.revision() != revisions_[idx] ||
+                    ia->frame != imb.frame || ia->style != imb.style ||
+                    relA != relB || ia->inactive != imb.inactive || ia->dark != imb.dark)
+                    return false;
+                ++ia;
+            }
+            return std::none_of(ia, a.images.end(), isOverlay);
+        };
+        for (size_t k = 0; k < currLast; ++k) {
+            const auto& pa = prevPasses[k];
+            const auto& pb = currentPasses[k];
+            if (!sameGlass(pa.glass, pb.glass) ||
+                !sameCommands(pa.rects, pb.rects) ||
+                !sameOverlayImages(pa, pb) ||
+                !sameOverlayTexts(pa.texts, pb.texts))
+                return false;
+        }
+        outLastIdx = currLast;
+        return true;
+    }
+
+    static Rect clippedRectBounds(const UIRectCmdGPU& u) {
+        const float pad = std::max({u.shadowBlur * 2.1f + std::fabs(u.shadowOffsetY) + 6.f,
+                                    u.borderWidth + 5.f, 6.f});
+        float x0 = u.x - pad, y0 = u.y - pad, x1 = u.x + u.w + pad, y1 = u.y + u.h + pad;
+        if (u.clipRect.z > 0.f && u.clipRect.w > 0.f) {
+            x0 = std::max(x0, u.clipRect.x);
+            y0 = std::max(y0, u.clipRect.y);
+            x1 = std::min(x1, u.clipRect.x + u.clipRect.z);
+            y1 = std::min(y1, u.clipRect.y + u.clipRect.w);
+        }
+        return x1 > x0 && y1 > y0 ? Rect{x0, y0, x1 - x0, y1 - y0} : Rect{};
+    }
+
+    static Rect clippedGlassBounds(const GlassCmdGPU& g) {
+        auto b = rasterBounds(g);
+        if (g.clipRect.z > 0.f && g.clipRect.w > 0.f) {
+            b.x0 = std::max(b.x0, g.clipRect.x);
+            b.y0 = std::max(b.y0, g.clipRect.y);
+            b.x1 = std::min(b.x1, g.clipRect.x + g.clipRect.z);
+            b.y1 = std::min(b.y1, g.clipRect.y + g.clipRect.w);
+        }
+        return b.x1 > b.x0 && b.y1 > b.y0 ? Rect{b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0} : Rect{};
+    }
+
+    static void includeRect(float& x0, float& y0, float& x1, float& y1, const Rect& r) {
+        if (r.w <= 0.f || r.h <= 0.f) return;
+        x0 = std::min(x0, r.x);
+        y0 = std::min(y0, r.y);
+        x1 = std::max(x1, r.x + r.w);
+        y1 = std::max(y1, r.y + r.h);
+    }
+
+    // Compute a dirty rectangle covering changes in glassMain, uiMainRects,
+    // and Main images when Backdrop and tier-1 texts are unchanged.
+    bool mainDirtyBounds(const DrawList& list, Rect& outDirty) const {
+        if (!valid_ || previous_.glassMain.size() != list.glassMain.size()) return false;
+        // Fall back to full redraw if any tier-1 text or tint changed.
+        if (previous_.textTints != list.textTints &&
+            std::any_of(list.texts.begin(), list.texts.end(),
+                        [](const auto& t) { return t.tier == 1 && t.tint; })) return false;
+        {
+            auto isMain = [](const auto& t) { return t.tier == 1; };
+            auto old = previous_.texts.begin();
+            for (const auto& t : list.texts) {
+                if (!isMain(t)) continue;
+                old = std::find_if(old, previous_.texts.end(), isMain);
+                if (old == previous_.texts.end() || *old++ != t) return false;
+            }
+            if (std::any_of(old, previous_.texts.end(), isMain)) return false;
+        }
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (size_t i = 0; i < list.glassMain.size(); ++i) {
+            if (!sameGlass(std::span(&previous_.glassMain[i], 1), std::span(&list.glassMain[i], 1))) {
+                includeRect(x0, y0, x1, y1, clippedGlassBounds(previous_.glassMain[i]));
+                includeRect(x0, y0, x1, y1, clippedGlassBounds(list.glassMain[i]));
+            }
+        }
+        const size_t minR = std::min(previous_.uiMainRects.size(), list.uiMainRects.size());
+        for (size_t i = 0; i < minR; ++i) {
+            if (std::memcmp(&previous_.uiMainRects[i], &list.uiMainRects[i], sizeof(UIRectCmdGPU)) != 0) {
+                includeRect(x0, y0, x1, y1, clippedRectBounds(previous_.uiMainRects[i]));
+                includeRect(x0, y0, x1, y1, clippedRectBounds(list.uiMainRects[i]));
+            }
+        }
+        for (size_t i = minR; i < previous_.uiMainRects.size(); ++i)
+            includeRect(x0, y0, x1, y1, clippedRectBounds(previous_.uiMainRects[i]));
+        for (size_t i = minR; i < list.uiMainRects.size(); ++i)
+            includeRect(x0, y0, x1, y1, clippedRectBounds(list.uiMainRects[i]));
+        // Main images.
+        auto isMainImg = [](const auto& im) { return im.style.layer == ImageLayer::Main; };
+        auto oldIm = previous_.images.begin();
+        for (const auto& im : list.images) {
+            if (!isMainImg(im)) continue;
+            oldIm = std::find_if(oldIm, previous_.images.end(), isMainImg);
+            if (oldIm == previous_.images.end()) {
+                includeRect(x0, y0, x1, y1, im.frame);
+            } else {
+                const size_t idx = size_t(&(*oldIm) - previous_.images.data());
+                if (idx >= revisions_.size() || im.image.revision() != revisions_[idx] ||
+                    im.frame != oldIm->frame || im.style != oldIm->style ||
+                    im.afterRects != oldIm->afterRects || im.inactive != oldIm->inactive || im.dark != oldIm->dark) {
+                    includeRect(x0, y0, x1, y1, oldIm->frame);
+                    includeRect(x0, y0, x1, y1, im.frame);
+                }
+                ++oldIm;
+            }
+        }
+        for (; oldIm != previous_.images.end(); ++oldIm)
+            if (isMainImg(*oldIm)) includeRect(x0, y0, x1, y1, oldIm->frame);
+
+        if (x1 <= x0 || y1 <= y0) return false;
+        const float vpW = list.backdrop.viewportW, vpH = list.backdrop.viewportH;
+        x0 = std::clamp(x0, 0.f, vpW);
+        y0 = std::clamp(y0, 0.f, vpH);
+        x1 = std::clamp(x1, 0.f, vpW);
+        y1 = std::clamp(y1, 0.f, vpH);
+        if (x1 <= x0 || y1 <= y0) return false;
+        if ((x1 - x0) * (y1 - y0) >= 0.55f * vpW * vpH) return false;
+        outDirty = {x0, y0, x1 - x0, y1 - y0};
+        return true;
+    }
+
+    // Compute a dirty rectangle covering changes in currentPasses[lastIdx..end]
+    // for HDR finalRT partial updates when resuming from a retained base.
+    template<class OverlayPassT, class MakePasses>
+    bool lastOverlayDirtyBounds(const DrawList& list, const std::vector<OverlayPassT>& currentPasses,
+                                MakePasses makePasses, size_t lastIdx, Rect& outDirty) const {
+        if (!valid_) return false;
+        const auto prevPasses = makePasses(previous_);
+        if (lastIdx >= prevPasses.size() || lastIdx >= currentPasses.size()) return false;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        const size_t n = std::max(prevPasses.size(), currentPasses.size());
+        for (size_t k = lastIdx; k < n; ++k) {
+            const bool hasA = k < prevPasses.size();
+            const bool hasB = k < currentPasses.size();
+            if (!hasA || !hasB) return false;
+            const auto& pa = prevPasses[k];
+            const auto& pb = currentPasses[k];
+            // Compare tier-2 texts; if any changed, fall back unless inside changed glass.
+            auto isOv = [](const auto& t) { return t.tier == 2; };
+            auto ia = pa.texts.begin();
+            bool textChanged = false;
+            for (const auto& tb : pb.texts) {
+                if (!isOv(tb)) continue;
+                ia = std::find_if(ia, pa.texts.end(), isOv);
+                if (ia == pa.texts.end() || *ia != tb) { textChanged = true; break; }
+                if (tb.tint > 0 && (tb.tint > previous_.textTints.size() || tb.tint > list.textTints.size() ||
+                    previous_.textTints[tb.tint - 1] != list.textTints[tb.tint - 1])) {
+                    textChanged = true; break;
+                }
+                ++ia;
+            }
+            if (!textChanged && std::any_of(ia, pa.texts.end(), isOv)) textChanged = true;
+            if (textChanged) {
+                if (pa.glass.empty() && pb.glass.empty()) return false;
+                for (const auto& g : pa.glass) includeRect(x0, y0, x1, y1, clippedGlassBounds(g));
+                for (const auto& g : pb.glass) includeRect(x0, y0, x1, y1, clippedGlassBounds(g));
+            }
+            // Glass
+            if (pa.glass.size() != pb.glass.size()) {
+                for (const auto& g : pa.glass) includeRect(x0, y0, x1, y1, clippedGlassBounds(g));
+                for (const auto& g : pb.glass) includeRect(x0, y0, x1, y1, clippedGlassBounds(g));
+            } else {
+                for (size_t i = 0; i < pa.glass.size(); ++i) {
+                    if (!sameGlass(std::span(&pa.glass[i], 1), std::span(&pb.glass[i], 1))) {
+                        includeRect(x0, y0, x1, y1, clippedGlassBounds(pa.glass[i]));
+                        includeRect(x0, y0, x1, y1, clippedGlassBounds(pb.glass[i]));
+                    }
+                }
+            }
+            // Rects
+            const size_t minR = std::min(pa.rects.size(), pb.rects.size());
+            for (size_t i = 0; i < minR; ++i) {
+                if (std::memcmp(&pa.rects[i], &pb.rects[i], sizeof(UIRectCmdGPU)) != 0) {
+                    includeRect(x0, y0, x1, y1, clippedRectBounds(pa.rects[i]));
+                    includeRect(x0, y0, x1, y1, clippedRectBounds(pb.rects[i]));
+                }
+            }
+            for (size_t i = minR; i < pa.rects.size(); ++i) includeRect(x0, y0, x1, y1, clippedRectBounds(pa.rects[i]));
+            for (size_t i = minR; i < pb.rects.size(); ++i) includeRect(x0, y0, x1, y1, clippedRectBounds(pb.rects[i]));
+            // Images
+            auto isOvIm = [](const auto& im) { return im.style.layer == ImageLayer::Overlay; };
+            auto ima = pa.images.begin();
+            for (const auto& imb : pb.images) {
+                if (!isOvIm(imb)) continue;
+                ima = std::find_if(ima, pa.images.end(), isOvIm);
+                if (ima == pa.images.end()) includeRect(x0, y0, x1, y1, imb.frame);
+                else {
+                    const size_t idx = size_t(&(*ima) - previous_.images.data());
+                    const size_t relA = ima->afterRects > pa.rectOffset ? ima->afterRects - pa.rectOffset : 0;
+                    const size_t relB = imb.afterRects > pb.rectOffset ? imb.afterRects - pb.rectOffset : 0;
+                    if (idx >= revisions_.size() || imb.image.revision() != revisions_[idx] ||
+                        ima->frame != imb.frame || ima->style != imb.style ||
+                        relA != relB || ima->inactive != imb.inactive || ima->dark != imb.dark) {
+                        includeRect(x0, y0, x1, y1, ima->frame);
+                        includeRect(x0, y0, x1, y1, imb.frame);
+                    }
+                    ++ima;
+                }
+            }
+            for (; ima != pa.images.end(); ++ima)
+                if (isOvIm(*ima)) includeRect(x0, y0, x1, y1, ima->frame);
+        }
+        if (x1 <= x0 || y1 <= y0) return false;
+        const float vpW = list.backdrop.viewportW, vpH = list.backdrop.viewportH;
+        x0 = std::clamp(x0, 0.f, vpW);
+        y0 = std::clamp(y0, 0.f, vpH);
+        x1 = std::clamp(x1, 0.f, vpW);
+        y1 = std::clamp(y1, 0.f, vpH);
+        if (x1 <= x0 || y1 <= y0) return false;
+        if ((x1 - x0) * (y1 - y0) >= 0.55f * vpW * vpH) return false;
+        outDirty = {x0, y0, x1 - x0, y1 - y0};
+        return true;
     }
 
     bool matchesMainLayer(const DrawList& list) const {

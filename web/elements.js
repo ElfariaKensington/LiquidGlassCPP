@@ -6,9 +6,16 @@
         "lg-menu", "lg-sidebar", "lg-navigation", "lg-textarea", "lg-radio", "lg-push", "lg-popup",
         "lg-date", "lg-time", "lg-table", "lg-outline", "lg-sheet", "lg-popover", "lg-cover", "lg-alert", "lg-confirm"];
     const panels = ["lg-sheet","lg-popover","lg-cover","lg-alert","lg-confirm"];
-    const field = type => ["lg-field","lg-search","lg-textarea"].includes(type);
+    const typeSet = new Set(types);
+    const panelSet = new Set(panels);
+    const choiceSet = new Set(["lg-segmented","lg-tabs","lg-toolbar","lg-menu","lg-popup","lg-navigation","lg-sidebar"]);
+    const setAttr = (el, name, value) => {
+        const s = String(value);
+        if (el.getAttribute(name) !== s) el.setAttribute(name, s);
+    };
+    const field = type => type === "lg-field" || type === "lg-search" || type === "lg-textarea";
     const stringValue = type => field(type) || type === "lg-date" || type === "lg-time";
-    const toggle = type => ["lg-switch","lg-checkbox","lg-radio"].includes(type);
+    const toggle = type => type === "lg-switch" || type === "lg-checkbox" || type === "lg-radio";
     const roles = {"lg-button":"button", "lg-switch":"switch", "lg-checkbox":"checkbox",
         "lg-field":"textbox", "lg-search":"searchbox", "lg-progress":"progressbar", "lg-radio":"radio",
         "lg-textarea":"textbox","lg-push":"button","lg-menu":"button","lg-popup":"button",
@@ -206,10 +213,29 @@
         }
 
         // ImageData lets a drawing app supply a live canvas without a PNG round trip.
+        // Canvases, ImageBitmaps, and images try a direct GPU upload first.
         setBackdrop(image) {
-            if (!this.module || !(image instanceof ImageData)) return false;
+            if (!this.module || !image) return false;
             this.fetching?.abort();
-            return this.module.setPixels(image.width, image.height, image.data);
+            if (image instanceof ImageData)
+                return this.module.setPixels(image.width, image.height, image.data);
+            const w = image.width || image.naturalWidth || 0;
+            const h = image.height || image.naturalHeight || 0;
+            if (!w || !h) return false;
+            if (typeof this.module.setCanvasBackdrop === "function") {
+                this.module.lgBackdropSource = image;
+                try {
+                    if (this.module.setCanvasBackdrop(w, h)) return true;
+                } finally {
+                    this.module.lgBackdropSource = null;
+                }
+            }
+            if (typeof image.getContext === "function") {
+                const ctx = image.getContext("2d");
+                const data = ctx?.getImageData?.(0, 0, w, h);
+                if (data) return this.module.setPixels(data.width, data.height, data.data);
+            }
+            return false;
         }
 
         async load(src) {
@@ -233,7 +259,6 @@
             if (!this.module || !this.isConnected) return;
             this.pending = false;
             const mod = this.module;
-            const bounds = this.canvas.getBoundingClientRect();
             const src = this.getAttribute("src");
             if (this.source !== src) this.load(src);
             const style = this.getAttribute("backdrop") || "", theme = this.getAttribute("theme") || "";
@@ -251,9 +276,12 @@
                 this.size.unobserve(el);
                 this.items.delete(el);
             }
+            // Register newly added children and update CSS-driven page widths
+            // before issuing the batched getBoundingClientRect read phase.
+            const entries = [];
             for (const el of this.children) {
                 const type = el.localName;
-                if (!types.includes(type)) continue;
+                if (!typeSet.has(type)) continue;
                 const mobile = isMobile(el);
                 let slot = this.items.get(el);
                 if (!slot) {
@@ -266,17 +294,29 @@
                     this.items.set(el, slot);
                     this.size.observe(el);
                 }
-                const labels = (el.getAttribute("labels") || "").split("|").map(s => s.trim());
-                let min = number(el, "min", 0), max = Math.max(min, number(el, "max", 1));
                 const count = Math.min(10000, Math.max(1, Math.trunc(number(el, "count", 3))));
                 if (type === "lg-pages") {
                     const width = mod.pageWidth(count) + "px";
                     if (el.style.getPropertyValue("--lg-pages-width") !== width)
                         el.style.setProperty("--lg-pages-width", width);
                 }
-                const r = el.getBoundingClientRect();
+                entries.push({el, slot, type, count});
+            }
+            // Phase 1: batch all layout reads together to avoid forced reflows.
+            const bounds = this.canvas.getBoundingClientRect();
+            for (const item of entries) {
+                const {el} = item;
+                item.r = el.getBoundingClientRect();
+                const anchorId = el.hasAttribute("anchor") ? el.getAttribute("anchor") : null;
+                item.a = anchorId ? document.getElementById(anchorId)?.getBoundingClientRect() : null;
+            }
+            // Phase 2: apply attribute updates (only when changed) and sync WASM.
+            for (const item of entries) {
+                const {el, slot, type, count, r, a} = item;
+                const labels = (el.getAttribute("labels") || "").split("|").map(s => s.trim());
+                let min = number(el, "min", 0), max = Math.max(min, number(el, "max", 1));
                 let value = el.value;
-                const choices = ["lg-segmented","lg-tabs","lg-toolbar","lg-menu","lg-popup","lg-navigation","lg-sidebar"].includes(type);
+                const choices = choiceSet.has(type);
                 if (type === "lg-pages" || choices) {
                     min = 0;
                     max = (type === "lg-pages" ? count : labels.length) - 1;
@@ -284,31 +324,31 @@
                 }
                 if (type === "lg-table" || type === "lg-outline") max = Math.max(0,el.rows.length-1);
                 if (!stringValue(type)) value = Math.min(max, Math.max(min, value));
-                if (panels.includes(type)) {
-                    el.setAttribute("role",type === "lg-alert" ? "alertdialog" : "dialog");
-                    el.setAttribute("aria-hidden",String(!el.open));
+                if (panelSet.has(type)) {
+                    setAttr(el,"role",type === "lg-alert" ? "alertdialog" : "dialog");
+                    setAttr(el,"aria-hidden",!el.open);
                 } else if (type !== "lg-glass") {
-                    el.tabIndex = el.disabled || type === "lg-progress" ? -1 : 0;
-                    el.setAttribute("role", roles[type] || "slider");
-                    el.setAttribute("aria-disabled", String(el.disabled));
+                    const nextTab = el.disabled || type === "lg-progress" ? -1 : 0;
+                    if (el.tabIndex !== nextTab) el.tabIndex = nextTab;
+                    setAttr(el,"role", roles[type] || "slider");
+                    setAttr(el,"aria-disabled", el.disabled);
                     if (type === "lg-menu") {
-                        el.setAttribute("aria-haspopup","menu");
-                        if (!el.hasAttribute("aria-expanded")) el.setAttribute("aria-expanded","false");
+                        setAttr(el,"aria-haspopup","menu");
+                        if (!el.hasAttribute("aria-expanded")) setAttr(el,"aria-expanded","false");
                     }
-                    if (toggle(type)) el.setAttribute("aria-checked", String(el.checked));
+                    if (toggle(type)) setAttr(el,"aria-checked", el.checked);
                     else if (stringValue(type)) {
-                        el.setAttribute("aria-placeholder", el.getAttribute("placeholder") || "");
-                        if (type === "lg-textarea") el.setAttribute("aria-multiline","true");
+                        setAttr(el,"aria-placeholder", el.getAttribute("placeholder") || "");
+                        if (type === "lg-textarea") setAttr(el,"aria-multiline","true");
                     }
                     else if (!roles[type] || type === "lg-progress") {
-                        el.setAttribute("aria-valuemin", min);
-                        el.setAttribute("aria-valuemax", max);
-                        el.setAttribute("aria-valuenow", value);
-                        if (choices) el.setAttribute("aria-valuetext", labels[value]);
+                        setAttr(el,"aria-valuemin", min);
+                        setAttr(el,"aria-valuemax", max);
+                        setAttr(el,"aria-valuenow", value);
+                        if (choices && labels[value] !== undefined) setAttr(el,"aria-valuetext", labels[value]);
                     }
                 }
                 const icon = el.getAttribute("icon") || "";
-                const a = el.hasAttribute("anchor") && document.getElementById(el.getAttribute("anchor"))?.getBoundingClientRect();
                 const props = {
                     sidebar: type === "lg-sidebar", time: type === "lg-time",
                     rows: el.rows, widths: el.getAttribute("widths") || "", open: el.open, message: el.getAttribute("message") || "",

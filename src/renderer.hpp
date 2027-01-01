@@ -401,6 +401,11 @@ public:
     bool renderIfChanged(const DrawList& list);
     void invalidateFrame();
 #endif
+#if defined(__EMSCRIPTEN__)
+    void setExtendedOutput(bool enabled);
+    void setKeyboardFocus(bool enabled);
+    void releaseTransientResources();
+#endif
     // Ambient behind-window desktop tint sampled by the window host and applied to
     // glass rim highlights unless overridden or opted out per DrawList or GlassCmdGPU.
     void setBehindWindowTint(Vec4 tint);

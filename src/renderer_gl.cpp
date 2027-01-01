@@ -236,6 +236,9 @@ struct FBO2D {
     GLuint tex = 0;
     int w = 0;
     int h = 0;
+#if defined(__EMSCRIPTEN__)
+    uint64_t gen = 0;
+#endif
 };
 
 struct TextRunKey {
@@ -272,14 +275,25 @@ struct MetalRenderer::Impl {
     GLProcs gl;
 #if defined(__EMSCRIPTEN__)
     bool keyboardFocus = false;
+    bool supportsFloat = false;
+    bool extendedOutput = false;
     bool wideTargets = false;
     GLint encodeExtended = -1;
     detail::FrameHistory history;
     detail::GlassInputCache inputCache;
     detail::GlassSlice lastSlice;
     FBO2D* lastInput = nullptr;
-    bool retainedBackdrop = false, retainedMain = false;
+    FBO2D constantTex;
+    bool retainedBackdrop = false, retainedMain = false, retainedConstant = false;
     bool displayTick = false;
+    uint64_t nextGen = 1;
+    FBO2D* blurSrc = nullptr;
+    uint64_t blurSrcGen = 0;
+    detail::BlurRegion blurCov{1, 1, 0, 0, false};
+    bool blurPopover = false;
+    bool finalRetained = false;
+    FBO2D* finalBase = nullptr;
+    uint64_t finalBaseGen = 0;
 #endif
     bool headless = false;
 
@@ -310,7 +324,15 @@ struct MetalRenderer::Impl {
     FBO2D popupBlurHalfA, popupBlurHalfB, popupBlurQuarterA, popupBlurQuarterB;
     FBO2D popupBlurEighthA, popupBlurEighthB, popupBlurSixteenthA, popupBlurSixteenthB;
 
+#if defined(__EMSCRIPTEN__)
+    int atlasSize = 512;
+    int uboAlign = 256;
+    std::vector<uint8_t> uboSlab;
+    std::vector<const DrawList::TextCall*> filteredTexts;
+    std::vector<TextVertexGPU> textVerts;
+#else
     static constexpr int kAtlasSize = 2048;
+#endif
     GLuint atlasTex = 0;
     int atlasX = 2, atlasY = 2, atlasRowH = 0;
     std::unordered_map<TextRunKey, CachedTextRun, TextRunKeyHash> textCache;
@@ -336,16 +358,18 @@ struct MetalRenderer::Impl {
         r.w = r.h = 0;
     }
 
-    FBO2D makeFBO(int w, int h) {
+    FBO2D makeFBO(int w, int h, bool allowWide = true) {
         FBO2D r;
         r.w = std::max(1, w);
         r.h = std::max(1, h);
         glGenTextures(1, &r.tex);
         glBindTexture(GL_TEXTURE_2D, r.tex);
 #if defined(__EMSCRIPTEN__)
-        glTexImage2D(GL_TEXTURE_2D, 0, wideTargets ? GL_RGBA16F : GL_RGBA8, r.w, r.h, 0,
-                     GL_RGBA, wideTargets ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+        const bool wide = allowWide && wideTargets;
+        glTexImage2D(GL_TEXTURE_2D, 0, wide ? GL_RGBA16F : GL_RGBA8, r.w, r.h, 0,
+                     GL_RGBA, wide ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, nullptr);
 #else
+        (void)allowWide;
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, r.w, r.h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
 #endif
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -368,10 +392,24 @@ struct MetalRenderer::Impl {
     }
 
     void destroyAllTargets() {
+#if defined(__EMSCRIPTEN__)
+        destroyFBO(constantTex);
+        blurSrc = nullptr;
+        blurSrcGen = 0;
+        blurCov = {1, 1, 0, 0, false};
+        finalRetained = false;
+        finalBase = nullptr;
+        finalBaseGen = 0;
+#endif
         destroyFBO(sceneRT); destroyFBO(midSceneRT); destroyFBO(chromeSceneRT); destroyFBO(finalRT);
         destroyFBO(blurHalfA); destroyFBO(blurHalfB); destroyFBO(blurQuarterA); destroyFBO(blurQuarterB);
         destroyFBO(blurEighthA); destroyFBO(blurEighthB); destroyFBO(blurSixteenthA); destroyFBO(blurSixteenthB);
         destroyPopupTargets();
+    }
+
+    void destroyWideTargets() {
+        destroyFBO(midSceneRT); destroyFBO(chromeSceneRT); destroyFBO(finalRT);
+        destroyFBO(popupTargetRT); destroyFBO(popupSourceRT);
     }
 
     bool ensurePopupTargets(int pw, int ph) {
@@ -379,16 +417,21 @@ struct MetalRenderer::Impl {
         ph = std::max(2, ph);
         if (popupTargetRT.w != pw || popupTargetRT.h != ph || !popupTargetRT.fbo) {
             destroyPopupTargets();
+#if defined(__EMSCRIPTEN__)
+            const bool blurWide = false;
+#else
+            const bool blurWide = true;
+#endif
             popupTargetRT       = makeFBO(pw, ph);
             popupSourceRT       = makeFBO(pw, ph);
-            popupBlurHalfA      = makeFBO(pw / 2, ph / 2);
-            popupBlurHalfB      = makeFBO(pw / 2, ph / 2);
-            popupBlurQuarterA   = makeFBO(pw / 4, ph / 4);
-            popupBlurQuarterB   = makeFBO(pw / 4, ph / 4);
-            popupBlurEighthA    = makeFBO(pw / 8, ph / 8);
-            popupBlurEighthB    = makeFBO(pw / 8, ph / 8);
-            popupBlurSixteenthA = makeFBO(pw / 16, ph / 16);
-            popupBlurSixteenthB = makeFBO(pw / 16, ph / 16);
+            popupBlurHalfA      = makeFBO(pw / 2, ph / 2, blurWide);
+            popupBlurHalfB      = makeFBO(pw / 2, ph / 2, blurWide);
+            popupBlurQuarterA   = makeFBO(pw / 4, ph / 4, blurWide);
+            popupBlurQuarterB   = makeFBO(pw / 4, ph / 4, blurWide);
+            popupBlurEighthA    = makeFBO(pw / 8, ph / 8, blurWide);
+            popupBlurEighthB    = makeFBO(pw / 8, ph / 8, blurWide);
+            popupBlurSixteenthA = makeFBO(pw / 16, ph / 16, blurWide);
+            popupBlurSixteenthB = makeFBO(pw / 16, ph / 16, blurWide);
         }
         return popupTargetRT.fbo != 0 && popupSourceRT.fbo != 0;
     }
@@ -468,7 +511,7 @@ struct MetalRenderer::Impl {
         gl.UseProgram(progBlit);
 #if defined(__EMSCRIPTEN__)
         if (encodeExtended >= 0)
-            gl.Uniform1i(encodeExtended, dstFBO == 0 && EM_ASM_INT({ return !!Module.lgExtended; }));
+            gl.Uniform1i(encodeExtended, dstFBO == 0 && extendedOutput);
 #endif
         gl.ActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src.tex);
@@ -476,19 +519,90 @@ struct MetalRenderer::Impl {
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
+#if defined(__EMSCRIPTEN__)
+    void blitRTScissor(const FBO2D& src, GLuint dstFBO, int sx0, int sy0, int sx1, int sy1) {
+        gl.BindFramebuffer(GL_FRAMEBUFFER, dstFBO);
+        glDisable(GL_BLEND);
+        bindFullViewport(pixelW, pixelH);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx0, pixelH - sy1, sx1 - sx0, sy1 - sy0);
+        gl.UseProgram(progBlit);
+        if (encodeExtended >= 0)
+            gl.Uniform1i(encodeExtended, dstFBO == 0 && extendedOutput);
+        gl.ActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, src.tex);
+        gl.BindVertexArray(vaoEmpty);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_SCISSOR_TEST);
+    }
+#endif
+
+#if defined(__EMSCRIPTEN__)
     void runBlurPyramid(const FBO2D& src, detail::BlurRegion region, bool popover) {
         const detail::BlurPlan plan(pixelW, pixelH, scale, region, popover, false);
         FBO2D* levels[] = {nullptr, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
                           &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
-#if defined(__EMSCRIPTEN__)
         // Small controls need only the half-resolution pair. Keep the
         // remaining levels unallocated until a pass actually reads them.
+        // Backdrops and blur outputs stay in RGBA8 since HDR sheen is added later.
         for (const auto& p : plan.steps()) {
             auto& target = *levels[p.dst];
             const int divisor = detail::BlurPlan::divisor(p.dst);
-            if (!target.fbo) target = makeFBO(pixelW / divisor, pixelH / divisor);
+            if (!target.fbo) target = makeFBO(pixelW / divisor, pixelH / divisor, false);
         }
-#endif
+        glDisable(GL_BLEND);
+        glEnable(GL_SCISSOR_TEST);
+        const auto steps = plan.steps();
+        const size_t stride = (sizeof(BlurParamsUBO) + uboAlign - 1) & ~size_t(uboAlign - 1);
+        uboSlab.resize(steps.size() * stride);
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const auto& p = steps[i];
+            const auto& inRT = p.src == detail::BlurPlan::Source ? src : *levels[p.src];
+            const BlurParamsUBO bp{1.f / inRT.w, 1.f / inRT.h, p.offset, 0.f};
+            std::memcpy(uboSlab.data() + i * stride, &bp, sizeof(bp));
+        }
+        gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
+        gl.BufferData(GL_UNIFORM_BUFFER, GLsizeiptr(uboSlab.size()), uboSlab.data(), GL_STREAM_DRAW);
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindVertexArray(vaoEmpty);
+        uint32_t written = 0;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const auto& p = steps[i];
+            const auto& inRT = p.src == detail::BlurPlan::Source ? src : *levels[p.src];
+            const auto& outRT = *levels[p.dst];
+            written |= (1u << unsigned(p.dst));
+            gl.BindFramebuffer(GL_FRAMEBUFFER, outRT.fbo);
+            glViewport(0, 0, outRT.w, outRT.h);
+            gl.UseProgram(p.up ? progKawaseUp : progKawaseDown);
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, 0, uboBlur, GLintptr(i * stride), sizeof(BlurParamsUBO));
+            glBindTexture(GL_TEXTURE_2D, inRT.tex);
+            p.drawRegions([&](int x0, int y0, int x1, int y1) {
+                glScissor(x0, outRT.h - y1, x1 - x0, y1 - y0);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+            });
+        }
+        glDisable(GL_SCISSOR_TEST);
+        // Hint TBDR GPUs to skip writing dead scratch blur mips back to DRAM.
+        static constexpr GLenum kColorAttachment0 = GL_COLOR_ATTACHMENT0;
+        const std::pair<detail::BlurPlan::Target, FBO2D*> deadTargets[] = {
+            {detail::BlurPlan::HalfA, &blurHalfA},
+            {detail::BlurPlan::QuarterA, &blurQuarterA},
+            {detail::BlurPlan::EighthA, &blurEighthA},
+            {detail::BlurPlan::EighthB, &blurEighthB},
+            {detail::BlurPlan::SixteenthA, &blurSixteenthA},
+            {detail::BlurPlan::SixteenthB, &blurSixteenthB},
+        };
+        for (const auto& [target, dead] : deadTargets) {
+            if (!(written & (1u << unsigned(target))) || !dead->fbo) continue;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, dead->fbo);
+            gl.InvalidateFramebuffer(GL_FRAMEBUFFER, 1, &kColorAttachment0);
+        }
+    }
+#else
+    void runBlurPyramid(const FBO2D& src, detail::BlurRegion region, bool popover) {
+        const detail::BlurPlan plan(pixelW, pixelH, scale, region, popover, false);
+        FBO2D* levels[] = {nullptr, &blurHalfA, &blurHalfB, &blurQuarterA, &blurQuarterB,
+                          &blurEighthA, &blurEighthB, &blurSixteenthA, &blurSixteenthB};
         glDisable(GL_BLEND);
         glEnable(GL_SCISSOR_TEST);
         gl.BindBuffer(GL_UNIFORM_BUFFER, uboBlur);
@@ -511,6 +625,7 @@ struct MetalRenderer::Impl {
         }
         glDisable(GL_SCISSOR_TEST);
     }
+#endif
 
     void runPopupBlurPyramid(const FBO2D& src) {
         auto pass = [&](GLuint prog, const FBO2D& inRT, const FBO2D& outRT, float offset) {
@@ -564,6 +679,23 @@ struct MetalRenderer::Impl {
         auto r = u.frame;
         if (!setScissorBounds(r.x,r.y,r.x+r.z,r.y+r.w,u.clipRect)) return;
         gl.ActiveTexture(GL_TEXTURE0);
+#if defined(__EMSCRIPTEN__)
+        if (image.hasNativeSurface()) {
+            if (auto handle = reinterpret_cast<uintptr_t>(image.nativeSurface()->nativeHandle())) {
+                glEnable(GL_BLEND);
+                gl.BlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+                gl.UseProgram(progImage);
+                glBindTexture(GL_TEXTURE_2D, GLuint(handle));
+                gl.BindBuffer(GL_UNIFORM_BUFFER,uboImage);
+                gl.BufferSubData(GL_UNIFORM_BUFFER,0,sizeof(u),&u);
+                gl.BindBufferBase(GL_UNIFORM_BUFFER,0,uboImage);
+                gl.BindVertexArray(vaoEmpty);
+                glDrawArrays(GL_TRIANGLES,0,3);
+                glDisable(GL_SCISSOR_TEST);
+                return;
+            }
+        }
+#endif
         auto texture = imageCache.get(image,[&](ImageTexture& tex, const detail::ImageData& data) {
             if (!tex.id) {
                 glGenTextures(1,&tex.id);
@@ -606,8 +738,26 @@ struct MetalRenderer::Impl {
         glEnable(GL_BLEND);
         gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
         gl.UseProgram(progUIRect);
-        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboUIRect);
         gl.BindVertexArray(vaoEmpty);
+#if defined(__EMSCRIPTEN__)
+        const size_t stride = (sizeof(UIRectCmdGPU) + uboAlign - 1) & ~size_t(uboAlign - 1);
+        uboSlab.resize(rects.size() * stride);
+        size_t count = 0;
+        for (const auto& u : rects) {
+            std::memcpy(uboSlab.data() + count * stride, &u, sizeof(u));
+            ++count;
+        }
+        gl.BindBuffer(GL_UNIFORM_BUFFER, uboUIRect);
+        gl.BufferData(GL_UNIFORM_BUFFER, GLsizeiptr(count * stride), uboSlab.data(), GL_STREAM_DRAW);
+        for (size_t i = 0; i < rects.size(); ++i) {
+            const auto& u = rects[i];
+            float pad = std::max({u.shadowBlur * 2.1f + std::fabs(u.shadowOffsetY) + 6.0f, u.borderWidth + 5.0f, 6.0f});
+            if (!setScissorBounds(u.x - pad, u.y - pad, u.x + u.w + pad, u.y + u.h + pad, u.clipRect)) continue;
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, 0, uboUIRect, GLintptr(i * stride), sizeof(UIRectCmdGPU));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+#else
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboUIRect);
         for (const auto& u : rects) {
             float pad = std::max({u.shadowBlur * 2.1f + std::fabs(u.shadowOffsetY) + 6.0f, u.borderWidth + 5.0f, 6.0f});
             if (!setScissorBounds(u.x - pad, u.y - pad, u.x + u.w + pad, u.y + u.h + pad, u.clipRect)) continue;
@@ -615,6 +765,7 @@ struct MetalRenderer::Impl {
             gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(u), &u);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
+#endif
         glDisable(GL_SCISSOR_TEST);
     }
 
@@ -627,44 +778,77 @@ struct MetalRenderer::Impl {
         gl.ActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, sharp.tex);
         gl.ActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, blurMed.tex);
         gl.ActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, blurHeavy.tex);
-        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboGlass);
         gl.BindVertexArray(vaoEmpty);
+#if defined(__EMSCRIPTEN__)
+        const size_t stride = (sizeof(GlassCmdGPU) + uboAlign - 1) & ~size_t(uboAlign - 1);
+        uboSlab.resize(cmds.size() * stride);
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            GlassCmdGPU resolved = cmds[i];
+            if (!keyboardFocus) resolved.focusAmount = 0;
+            resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(cmds[i], activeListAmbientRimTint, behindWindowTint);
+            std::memcpy(uboSlab.data() + i * stride, &resolved, sizeof(resolved));
+        }
+        gl.BindBuffer(GL_UNIFORM_BUFFER, uboGlass);
+        gl.BufferData(GL_UNIFORM_BUFFER, GLsizeiptr(cmds.size() * stride), uboSlab.data(), GL_STREAM_DRAW);
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            const auto& g = cmds[i];
+            const auto b = detail::metalRasterBounds(g, pixelW, pixelH, scale);
+            if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
+            gl.BindBufferRange(GL_UNIFORM_BUFFER, 0, uboGlass, GLintptr(i * stride), sizeof(GlassCmdGPU));
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+#else
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, uboGlass);
         for (const auto& g : cmds) {
             const auto b = detail::rasterBounds(g);
             if (!setScissorBounds(b.x0, b.y0, b.x1, b.y1, g.clipRect)) continue;
             GlassCmdGPU resolved = g;
-#if defined(__EMSCRIPTEN__)
-            // Pointer focus must not activate the desktop shader's blue halo.
-            if (!keyboardFocus) resolved.focusAmount = 0;
-#endif
             resolved.ambientRimTint = detail::resolveGlassAmbientRimTint(g, activeListAmbientRimTint, behindWindowTint);
             gl.BindBuffer(GL_UNIFORM_BUFFER, uboGlass);
             gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(resolved), &resolved);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
+#endif
         glDisable(GL_SCISSOR_TEST);
     }
 
     CachedTextRun uploadAtlasBitmap(const uint8_t* alpha, int pw, int ph, float advancePt) {
-        if (atlasX + pw + 2 >= kAtlasSize) {
+#if defined(__EMSCRIPTEN__)
+        const int sz = atlasSize;
+#else
+        const int sz = kAtlasSize;
+#endif
+        if (atlasX + pw + 2 >= sz) {
             atlasX = 2;
             atlasY += atlasRowH + 2;
             atlasRowH = 0;
         }
-        if (atlasY + ph + 2 >= kAtlasSize) {
+        if (atlasY + ph + 2 >= sz) {
+#if defined(__EMSCRIPTEN__)
+            if (atlasSize < 2048) {
+                atlasSize = std::min(2048, std::max(atlasSize * 2, std::max(pw + 8, ph + 8)));
+                glBindTexture(GL_TEXTURE_2D, atlasTex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, atlasSize, atlasSize, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+            }
+#endif
             textCache.clear();
             textMetrics.clear();
             atlasX = 2; atlasY = 2; atlasRowH = 0;
         }
+#if defined(__EMSCRIPTEN__)
+        const int curSz = atlasSize;
+#else
+        const int curSz = kAtlasSize;
+#endif
         glBindTexture(GL_TEXTURE_2D, atlasTex);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexSubImage2D(GL_TEXTURE_2D, 0, atlasX, atlasY, pw, ph, GL_RED, GL_UNSIGNED_BYTE, alpha);
 
         CachedTextRun run{};
-        run.u0 = (float)atlasX / (float)kAtlasSize;
-        run.v0 = (float)atlasY / (float)kAtlasSize;
-        run.u1 = (float)(atlasX + pw) / (float)kAtlasSize;
-        run.v1 = (float)(atlasY + ph) / (float)kAtlasSize;
+        run.u0 = (float)atlasX / (float)curSz;
+        run.v0 = (float)atlasY / (float)curSz;
+        run.u1 = (float)(atlasX + pw) / (float)curSz;
+        run.v1 = (float)(atlasY + ph) / (float)curSz;
         run.widthPt = (float)pw / scale;
         run.heightPt = (float)ph / scale;
         run.advancePt = advancePt;
@@ -689,10 +873,10 @@ struct MetalRenderer::Impl {
 #if defined(__EMSCRIPTEN__)
         const float px = std::max(1.0f, sizePt * scale);
         const float advance = webTextWidth(text.c_str(), px, int(weight));
-        const int pw = std::clamp(int(std::ceil(advance)) + 6, 1, kAtlasSize - 6);
-        const int ph = std::clamp(int(std::ceil(px * 1.45f)) + 4, 1, kAtlasSize - 6);
+        const int pw = std::clamp(int(std::ceil(advance)) + 6, 1, 2048 - 6);
+        const int ph = std::clamp(int(std::ceil(px * 1.45f)) + 4, 1, 2048 - 6);
         std::vector<uint8_t> alpha(size_t(pw) * ph);
-        webTextMask(text.c_str(), px, pw, ph, alpha.data());
+        webTextMask(text.c_str(), px, int(weight), pw, ph, alpha.data());
         CachedTextRun run = uploadAtlasBitmap(alpha.data(), pw, ph, advance / scale);
 #else
         FT_Face primary = ftFaces[(int)weight] ? ftFaces[(int)weight] : ftFaces[0];
@@ -779,7 +963,12 @@ struct MetalRenderer::Impl {
     void encodeTexts(std::span<const DrawList::TextCall> texts,
                      std::span<const DrawList::TextTint> tints,
                      int tier, float vpW, float vpH, Vec2 tintOffset = {}) {
+#if defined(__EMSCRIPTEN__)
+        auto& filtered = filteredTexts;
+        filtered.clear();
+#else
         std::vector<const DrawList::TextCall*> filtered;
+#endif
         for (const auto& t : texts) if (t.tier == tier && !t.text.empty()) filtered.push_back(&t);
         if (filtered.empty()) return;
 
@@ -795,15 +984,25 @@ struct MetalRenderer::Impl {
         glBindTexture(GL_TEXTURE_2D, atlasTex);
         gl.BindVertexArray(vaoText);
 
+#if defined(__EMSCRIPTEN__)
+        auto& verts = textVerts;
+        verts.clear();
+#else
         std::vector<TextVertexGPU> verts;
+#endif
         verts.reserve(filtered.size() * 6);
         auto flush = [&]() {
             if (verts.empty()) return;
             gl.BindBuffer(GL_ARRAY_BUFFER, vboText);
+#if defined(__EMSCRIPTEN__)
+            if (verts.size() > vboTextCap) vboTextCap = std::max<size_t>(verts.size() * 2, 1024);
+            gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(vboTextCap * sizeof(TextVertexGPU)), nullptr, GL_STREAM_DRAW);
+#else
             if (verts.size() > vboTextCap) {
                 vboTextCap = std::max<size_t>(verts.size() * 2, 1024);
                 gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(vboTextCap * sizeof(TextVertexGPU)), nullptr, GL_DYNAMIC_DRAW);
             }
+#endif
             gl.BufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(verts.size() * sizeof(TextVertexGPU)), verts.data());
             glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
             verts.clear();
@@ -975,7 +1174,8 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->progText       = impl_->linkProgram(vsText, fsTx, "text");
     impl_->progBlit       = impl_->linkProgram(vsFull, fsBl, "blit");
 #if defined(__EMSCRIPTEN__)
-    impl_->wideTargets = EM_ASM_INT({ return !!Module.lgFloat; });
+    impl_->supportsFloat = EM_ASM_INT({ return !!Module.lgFloat; });
+    impl_->wideTargets = impl_->headless && impl_->supportsFloat;
 #endif
 
     GLuint shaders[] = {vsFull, vsText, fsBg, fsKd, fsKu, fsGl, fsImg, fsUr, fsTx, fsBl};
@@ -1008,7 +1208,7 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     setTexUnit(impl_->progKawaseUp,   "srcTex", 0);
     setTexUnit(impl_->progBlit,       "srcTex", 0);
 #if defined(__EMSCRIPTEN__)
-    if (impl_->wideTargets)
+    if (impl_->supportsFloat)
         impl_->encodeExtended = gl.GetUniformLocation(impl_->progBlit, "encodeExtended");
 #endif
     setTexUnit(impl_->progImage,      "pixels", 0);
@@ -1038,9 +1238,18 @@ bool MetalRenderer::init(void* nativeContextFlag, float scaleFactor) {
     impl_->uboText     = impl_->makeUBO(sizeof(TextUniformsUBO));
     impl_->uboTextTint = impl_->makeUBO(sizeof(TextTintUBO));
 
+#if defined(__EMSCRIPTEN__)
+    GLint alignVal = 256;
+    glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignVal);
+    impl_->uboAlign = std::max(16, int(alignVal));
+    glGenTextures(1, &impl_->atlasTex);
+    glBindTexture(GL_TEXTURE_2D, impl_->atlasTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, impl_->atlasSize, impl_->atlasSize, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+#else
     glGenTextures(1, &impl_->atlasTex);
     glBindTexture(GL_TEXTURE_2D, impl_->atlasTex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, Impl::kAtlasSize, Impl::kAtlasSize, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+#endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1140,16 +1349,41 @@ TextMetricsStats MetalRenderer::textMetricsStats() const {
 }
 
 #if defined(__EMSCRIPTEN__)
+void MetalRenderer::setExtendedOutput(bool enabled) {
+    impl_->extendedOutput = enabled;
+    const bool wantWide = impl_->headless ? impl_->supportsFloat : (enabled && impl_->supportsFloat);
+    if (wantWide != impl_->wideTargets) {
+        impl_->wideTargets = wantWide;
+        impl_->destroyWideTargets();
+    }
+    invalidateFrame();
+}
+
+void MetalRenderer::setKeyboardFocus(bool enabled) {
+    if (impl_->keyboardFocus == enabled) return;
+    impl_->keyboardFocus = enabled;
+    invalidateFrame();
+}
+
+void MetalRenderer::releaseTransientResources() {
+    impl_->destroyAllTargets();
+    invalidateFrame();
+}
+
 void MetalRenderer::invalidateFrame() {
     impl_->history.invalidate();
     impl_->inputCache = {};
     impl_->lastInput = nullptr;
-    impl_->retainedBackdrop = impl_->retainedMain = false;
+    impl_->retainedBackdrop = impl_->retainedMain = impl_->retainedConstant = false;
+    impl_->blurSrc = nullptr;
+    impl_->blurSrcGen = 0;
+    impl_->blurCov = {1, 1, 0, 0, false};
+    impl_->finalRetained = false;
+    impl_->finalBase = nullptr;
+    impl_->finalBaseGen = 0;
 }
 
 bool MetalRenderer::renderIfChanged(const DrawList& list) {
-    const bool keyboard = EM_ASM_INT({ return !!Module.lgKeyboardFocus; });
-    if (keyboard != impl_->keyboardFocus) invalidateFrame();
     if (hasPendingCapture() || list.popupTarget) return renderImmediate(list, false, {});
     if (impl_->history.matches(list)) return false;
     impl_->displayTick = true;
@@ -1168,7 +1402,6 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
                                     std::function<void(bool completed)> onCompleted) {
 #if defined(__EMSCRIPTEN__)
     if (!std::exchange(impl_->displayTick, false)) invalidateFrame();
-    impl_->keyboardFocus = EM_ASM_INT({ return !!Module.lgKeyboardFocus; });
 #endif
     impl_->imageCache.prune();
     impl_->activeListAmbientRimTint = list.ambientRimTint;
@@ -1194,23 +1427,42 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     // does not need the extra full-size targets used by stacked glass.
     auto ensure = [&](FBO2D* target) {
         if (target != &canvas && !target->fbo)
-            *target = impl_->makeFBO(impl_->pixelW, impl_->pixelH);
+            *target = impl_->makeFBO(impl_->pixelW, impl_->pixelH, target != &impl_->sceneRT);
     };
+    const bool constantBackdrop =
+        !(list.popupTarget && list.popupTarget->popupFrame.w > 0) &&
+        ((plan.count == 1 && detail::constantGlassInput(list, plan.input)) ||
+         (plan.count >= 2 && !plan.main.empty() && detail::constantGlassInput(list, detail::GlassInput::Backdrop)));
 
     // Keep the scene and the input to the last glass pass in the existing
     // targets. A changed lower layer can still reuse the original photograph.
     using detail::GlassInput;
     auto& cache = impl_->inputCache;
     const auto input = plan.count && plan.input == GlassInput::None ? GlassInput::Composite : plan.input;
-    const bool reused = cache.begin(input, impl_->lastInput && impl_->lastSlice == plan.last &&
-        impl_->history.matchesInput(list, input, plan.last));
+    size_t lastPassIdx = plan.overlays.size();
+    bool compMatch = false;
+    auto makePasses = [](const DrawList& dl) {
+        return detail::overlayPasses(dl, detail::splitIntoDepthLayers);
+    };
+    if (impl_->lastInput && impl_->lastSlice == plan.last) {
+        if (input == GlassInput::Composite &&
+            (plan.last.tier == detail::GlassSlice::Overlay || plan.last.tier == detail::GlassSlice::Lens)) {
+            compMatch = impl_->history.matchesCompositeInput(list, plan.overlays, makePasses, lastPassIdx);
+        } else {
+            compMatch = impl_->history.matchesInput(list, input, plan.last);
+        }
+    }
+    const bool reused = cache.begin(input, compMatch);
     resume = reused && input == GlassInput::Composite;
     if (resume) current = impl_->lastInput;
     impl_->lastSlice = plan.last;
     impl_->lastInput = nullptr;
     const bool reuseBackdrop = impl_->retainedBackdrop && !plan.main.empty() &&
+        impl_->retainedConstant == constantBackdrop &&
+        (constantBackdrop ? impl_->constantTex.fbo != 0 : impl_->sceneRT.fbo != 0) &&
         impl_->history.matchesInput(list, GlassInput::Backdrop);
     impl_->retainedBackdrop = !plan.main.empty();
+    impl_->retainedConstant = constantBackdrop;
     // With one base pass plus up to two more layers, midSceneRT holds
     // exactly the main glass and its labels. Deeper stacks ping-pong over
     // it. A UI-only overlay before the next sample would also modify it.
@@ -1218,12 +1470,140 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         (!list.glassChrome.empty() || !plan.overlays.front().glass.empty());
     const bool reuseMain = !resume && reuseBackdrop && keepMain && impl_->retainedMain &&
         impl_->history.matchesMainLayer(list);
+    Rect dirtyMain{};
+    bool partialMain = false;
+    bool prevMidBlur = false;
+    detail::BlurRegion prevMidBlurCov{1, 1, 0, 0, false};
+    bool prevMidPopover = false;
+    detail::BlurRegion clobberedBlur{1, 1, 0, 0, false};
+    int dirtyPx0 = 0, dirtyPy0 = 0, dirtyPx1 = 0, dirtyPy1 = 0;
+    if (!resume && reuseBackdrop && keepMain && impl_->retainedMain && !reuseMain &&
+        impl_->midSceneRT.fbo && !list.glassMain.empty() &&
+        impl_->history.mainDirtyBounds(list, dirtyMain)) {
+        // Skip partial update if any main command uses ToolbarFrost.
+        const bool hasMainFrost = std::any_of(list.glassMain.begin(), list.glassMain.end(), [](const GlassCmdGPU& g) {
+            return g.toolbarSurface && g.refractionHeight == 0.f && g.refractionAmount == 0.f &&
+                   g.shapeCount == 1 && g.shapes[0].radius == 0.f && g.blurMix > 0.f;
+        });
+        if (!hasMainFrost) {
+            partialMain = true;
+            dirtyPx0 = std::clamp(int(std::floor(dirtyMain.x * impl_->scale)) - 2, 0, impl_->pixelW);
+            dirtyPy0 = std::clamp(int(std::floor(dirtyMain.y * impl_->scale)) - 2, 0, impl_->pixelH);
+            dirtyPx1 = std::clamp(int(std::ceil(dirtyMain.right() * impl_->scale)) + 2, 0, impl_->pixelW);
+            dirtyPy1 = std::clamp(int(std::ceil(dirtyMain.bottom() * impl_->scale)) + 2, 0, impl_->pixelH);
+            if (dirtyPx1 <= dirtyPx0 || dirtyPy1 <= dirtyPy0) partialMain = false;
+            if (partialMain) {
+                prevMidBlur = (impl_->blurSrc == &impl_->midSceneRT && impl_->blurSrcGen == impl_->midSceneRT.gen);
+                prevMidBlurCov = impl_->blurCov;
+                prevMidPopover = impl_->blurPopover;
+            }
+        }
+    }
     impl_->retainedMain = keepMain;
+    // Dirty-rect update for HDR finalRT when resuming from a retained base.
+    bool partialFinal = false;
+    Rect dirtyFinal{};
+    int fPx0 = 0, fPy0 = 0, fPx1 = 0, fPy1 = 0;
+    if (output == &impl_->finalRT && resume && impl_->finalRetained &&
+        impl_->finalBase == current && impl_->finalBaseGen == current->gen &&
+        !hasPendingCapture() && !list.popupTarget && lastPassIdx < plan.overlays.size() &&
+        impl_->history.lastOverlayDirtyBounds(list, plan.overlays, makePasses, lastPassIdx, dirtyFinal)) {
+        fPx0 = std::clamp(int(std::floor(dirtyFinal.x * impl_->scale)) - 2, 0, impl_->pixelW);
+        fPy0 = std::clamp(int(std::floor(dirtyFinal.y * impl_->scale)) - 2, 0, impl_->pixelH);
+        fPx1 = std::clamp(int(std::ceil(dirtyFinal.right() * impl_->scale)) + 2, 0, impl_->pixelW);
+        fPy1 = std::clamp(int(std::ceil(dirtyFinal.bottom() * impl_->scale)) + 2, 0, impl_->pixelH);
+        if (fPx1 > fPx0 && fPy1 > fPy0) partialFinal = true;
+    }
+    auto intersectRect = [](const Rect& a, const Rect& b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    };
+    auto clipTo = [](const Vec4& orig, const Rect& box) -> Vec4 {
+        if (orig.z > 0.f && orig.w > 0.f) {
+            float x0 = std::max(orig.x, box.x);
+            float y0 = std::max(orig.y, box.y);
+            float x1 = std::min(orig.x + orig.z, box.x + box.w);
+            float y1 = std::min(orig.y + orig.w, box.y + box.h);
+            return x1 > x0 && y1 > y0 ? Vec4{x0, y0, x1 - x0, y1 - y0} : Vec4{0, 0, 0, 0};
+        }
+        return Vec4{box.x, box.y, box.w, box.h};
+    };
+    auto expandBox = [&](const Rect& r, float px) -> Rect {
+        return {std::max(0.f, r.x - px), std::max(0.f, r.y - px),
+                std::min(vpW, r.right() + px) - std::max(0.f, r.x - px),
+                std::min(vpH, r.bottom() + px) - std::max(0.f, r.y - px)};
+    };
+    bool inPartialFinalLayer = false;
+    bool prevFinalRetained = false;
+    FBO2D* newFinalBase = nullptr;
+    uint64_t newFinalBaseGen = 0;
 #endif
     auto ui = [&](std::span<const UIRectCmdGPU> rects, std::span<const ImageCall> images,
                   std::span<const DrawList::TextCall> texts, ImageLayer level, int tier, size_t offset) {
 #if defined(__EMSCRIPTEN__)
         if (reuseMain && level == ImageLayer::Main) return;
+        if (partialMain && level == ImageLayer::Main) {
+            const Rect box{dirtyPx0 / impl_->scale, dirtyPy0 / impl_->scale,
+                           (dirtyPx1 - dirtyPx0) / impl_->scale, (dirtyPy1 - dirtyPy0) / impl_->scale};
+            std::vector<UIRectCmdGPU> subRects;
+            for (const auto& r : rects) {
+                const Rect rb = detail::FrameHistory::clippedRectBounds(r);
+                if (intersectRect(rb, box)) {
+                    UIRectCmdGPU copy = r;
+                    copy.clipRect = clipTo(copy.clipRect, box);
+                    if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) subRects.push_back(copy);
+                }
+            }
+            if (!subRects.empty()) impl_->drawUIRectsCulled(subRects);
+            for (const auto& im : images) {
+                if (im.style.layer != ImageLayer::Main || !im.image || im.style.opacity <= 0) continue;
+                if (!intersectRect(im.frame, box)) continue;
+                auto u = detail::imageUniforms(im, vpW, vpH);
+                u.clipRect = clipTo(u.clipRect, box);
+                if (u.clipRect.z > 0.f && u.clipRect.w > 0.f) impl_->drawImage(im.image, u);
+            }
+            // Tier-1 texts are unchanged by mainDirtyBounds precondition,
+            // but any text inside the dirty box was overwritten by the blit.
+            std::vector<DrawList::TextCall> subTexts;
+            for (const auto& t : texts) {
+                if (t.tier != tier) continue;
+                DrawList::TextCall copy = t;
+                copy.clipRect = clipTo(copy.clipRect, box);
+                if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) subTexts.push_back(std::move(copy));
+            }
+            if (!subTexts.empty()) impl_->encodeTexts(subTexts, list.textTints, tier, vpW, vpH);
+            return;
+        }
+        if (inPartialFinalLayer && level == ImageLayer::Overlay) {
+            const Rect box{fPx0 / impl_->scale, fPy0 / impl_->scale,
+                           (fPx1 - fPx0) / impl_->scale, (fPy1 - fPy0) / impl_->scale};
+            std::vector<UIRectCmdGPU> subRects;
+            for (const auto& r : rects) {
+                const Rect rb = detail::FrameHistory::clippedRectBounds(r);
+                if (intersectRect(rb, box)) {
+                    UIRectCmdGPU copy = r;
+                    copy.clipRect = clipTo(copy.clipRect, box);
+                    if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) subRects.push_back(copy);
+                }
+            }
+            if (!subRects.empty()) impl_->drawUIRectsCulled(subRects);
+            for (const auto& im : images) {
+                if (im.style.layer != ImageLayer::Overlay || !im.image || im.style.opacity <= 0) continue;
+                if (!intersectRect(im.frame, box)) continue;
+                auto u = detail::imageUniforms(im, vpW, vpH);
+                u.clipRect = clipTo(u.clipRect, box);
+                if (u.clipRect.z > 0.f && u.clipRect.w > 0.f) impl_->drawImage(im.image, u);
+            }
+            std::vector<DrawList::TextCall> subTexts;
+            subTexts.reserve(texts.size());
+            for (const auto& t : texts) {
+                if (t.tier != tier) continue;
+                DrawList::TextCall copy = t;
+                copy.clipRect = clipTo(copy.clipRect, box);
+                if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) subTexts.push_back(std::move(copy));
+            }
+            if (!subTexts.empty()) impl_->encodeTexts(subTexts, list.textTints, tier, vpW, vpH);
+            return;
+        }
 #endif
         impl_->drawLayer(rects, images, level, {0,0,vpW,vpH}, offset);
         impl_->encodeTexts(texts, list.textTints, tier, vpW, vpH);
@@ -1231,6 +1611,24 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     auto backdrop = [&](bool last, detail::GlassInput) {
         // Overflow windows sample the unadorned backdrop, even without main glass.
         const bool preserve = list.popupTarget && list.popupTarget->popupFrame.w > 0 && list.glassMain.empty();
+#if defined(__EMSCRIPTEN__)
+        if (constantBackdrop && !last) {
+            if (!impl_->constantTex.fbo) impl_->constantTex = impl_->makeFBO(1, 1, false);
+            current = &impl_->constantTex;
+            if (reused || reuseBackdrop) return true;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, current->fbo);
+            glDisable(GL_BLEND);
+            impl_->bindFullViewport(1, 1);
+            gl.UseProgram(impl_->progBackdrop);
+            gl.BindBuffer(GL_UNIFORM_BUFFER, impl_->uboBackdrop);
+            gl.BufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(list.backdrop), &list.backdrop);
+            gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, impl_->uboBackdrop);
+            gl.BindVertexArray(impl_->vaoEmpty);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            current->gen = impl_->nextGen++;
+            return false;
+        }
+#endif
         current = last && !preserve ? output : &impl_->sceneRT;
 #if defined(__EMSCRIPTEN__)
         if (reused || reuseBackdrop) return true;
@@ -1247,12 +1645,18 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
         ui(list.backdropRects, list.images, list.texts, ImageLayer::Backdrop, 0, 0);
+#if defined(__EMSCRIPTEN__)
+        current->gen = impl_->nextGen++;
+#endif
         if (preserve) {
             auto target = last ? output : &impl_->midSceneRT;
 #if defined(__EMSCRIPTEN__)
             ensure(target);
 #endif
             impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
+#if defined(__EMSCRIPTEN__)
+            target->gen = impl_->nextGen++;
+#endif
             current = target;
         }
         return false;
@@ -1260,27 +1664,176 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
     auto glass = [&](const std::vector<GlassCmdGPU>& layer, const detail::ToolbarFrost* frost,
                      bool popover, bool last) {
 #if defined(__EMSCRIPTEN__)
-        if (reuseMain && current == &impl_->sceneRT) {
+        if (reuseMain && (current == &impl_->sceneRT || current == &impl_->constantTex)) {
             current = &impl_->midSceneRT;
+            return;
+        }
+        const bool fromConst = (current == &impl_->constantTex);
+        const bool isPartialMainPass = partialMain && (current == &impl_->sceneRT || current == &impl_->constantTex);
+        auto clearConst = [&](FBO2D* target, bool scissored, int sx0, int sy0, int sx1, int sy1) {
+            // Exact match to backdrop_frag colors for PureSurface / BehindWindowBlur.
+            const bool dark = list.backdrop.darkMode != 0u;
+            const bool blurStyle = list.backdrop.style == uint32_t(BackdropStyle::BehindWindowBlur);
+            float cr = blurStyle ? (dark ? 0.110f : 0.875f) : (dark ? 0.118f : 1.0f);
+            float cg = blurStyle ? (dark ? 0.110f : 0.875f) : (dark ? 0.118f : 1.0f);
+            float cb = blurStyle ? (dark ? 0.118f : 0.882f) : (dark ? 0.118f : 1.0f);
+            if (target == &canvas && impl_->extendedOutput) {
+                const float enc = 200.0f / 255.0f;
+                cr *= enc; cg *= enc; cb *= enc;
+            }
+            gl.BindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+            glDisable(GL_BLEND);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            if (scissored) {
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(sx0, impl_->pixelH - sy1, sx1 - sx0, sy1 - sy0);
+            }
+            glClearColor(cr, cg, cb, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (scissored) glDisable(GL_SCISSOR_TEST);
+        };
+        if (isPartialMainPass) {
+            const Rect box{dirtyPx0 / impl_->scale, dirtyPy0 / impl_->scale,
+                           (dirtyPx1 - dirtyPx0) / impl_->scale, (dirtyPy1 - dirtyPy0) / impl_->scale};
+            std::vector<GlassCmdGPU> dirtyGlass;
+            for (const auto& g : layer) {
+                const Rect gb = detail::FrameHistory::clippedGlassBounds(g);
+                if (intersectRect(gb, box)) {
+                    GlassCmdGPU copy = g;
+                    copy.clipRect = clipTo(copy.clipRect, box);
+                    if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) dirtyGlass.push_back(copy);
+                }
+            }
+            const auto mainRegion = fromConst
+                ? detail::BlurRegion{1, 1, 0, 0, false}
+                : detail::BlurRegion::forLayer(dirtyGlass, impl_->pixelW, impl_->pixelH, impl_->scale);
+            // If main needs deep blur while overlay only needed half blur, skip partial patch
+            // trick and simply invalidate prevMidBlur.
+            if (!mainRegion.empty() && !fromConst) {
+                impl_->runBlurPyramid(*current, mainRegion, false);
+                clobberedBlur = mainRegion;
+                if (mainRegion.deep) prevMidBlur = false;
+            }
+            FBO2D* target = &impl_->midSceneRT;
+            if (fromConst) clearConst(target, true, dirtyPx0, dirtyPy0, dirtyPx1, dirtyPy1);
+            else impl_->blitRTScissor(*current, target->fbo, dirtyPx0, dirtyPy0, dirtyPx1, dirtyPy1);
+            const auto& medium = (mainRegion.empty() || fromConst) ? *current : impl_->blurHalfB;
+            impl_->drawGlassCulled(dirtyGlass, *current, medium,
+                (mainRegion.deep && !mainRegion.empty() && !fromConst) ? impl_->blurQuarterB : medium);
+            target->gen = impl_->nextGen++;
+            // Mark blur cache stale until the overlay pass repairs its tiny patch.
+            impl_->blurSrc = nullptr;
+            current = target;
             return;
         }
 #endif
         const auto region = detail::BlurRegion::forLayer(layer, impl_->pixelW, impl_->pixelH, impl_->scale);
         bool blur = !region.empty();
 #if defined(__EMSCRIPTEN__)
+        if (fromConst) blur = false;
         if (last) {
             impl_->lastInput = current;
-            blur = cache.needsBlur(region, popover);
+            if (output == &impl_->finalRT) {
+                prevFinalRetained = true;
+                newFinalBase = current;
+                newFinalBaseGen = current->gen;
+            }
         }
-#endif
+        bool blurHandledByPatch = false;
+        if (partialMain && current == &impl_->midSceneRT && prevMidBlur && !region.deep && !popover &&
+            prevMidBlurCov.covers(region)) {
+            // Re-blur only the stale patch inside midSceneRT (dirtyMain + kernel reach)
+            // unioned with the tiny patch clobbered in blurHalfB by the main pass.
+            const float padPt = 16.f;
+            float l = std::clamp((dirtyMain.x - padPt) / vpW, 0.f, 1.f);
+            float t = std::clamp((dirtyMain.y - padPt) / vpH, 0.f, 1.f);
+            float r = std::clamp((dirtyMain.right() + padPt) / vpW, 0.f, 1.f);
+            float b = std::clamp((dirtyMain.bottom() + padPt) / vpH, 0.f, 1.f);
+            if (!clobberedBlur.empty()) {
+                l = std::min(l, std::clamp(clobberedBlur.left, 0.f, 1.f));
+                t = std::min(t, std::clamp(clobberedBlur.top, 0.f, 1.f));
+                r = std::max(r, std::clamp(clobberedBlur.right, 0.f, 1.f));
+                b = std::max(b, std::clamp(clobberedBlur.bottom, 0.f, 1.f));
+            }
+            // Intersect with the overlay's actual sampling region (respecting gaps).
+            detail::BlurRegion patch{std::max(l, region.left), std::max(t, region.top),
+                                     std::min(r, region.right), std::min(b, region.bottom), false};
+            if (!patch.empty() && region.gap.start < region.gap.end) {
+                if (region.alongY) {
+                    if (patch.top >= region.gap.start && patch.bottom <= region.gap.end) patch = {1, 1, 0, 0, false};
+                } else {
+                    if (patch.left >= region.gap.start && patch.right <= region.gap.end) patch = {1, 1, 0, 0, false};
+                }
+            }
+            if (!patch.empty()) impl_->runBlurPyramid(*current, patch, false);
+            impl_->blurSrc = current;
+            impl_->blurSrcGen = current->gen;
+            impl_->blurCov = prevMidBlurCov;
+            impl_->blurPopover = prevMidPopover;
+            blur = false;
+            blurHandledByPatch = true;
+        }
+        if (!blurHandledByPatch && !fromConst && !region.empty()) {
+            const bool blurHit = (impl_->blurSrc == current && impl_->blurSrcGen == current->gen &&
+                                  impl_->blurCov.covers(region) &&
+                                  (!region.deep || (impl_->blurCov.deep && impl_->blurPopover == popover)));
+            if (blurHit) {
+                blur = false;
+            } else {
+                blur = true;
+            }
+        }
+        if (blur) {
+            impl_->runBlurPyramid(*current, region, popover);
+            impl_->blurSrc = current;
+            impl_->blurSrcGen = current->gen;
+            impl_->blurCov = region;
+            impl_->blurPopover = popover;
+        }
+#else
         if (blur) impl_->runBlurPyramid(*current, region, popover);
+#endif
         auto other = current == &impl_->midSceneRT ? &impl_->chromeSceneRT : &impl_->midSceneRT;
         auto target = last ? output : other;
         auto scratch = last ? other : &impl_->finalRT;
 #if defined(__EMSCRIPTEN__)
         ensure(target);
-        if (frost && !frost->horizontal.empty()) ensure(scratch);
-#endif
+        const bool hasFrost = frost && !frost->horizontal.empty();
+        if (hasFrost && impl_->inputCache.needsHorizontal(frost->horizontal)) {
+            ensure(scratch);
+            gl.BindFramebuffer(GL_FRAMEBUFFER, scratch->fbo);
+            impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
+            impl_->drawGlassCulled(frost->horizontal, *current, *current, *current);
+            scratch->gen = impl_->nextGen++;
+        }
+        const bool doPartialFinal = (last && partialFinal && target == &impl_->finalRT && !hasFrost);
+        if (doPartialFinal) {
+            inPartialFinalLayer = true;
+            const Rect box{fPx0 / impl_->scale, fPy0 / impl_->scale,
+                           (fPx1 - fPx0) / impl_->scale, (fPy1 - fPy0) / impl_->scale};
+            impl_->blitRTScissor(*current, target->fbo, fPx0, fPy0, fPx1, fPy1);
+            std::vector<GlassCmdGPU> subGlass;
+            for (const auto& g : layer) {
+                const Rect gb = detail::FrameHistory::clippedGlassBounds(g);
+                if (intersectRect(gb, box)) {
+                    GlassCmdGPU copy = g;
+                    copy.clipRect = clipTo(copy.clipRect, box);
+                    if (copy.clipRect.z > 0.f && copy.clipRect.w > 0.f) subGlass.push_back(copy);
+                }
+            }
+            const auto& medium = (region.empty() || fromConst) ? *current : impl_->blurHalfB;
+            impl_->drawGlassCulled(subGlass, *current, medium,
+                (region.deep && !region.empty() && !fromConst) ? impl_->blurQuarterB : medium);
+        } else {
+            if (fromConst) clearConst(target, false, 0, 0, impl_->pixelW, impl_->pixelH);
+            else impl_->blitRT(*current, target->fbo, impl_->pixelW, impl_->pixelH);
+            const auto& medium = (region.empty() || fromConst) ? *current : impl_->blurHalfB;
+            impl_->drawGlassCulled(layer, *current, medium,
+                (region.deep && !region.empty() && !fromConst) ? impl_->blurQuarterB : medium);
+            if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
+        }
+        if (target != &canvas) target->gen = impl_->nextGen++;
+#else
         if (frost && !frost->horizontal.empty()) {
             gl.BindFramebuffer(GL_FRAMEBUFFER, scratch->fbo);
             impl_->bindFullViewport(impl_->pixelW, impl_->pixelH);
@@ -1290,9 +1843,22 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         const auto& medium = region.empty() ? *current : impl_->blurHalfB;
         impl_->drawGlassCulled(layer, *current, medium, region.deep && !region.empty() ? impl_->blurQuarterB : medium);
         if (frost) impl_->drawGlassCulled(frost->vertical, *current, *scratch, *current);
+#endif
         current = target;
     };
     plan.composite(list, backdrop, glass, ui, resume);
+#if defined(__EMSCRIPTEN__)
+    if (prevFinalRetained) {
+        impl_->finalRetained = true;
+        impl_->finalBase = newFinalBase;
+        impl_->finalBaseGen = newFinalBaseGen;
+    } else {
+        impl_->finalRetained = false;
+        impl_->finalBase = nullptr;
+        impl_->finalBaseGen = 0;
+    }
+    (void)expandBox;
+#endif
 
     // --- Blit finalRT -> Default Framebuffer (when windowed) ---
     if (!impl_->headless && output == &impl_->finalRT) {
@@ -1306,7 +1872,11 @@ bool MetalRenderer::renderImmediate(const DrawList& list,
         if (complete) complete(stats);
     }
     if (waitForCompletion) glFinish();
+#if defined(__EMSCRIPTEN__)
+    else if (impl_->headless) glFlush();
+#else
     else glFlush();
+#endif
     if (onCompleted) onCompleted(true);
     return true;
 }

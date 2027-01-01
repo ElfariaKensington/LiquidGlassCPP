@@ -60,6 +60,95 @@ static void checkRetainedFrames(lg::Renderer& renderer, lg::ElementContext ctx) 
     assert(renderer.renderIfChanged(list));
 }
 
+static void checkStage2Reuse(lg::Renderer& renderer, lg::ElementContext ctx) {
+    // 1. Multi-pass overlay hover highlight & text change (Composite reuse).
+    {
+        lg::DrawList list;
+        list.backdrop = {320, 160, 0, 0, 0, uint32_t(lg::BackdropStyle::OpticalGrid)};
+        list.glassMain = {lg::makeGlassCmd(ctx, {16, 16, 120, 44}, 22, lg::GlassVariant::Clear)};
+        list.glassOverlay = {lg::makeGlassCmd(ctx, {160, 16, 120, 44}, 22, lg::GlassVariant::Regular)};
+        list.beginOverlayGroup(lg::DrawList::OverlayLayer::Menu);
+        list.glassOverlay.push_back(lg::makeGlassCmd(ctx, {180, 60, 120, 80}, 16, lg::GlassVariant::Menu));
+        lg::UIRectCmdGPU hover{};
+        hover.x = 186; hover.y = 66; hover.w = 108; hover.h = 30; hover.radius = 8;
+        hover.fillColor = {0.2f, 0.5f, 1.f, 0.35f};
+        hover.viewportW = 320; hover.viewportH = 160;
+        list.uiOverlayRects.push_back(hover);
+        list.texts.push_back({"Open", 200, 81, 13, lg::FontWeight::Regular, {1, 1, 1, 1}, 0, 2});
+        assert(renderer.renderIfChanged(list));
+        // Mutate top-pass overlay rect & text.
+        list.uiOverlayRects[0].y = 100;
+        list.texts[0].text = "Save";
+        assert(renderer.renderIfChanged(list));
+        const auto retained = readFrame();
+        renderer.render(list);
+        assert(readFrame() == retained);
+    }
+    // 2. Single glassMain sibling mutation with active glassOverlay (partial midSceneRT + blur patch).
+    {
+        lg::DrawList list;
+        list.backdrop = {320, 160, 0, 0, 0, uint32_t(lg::BackdropStyle::OpticalGrid)};
+        list.glassMain = {
+            lg::makeGlassCmd(ctx, {14, 18, 90, 40}, 20, lg::GlassVariant::Clear),
+            lg::makeGlassCmd(ctx, {180, 96, 110, 44}, 22, lg::GlassVariant::Clear)
+        };
+        list.glassOverlay = {lg::makeGlassCmd(ctx, {18, 22, 82, 32}, 16, lg::GlassVariant::Regular)};
+        assert(renderer.renderIfChanged(list));
+        // First change builds retained midSceneRT + blurSrc; second hits partialMain.
+        list.glassMain[1].pointerX = 210;
+        list.glassMain[1].pointerY = 110;
+        list.glassMain[1].lightHover = 0.6f;
+        assert(renderer.renderIfChanged(list));
+        const auto r1 = readFrame();
+        renderer.render(list);
+        assert(readFrame() == r1);
+        assert(renderer.renderIfChanged(list));
+        list.glassMain[1].pointerX = 235;
+        list.glassMain[1].lightHover = 0.9f;
+        assert(renderer.renderIfChanged(list));
+        const auto r2 = readFrame();
+        renderer.render(list);
+        assert(readFrame() == r2);
+    }
+    // 3. Top lens drag over static glassOverlay (per-FBO blur cache hit).
+    {
+        lg::DrawList list;
+        list.backdrop = {320, 160, 0, 0, 0, uint32_t(lg::BackdropStyle::OpticalGrid)};
+        list.glassMain = {lg::makeGlassCmd(ctx, {20, 44, 240, 56}, 28, lg::GlassVariant::Clear)};
+        list.glassOverlay = {lg::makeGlassCmd(ctx, {30, 50, 220, 44}, 22, lg::GlassVariant::Regular)};
+        list.glassTopLens = {lg::makeGlassCmd(ctx, {40, 50, 72, 44}, 22, lg::GlassVariant::LensKnob)};
+        assert(renderer.renderIfChanged(list));
+        for (float dx = 12; dx <= 48; dx += 12) {
+            list.glassTopLens[0].shapes[0].cx += dx;
+            assert(renderer.renderIfChanged(list));
+            const auto retained = readFrame();
+            renderer.render(list);
+            assert(readFrame() == retained);
+        }
+    }
+    // 4. Constant PureSurface 1-layer and multi-layer (constantTex fast path).
+    for (int dark = 0; dark <= 1; ++dark) {
+        ctx.darkMode = dark != 0;
+        lg::DrawList list;
+        list.backdrop = {320, 160, 0, 0, uint32_t(dark), uint32_t(lg::BackdropStyle::PureSurface)};
+        list.glassMain = {lg::makeGlassCmd(ctx, {30, 46, 260, 56}, 28, lg::GlassVariant::Regular)};
+        assert(renderer.renderIfChanged(list));
+        const auto singleRet = readFrame();
+        renderer.render(list);
+        assert(readFrame() == singleRet);
+        list.glassOverlay = {lg::makeGlassCmd(ctx, {60, 52, 90, 44}, 22, lg::GlassVariant::LensKnob)};
+        assert(renderer.renderIfChanged(list));
+        const auto multiRet = readFrame();
+        renderer.render(list);
+        assert(readFrame() == multiRet);
+        list.glassOverlay[0].shapes[0].cx += 30;
+        assert(renderer.renderIfChanged(list));
+        const auto moveRet = readFrame();
+        renderer.render(list);
+        assert(readFrame() == moveRet);
+    }
+}
+
 static void checkWebviewExit(lg::Renderer& renderer) {
     lg::GlassApp app;
     app.setRetainInactiveGlass(true);
@@ -303,6 +392,7 @@ int main() {
         checkSwitchLens(renderer, app.context());
         checkPointerLight(renderer, app.context());
         checkRetainedFrames(renderer,app.context());
+        checkStage2Reuse(renderer,app.context());
         checkWebviewExit(renderer);
         app.onInput(lg::InputEvent::signal(lg::InputEvent::FocusLost));
         assert(lg::makeGlassCmd(app.context(),{0,0,120,42},21,lg::GlassVariant::Clear).dispersion == 1.4f);

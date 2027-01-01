@@ -24,6 +24,7 @@ bool createContext() {
     emscripten_webgl_init_context_attributes(&attributes);
     attributes.majorVersion = 2;
     attributes.alpha = attributes.depth = attributes.stencil = attributes.antialias = false;
+    attributes.powerPreference = EM_WEBGL_POWER_PREFERENCE_LOW_POWER;
     // Bind the supplied element, including canvases inside a shadow root.
     EM_ASM({ specialHTMLTargets["!lg"] = Module.canvas || document.getElementById("canvas"); });
     auto context = emscripten_webgl_create_context("!lg", &attributes);
@@ -52,17 +53,35 @@ void send(InputEvent event, unsigned mods = 0) {
 extern "C" {
 EMSCRIPTEN_KEEPALIVE void lg_extended(bool enabled) {
     if (!host.app) return;
-    host.renderer.invalidateFrame(); // Present to the newly selected canvas.
+    host.renderer.setExtendedOutput(enabled); // Present to the newly selected canvas.
     detail::WindowAccess::updateDisplayHeadroom(*host.app, enabled ? 1.7f : 1.f);
     wake();
 }
 
+EMSCRIPTEN_KEEPALIVE void lg_keyboard_focus(bool enabled) {
+    if (!host.app) return;
+    host.renderer.setKeyboardFocus(enabled);
+}
+
+EMSCRIPTEN_KEEPALIVE void lg_suspend(bool hidden) {
+    if (!host.app) return;
+    if (hidden) {
+        host.light.leave();
+        host.renderer.releaseTransientResources();
+    }
+}
+
 EMSCRIPTEN_KEEPALIVE void lg_light(float x, float y, bool present) {
-    if (present) {
-        host.light.position = {x,y};
-        host.light.visible = true;
-    } else host.light.leave();
-    wake();
+    if (!present) {
+        if (!host.light.visible && host.light.remaining <= 0) return;
+        host.light.leave();
+        wake();
+        return;
+    }
+    host.light.position = {x, y};
+    host.light.visible = true;
+    if (host.light.affectsAny || host.light.remaining > 0 || host.light.nearLitGlass({x, y}))
+        wake();
 }
 
 EMSCRIPTEN_KEEPALIVE void lg_resize(int w, int h, float scale, bool rtl) {
@@ -90,7 +109,19 @@ EMSCRIPTEN_KEEPALIVE void lg_pointer(int type, float x, float y, float dx, float
     e.clickCount = clicks;
     e.precise = e.type == InputEvent::Scroll;
     host.light.input(e);
-    send(std::move(e), mods);
+    if (e.type != InputEvent::MouseMove) {
+        send(std::move(e), mods);
+        return;
+    }
+    if (!host.app) return;
+    e.cmd = mods & 1;
+    e.shift = mods & 2;
+    e.alt = mods & 4;
+    e.ctrl = mods & 8;
+    host.app->onInput(e);
+    if (host.app->frameDelay() == 0 || host.light.affectsAny ||
+        host.light.remaining > 0 || host.light.nearLitGlass({x, y}))
+        wake();
 }
 
 EMSCRIPTEN_KEEPALIVE int lg_editing() {

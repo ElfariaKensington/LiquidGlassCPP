@@ -13,6 +13,8 @@ struct GLProcs {
     static constexpr auto BufferData = glBufferData;
     static constexpr auto BufferSubData = glBufferSubData;
     static constexpr auto BindBufferBase = glBindBufferBase;
+    static constexpr auto BindBufferRange = glBindBufferRange;
+    static constexpr auto InvalidateFramebuffer = glInvalidateFramebuffer;
     static constexpr auto CreateShader = glCreateShader;
     static constexpr auto DeleteShader = glDeleteShader;
     static constexpr auto ShaderSource = glShaderSource;
@@ -40,19 +42,25 @@ struct GLProcs {
 // The atlas contains coverage masks. Colors and glass tints are applied by
 // the shared text shader. Measuring and rasterizing use the same system font.
 EM_JS(float, webTextWidth, (const char* label, float px, int weight), {
-    const ctx = Module.lgText || (Module.lgText =
+    const key = Symbol.for("LiquidGlassCPP.text");
+    const ctx = globalThis[key] || (globalThis[key] = Module.lgText ||
         document.createElement("canvas").getContext("2d", {willReadFrequently: true}));
-    ctx.font = (400 + weight * 100) + " " + px + "px system-ui, sans-serif";
+    Module.lgText = ctx;
+    const font = (400 + weight * 100) + " " + px + "px system-ui, sans-serif";
+    if (ctx._font !== font) { ctx.font = font; ctx._font = font; }
     return ctx.measureText(UTF8ToString(label)).width;
 });
 
-EM_JS(void, webTextMask, (const char* label, float px, int w, int h, uint8_t* dest), {
-    const ctx = Module.lgText;
-    const font = ctx.font;
-    if (ctx.canvas.width < w) ctx.canvas.width = w;
-    if (ctx.canvas.height < h) ctx.canvas.height = h;
+EM_JS(void, webTextMask, (const char* label, float px, int weight, int w, int h, uint8_t* dest), {
+    const key = Symbol.for("LiquidGlassCPP.text");
+    const ctx = globalThis[key] || (globalThis[key] = Module.lgText ||
+        document.createElement("canvas").getContext("2d", {willReadFrequently: true}));
+    Module.lgText = ctx;
+    const font = (400 + weight * 100) + " " + px + "px system-ui, sans-serif";
+    if (ctx.canvas.width < w) { ctx.canvas.width = w; ctx._font = null; }
+    if (ctx.canvas.height < h) { ctx.canvas.height = h; ctx._font = null; }
+    if (ctx._font !== font) { ctx.font = font; ctx._font = font; }
     ctx.clearRect(0, 0, w, h);
-    ctx.font = font;
     ctx.textAlign = "center";
     ctx.textBaseline = "alphabetic";
     ctx.fillText(UTF8ToString(label), w / 2, Math.round(h / 2 + px * 0.35));

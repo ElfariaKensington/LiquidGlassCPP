@@ -1,6 +1,8 @@
 // Bind DOM layout to retained GlassApp controls. JS owns attribute parsing and
 // events. The controls retain their normal C++ hit testing and animation state.
 #include "glass_app.hpp"
+#include <GLES3/gl3.h>
+#include <emscripten.h>
 #include <emscripten/bind.h>
 #include <sstream>
 #include <cstdio>
@@ -435,15 +437,64 @@ void configure(const std::string& style, const std::string& theme) {
     app.invalidate();
 }
 
+struct WebCanvasSurface : NativeImageSurface {
+    GLuint tex = 0;
+    int width = 0, height = 0;
+    WebCanvasSurface() {
+        glGenTextures(1, &tex);
+        if (tex) {
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+    ~WebCanvasSurface() override { if (tex) glDeleteTextures(1, &tex); }
+    void* nativeHandle() const override { return reinterpret_cast<void*>(uintptr_t(tex)); }
+};
+
+bool setCanvasBackdrop(int width, int height) {
+    if (!detail::validImageSize(width, height)) return false;
+    std::shared_ptr<WebCanvasSurface> surface;
+    if (backdrop.hasNativeSurface())
+        surface = std::dynamic_pointer_cast<WebCanvasSurface>(backdrop.nativeSurface());
+    if (!surface) surface = std::make_shared<WebCanvasSurface>();
+    if (!surface->tex) return false;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, surface->tex);
+    const int ok = EM_ASM_INT({
+        const src = Module.lgBackdropSource;
+        if (!src || !GLctx) return 0;
+        const gl = GLctx;
+        try {
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+            try {
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, src);
+            } finally {
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            }
+            return gl.getError() === gl.NO_ERROR ? 1 : 0;
+        } catch {
+            return 0;
+        }
+    });
+    if (!ok) return false;
+    surface->width = width;
+    surface->height = height;
+    if (!backdrop.updateNativeSurface(width, height, surface)) return false;
+    app.invalidate();
+    return true;
+}
+
 bool setPixels(int width, int height, val data) {
     if (!detail::validImageSize(width, height)) return false;
     const size_t size = size_t(width) * height * 4;
     if (data["length"].as<size_t>() != size) return false;
-    std::vector<uint8_t> pixels(size);
-    val(emscripten::typed_memory_view(size, pixels.data())).call<void>("set", data);
-    if (backdrop.width() == width && backdrop.height() == height) {
-        if (!backdrop.update(pixels)) return false;
-    } else backdrop = Image::fromPixels(width, height, pixels);
+    static std::vector<uint8_t> pixelStaging;
+    pixelStaging.resize(size);
+    val(emscripten::typed_memory_view(size, pixelStaging.data())).call<void>("set", data);
+    if (!backdrop.exchangeRGBA(width, height, pixelStaging)) return false;
     app.invalidate();
     return bool(backdrop);
 }
@@ -467,6 +518,7 @@ EMSCRIPTEN_BINDINGS(liquid_glass_html) {
     emscripten::function("configureSurface", &configure);
     emscripten::function("setImage", &setImage);
     emscripten::function("setPixels", &setPixels);
+    emscripten::function("setCanvasBackdrop", &setCanvasBackdrop);
 }
 
 int main() {

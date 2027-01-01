@@ -198,6 +198,40 @@ public:
                 }
                 continue;
             }
+            if (!bgra && !premultiplied) {
+                size_t x = 0;
+                for (; x + 16 <= row; x += 16) {
+                    const auto* p = src + x;
+                    if ((p[3] & p[7] & p[11] & p[15]) == 255) {
+                        std::memcpy(dst + x, p, 16);
+                        continue;
+                    }
+                    for (size_t k = 0; k < 16; k += 4) {
+                        const uint8_t a = p[k + 3];
+                        if (a == 255) std::memcpy(dst + x + k, p + k, 4);
+                        else if (a == 0) std::memset(dst + x + k, 0, 4);
+                        else {
+                            dst[x + k]     = uint8_t((p[k] * a + 127) / 255);
+                            dst[x + k + 1] = uint8_t((p[k + 1] * a + 127) / 255);
+                            dst[x + k + 2] = uint8_t((p[k + 2] * a + 127) / 255);
+                            dst[x + k + 3] = a;
+                        }
+                    }
+                }
+                for (; x < row; x += 4) {
+                    const auto* p = src + x;
+                    const uint8_t a = p[3];
+                    if (a == 255) std::memcpy(dst + x, p, 4);
+                    else if (a == 0) std::memset(dst + x, 0, 4);
+                    else {
+                        dst[x]     = uint8_t((p[0] * a + 127) / 255);
+                        dst[x + 1] = uint8_t((p[1] * a + 127) / 255);
+                        dst[x + 2] = uint8_t((p[2] * a + 127) / 255);
+                        dst[x + 3] = a;
+                    }
+                }
+                continue;
+            }
             for (size_t x=0; x<row; x+=4) {
                 const auto* p = src+x;
                 auto channel = [&](int i) { return premultiplied ? p[i] : uint8_t((p[i]*p[3]+127)/255); };
@@ -212,6 +246,48 @@ public:
         data_->revision = detail::nextImageRevision();
         return true;
     }
+
+#if defined(__EMSCRIPTEN__)
+    // Premultiply straight RGBA8 in-place and swap into the image backing store,
+    // preserving image identity on same-size updates so GL reuses the texture.
+    bool exchangeRGBA(int w, int h, std::vector<uint8_t>& bytes) {
+        if (!detail::validImageSize(w, h) || bytes.size() != size_t(w) * h * 4) return false;
+        const size_t total = bytes.size();
+        uint8_t* p = bytes.data();
+        size_t i = 0;
+        for (; i + 16 <= total; i += 16) {
+            if ((p[i + 3] & p[i + 7] & p[i + 11] & p[i + 15]) == 255) continue;
+            for (size_t k = 0; k < 16; k += 4) {
+                const uint8_t a = p[i + k + 3];
+                if (a == 255) continue;
+                if (a == 0) { std::memset(p + i + k, 0, 4); continue; }
+                p[i + k]     = uint8_t((p[i + k] * a + 127) / 255);
+                p[i + k + 1] = uint8_t((p[i + k + 1] * a + 127) / 255);
+                p[i + k + 2] = uint8_t((p[i + k + 2] * a + 127) / 255);
+            }
+        }
+        for (; i < total; i += 4) {
+            const uint8_t a = p[i + 3];
+            if (a == 255) continue;
+            if (a == 0) { std::memset(p + i, 0, 4); continue; }
+            p[i]     = uint8_t((p[i] * a + 127) / 255);
+            p[i + 1] = uint8_t((p[i + 1] * a + 127) / 255);
+            p[i + 2] = uint8_t((p[i + 2] * a + 127) / 255);
+        }
+        if (!data_ || data_->width != w || data_->height != h) {
+            data_ = std::make_shared<detail::ImageData>();
+            data_->width = w;
+            data_->height = h;
+        }
+        data_->pixels.swap(bytes);
+        data_->surface.reset();
+        data_->bgraStorage = false;
+        data_->rgbaCache.clear();
+        data_->pixelsDirty = false;
+        data_->revision = detail::nextImageRevision();
+        return true;
+    }
+#endif
 
     static Image fromPixels(int w, int h, std::span<const uint8_t> bytes,
                             PixelFormat format = PixelFormat::RGBA8, size_t stride = 0) {

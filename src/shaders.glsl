@@ -216,7 +216,7 @@ float sdSquircleBox(vec2 p, vec2 b, float r) {
     float rc = clamp(r, 0.0, minB);
     vec2 q = abs(p) - (b - vec2(rc));
     vec2 o = max(q, 0.0);
-    float outside = (rc > 0.001 && rc < minB - 0.5)
+    float outside = (rc > 0.001 && rc < minB - 0.5 && o.x > 0.0 && o.y > 0.0)
         ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
         : length(o);
     return outside + min(max(q.x, q.y), 0.0) - rc;
@@ -329,11 +329,13 @@ vec3 pointerGlint(vec3 color, vec2 pt, float depth) {
 vec3 sampleDualBlur(vec2 uv, float bMix) {
     vec2 cuv = clamp(uv, vec2(0.001), vec2(0.999));
     if (bMix <= 0.001) return texture(sharpTex, cuv).rgb;
+    if (bMix >= 0.999) return texture(blurHeavyTex, cuv).rgb;
     vec3 c1 = texture(blurMedTex, cuv).rgb;
     if (bMix < 0.5) {
         vec3 c0 = texture(sharpTex, cuv).rgb;
         return mix(c0, c1, bMix * 2.0);
     }
+    if (bMix <= 0.501) return c1;
     vec3 c2 = texture(blurHeavyTex, cuv).rgb;
     return mix(c1, c2, (bMix - 0.5) * 2.0);
 }
@@ -494,6 +496,8 @@ void main() {
     bool cancelSurface = cmd.toolbarSurface == 7u;
     float aa = (controlPill || popover || menu || selectedTab || cancelSurface) ? clamp(0.50 * fwidth(pt.x), 0.18, 0.50) : 0.50;
 
+    bool haveN = false;
+    vec2 n = vec2(0.0, -1.0);
     vec4 outsideCol = vec4(0.0);
     if (d > -aa) {
         if (cmd.shadowAlpha > 0.001 && cmd.shadowBlur > 0.1) {
@@ -508,7 +512,9 @@ void main() {
                 vec2 coverage = 0.5 - 0.5 * tanh(0.797885 * z * (1.0 + 0.044715 * z * z));
                 shadowFactor = coverage.x * coverage.y + 0.22 * exp(-max(0.0, d) / 2.5);
             } else {
-                float dShadow = evalGlassGroupSDF(pt - vec2(0.0, cmd.shadowOffsetY));
+                float dShadow = (abs(cmd.shadowOffsetY) > 0.001)
+                    ? evalGlassGroupSDF(pt - vec2(0.0, cmd.shadowOffsetY))
+                    : d;
                 // Integrated Gaussian across the offset silhouette, with a continuous
                 // falloff around the entire shape.
                 float z = clamp(2.0 * dShadow / cmd.shadowBlur, -6.0, 6.0);
@@ -518,37 +524,41 @@ void main() {
             outsideCol = vec4(0.0, 0.0, 0.0, shA);
         }
 
-        vec2 nOut = evalGlassNormal(pt);
-        // On light material the side wall is denser than the horizontal lip.
-        float capWeight = pow(abs(nOut.x), 2.4);
-        
-        float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 :
-            (controlPill ? 0.045 + 0.085 * capWeight : 0.135);
-        float contactWidth = 0.55;
-        float contactCenter = 0.25;
-        if (cmd.blurMix < 0.01) {
-            float lensFade = clamp(cmd.rimHighlightAmount / (dark ? 0.34 : 0.48), 0.0, 1.0);
-            if (dark) {
-                contactAlpha = 0.34 * lensFade;
-                contactWidth = 0.45;
-                contactCenter = 0.20;
-            } else {
-                contactAlpha = (0.158 + 0.172 * pow(max(0.0, abs(nOut.x)), 2.4) + 0.030 * max(0.0, nOut.y)) * lensFade;
-                contactWidth = 0.52;
-                contactCenter = 0.06;
+        if (d < 0.85 && (cmd.blurMix < 0.01 || selectedTab || (!dark && cmd.bleedAmount >= -0.5))) {
+            vec2 nOut = evalGlassNormal(pt);
+            n = nOut;
+            haveN = true;
+            // On light material the side wall is denser than the horizontal lip.
+            float capWeight = pow(abs(nOut.x), 2.4);
+            
+            float contactAlpha = (dark || cmd.bleedAmount < -0.5) ? 0.0 :
+                (controlPill ? 0.045 + 0.085 * capWeight : 0.135);
+            float contactWidth = 0.55;
+            float contactCenter = 0.25;
+            if (cmd.blurMix < 0.01) {
+                float lensFade = clamp(cmd.rimHighlightAmount / (dark ? 0.34 : 0.48), 0.0, 1.0);
+                if (dark) {
+                    contactAlpha = 0.34 * lensFade;
+                    contactWidth = 0.45;
+                    contactCenter = 0.20;
+                } else {
+                    contactAlpha = (0.158 + 0.172 * pow(max(0.0, abs(nOut.x)), 2.4) + 0.030 * max(0.0, nOut.y)) * lensFade;
+                    contactWidth = 0.52;
+                    contactCenter = 0.06;
+                }
             }
-        }
-        if (selectedTab) {
-            contactAlpha = (dark ? 0.94 * capWeight : (0.014 * max(0.0, nOut.y) + 0.045 * capWeight)) * cmd.tabContact;
-            contactWidth = 0.50;
-        }
-        if ((menu || popover) && contactAlpha > 0.001) {
-            contactAlpha = 0.12 + 0.16 * capWeight;
-            contactWidth = 0.55;
-        }
-        if (contactAlpha > 0.001) {
-            float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
-            outsideCol.a = clamp(outsideCol.a + contactRing * smoothstep(-0.12, 0.16, d), 0.0, 1.0);
+            if (selectedTab) {
+                contactAlpha = (dark ? 0.94 * capWeight : (0.014 * max(0.0, nOut.y) + 0.045 * capWeight)) * cmd.tabContact;
+                contactWidth = 0.50;
+            }
+            if ((menu || popover) && contactAlpha > 0.001) {
+                contactAlpha = 0.12 + 0.16 * capWeight;
+                contactWidth = 0.55;
+            }
+            if (contactAlpha > 0.001) {
+                float contactRing = smoothstep(contactWidth, 0.08, abs(d - contactCenter)) * contactAlpha;
+                outsideCol.a = clamp(outsideCol.a + contactRing * smoothstep(-0.12, 0.16, d), 0.0, 1.0);
+            }
         }
 
         if (cmd.focusAmount > 0.01 && d > 0.0 && d < 4.5) {
@@ -566,7 +576,7 @@ void main() {
     }
 
     float insideMask = smoothstep(aa, -aa, d);
-    vec2 n = evalGlassNormal(pt);
+    if (!haveN) n = evalGlassNormal(pt);
     float distIn = max(0.0, -d);
     float H = max(2.0, cmd.refractionHeight);
     float u = clamp(distIn / H, 0.0, 1.0);
@@ -795,9 +805,9 @@ void main() {
     float rimBlurFloor = (menu || popover || cmd.blurMix > 0.95) ? 1.0 : ((cmd.blurMix > 0.75) ? 0.88 : 0.32);
     float localBlur = cmd.blurMix * mix(rimBlurFloor, 1.0, smoothstep(0.0, 0.75, u));
 
-    // With zero dispersion the three color channels have identical UVs.
+    // With zero dispersion or flat interiors the three channels share identical UVs.
     vec3 refracted = sampleDualBlur(vTexUV + refractUV, localBlur);
-    if (cmd.dispersion != 0.0) {
+    if (abs(dispScale) > 0.001) {
         vec3 colR = sampleDualBlur(vTexUV + refractUV + dispUV, localBlur);
         vec3 colB = sampleDualBlur(vTexUV + refractUV - dispUV, localBlur);
         refracted.r = colR.r;
@@ -1038,7 +1048,7 @@ float sdSquircleBox(vec2 p, vec2 b, float r) {
     float rc = clamp(r, 0.0, minB);
     vec2 q = abs(p) - (b - vec2(rc));
     vec2 o = max(q, 0.0);
-    float outside = (rc > 0.001 && rc < minB - 0.5)
+    float outside = (rc > 0.001 && rc < minB - 0.5 && o.x > 0.0 && o.y > 0.0)
         ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
         : length(o);
     return outside + min(max(q.x, q.y), 0.0) - rc;
@@ -1232,7 +1242,7 @@ float sdSquircleBox(vec2 p, vec2 b, float r) {
     float rc = clamp(r, 0.0, minB);
     vec2 q = abs(p) - (b - vec2(rc));
     vec2 o = max(q, 0.0);
-    float outside = (rc > 0.001 && rc < minB - 0.5)
+    float outside = (rc > 0.001 && rc < minB - 0.5 && o.x > 0.0 && o.y > 0.0)
         ? pow(pow(o.x, 2.45) + pow(o.y, 2.45), 1.0 / 2.45)
         : length(o);
     return outside + min(max(q.x, q.y), 0.0) - rc;

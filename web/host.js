@@ -1,4 +1,19 @@
 // Included in every web executable. The page supplies a CSS-sized #canvas.
+if (Module.lgEmbedded && !Module.instantiateWasm && typeof findWasmBinary === "function") {
+    const wasmKey = Symbol.for("LiquidGlassCPP.wasmModule");
+    Module.instantiateWasm = (imports, receive) => {
+        (globalThis[wasmKey] ??= (async () => {
+            const src = findWasmBinary();
+            if (src instanceof Uint8Array) return WebAssembly.compile(src);
+            const resp = await fetch(src);
+            return WebAssembly.compileStreaming
+                ? WebAssembly.compileStreaming(resp)
+                : WebAssembly.compile(await resp.arrayBuffer());
+        })()).then(mod => WebAssembly.instantiate(mod, imports).then(inst => receive(inst, mod)))
+             .catch(err => { delete globalThis[wasmKey]; Module.lgError?.(String(err)); });
+        return {};
+    };
+}
 Module.lgStart = function(minWidth, minHeight) {
     const canvas = Module.canvas || document.getElementById("canvas");
     const dark = matchMedia("(prefers-color-scheme: dark)");
@@ -16,6 +31,20 @@ Module.lgStart = function(minWidth, minHeight) {
     const mods = e => (e.metaKey ? 1 : 0) | (e.shiftKey ? 2 : 0) |
                       (e.altKey ? 4 : 0) | (e.ctrlKey ? 8 : 0);
     let frame = 0, timer = 0, scale = 1, ready = false, lost = false, connected = false;
+    let onScreen = true, suspended = false, dirtyFrame = false;
+    let cachedRect = null;
+    const invalidateRect = () => { cachedRect = null; };
+    const getRect = () => cachedRect || (cachedRect = canvas.getBoundingClientRect());
+    const inViewport = r => r.width > 0 && r.height > 0 &&
+        r.bottom >= -100 && r.top <= innerHeight + 100 &&
+        r.right >= -100 && r.left <= innerWidth + 100;
+    function setKeyboardFocus(val) {
+        const next = !!val;
+        if (Module.lgKeyboardFocus !== next) {
+            Module.lgKeyboardFocus = next;
+            Module._lg_keyboard_focus?.(next);
+        }
+    }
 
     // WebGL presents through an 8-bit default framebuffer. On HDR displays
     // transfer its packed frame directly on the GPU to an extended canvas.
@@ -28,22 +57,44 @@ Module.lgStart = function(minWidth, minHeight) {
         output.texture?.destroy();
         output.ctx.unconfigure();
         output.view.remove();
-        canvas.style.opacity = output.opacity;
+        if (output.presented) canvas.style.opacity = output.opacity;
         output = null;
         Module.lgExtended = false;
         Module._lg_extended(false);
     }
     async function startHDR() {
         stopHDR();
-        if (!connected || !Module.lgFloat || !highRange.matches) return;
+        if (!connected || suspended || !Module.lgFloat || !highRange.matches) return;
         const token = generation;
         try {
             const key = Symbol.for("LiquidGlassCPP.webgpu");
             if (!globalThis[key]) {
-                globalThis[key] = navigator.gpu.requestAdapter().then(a => a?.requestDevice());
+                globalThis[key] = (async () => {
+                    const adapter = (await navigator.gpu.requestAdapter({powerPreference: "low-power"})) ||
+                                    (await navigator.gpu.requestAdapter());
+                    const device = await adapter?.requestDevice();
+                    if (!device) return null;
+                    device.lost.then(() => { delete globalThis[key]; });
+                    const shader = device.createShaderModule({code:`
+                        @group(0) @binding(0) var frame: texture_2d<f32>;
+                        @vertex fn vertexMain(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                            let corners = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
+                            return vec4f(corners[i],0,1);
+                        }
+                        @fragment fn fragmentMain(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                            let rgb = textureLoad(frame, vec2i(p.xy), 0).rgb;
+                            return vec4f(rgb * (255.0/200.0),1);
+                        }`});
+                    const pipeline = await device.createRenderPipelineAsync({
+                        layout:"auto", vertex:{module:shader,entryPoint:"vertexMain"},
+                        fragment:{module:shader,entryPoint:"fragmentMain",targets:[{format:"rgba16float"}]}
+                    });
+                    return {device, pipeline};
+                })();
             }
-            const device = await globalThis[key];
-            if (!device || generation !== token) return;
+            const shared = await globalThis[key];
+            if (!shared || generation !== token) return;
+            const {device, pipeline} = shared;
             const view = document.createElement("canvas");
             const ctx = view.getContext("webgpu");
             if (!ctx?.getConfiguration) return;
@@ -53,27 +104,12 @@ Module.lgStart = function(minWidth, minHeight) {
                 ctx.unconfigure();
                 return;
             }
-            const shader = device.createShaderModule({code:`
-                @group(0) @binding(0) var frame: texture_2d<f32>;
-                @vertex fn vertexMain(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-                    let corners = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
-                    return vec4f(corners[i],0,1);
-                }
-                @fragment fn fragmentMain(@builtin(position) p: vec4f) -> @location(0) vec4f {
-                    let rgb = textureLoad(frame, vec2i(p.xy), 0).rgb;
-                    return vec4f(rgb * (255.0/200.0),1);
-                }`});
-            const pipeline = await device.createRenderPipelineAsync({
-                layout:"auto", vertex:{module:shader,entryPoint:"vertexMain"},
-                fragment:{module:shader,entryPoint:"fragmentMain",targets:[{format:"rgba16float"}]}
-            });
-            if (generation !== token) { ctx.unconfigure(); return; }
             view.setAttribute("part", "canvas");
             view.setAttribute("aria-hidden","true");
             view.style.pointerEvents = "none";
+            view.style.opacity = "0";
             canvas.insertAdjacentElement("afterend",view);
-            output = {ctx, view, device, pipeline, opacity:canvas.style.opacity};
-            canvas.style.opacity = "0";
+            output = {ctx, view, device, pipeline, opacity:canvas.style.opacity, presented:false};
             Module.lgExtended = true;
             Module._lg_extended(true);
             device.lost.then(() => {
@@ -102,20 +138,57 @@ Module.lgStart = function(minWidth, minHeight) {
         pass.draw(3);
         pass.end();
         device.queue.submit([encoder.finish()]);
+        if (!output.presented) {
+            output.presented = true;
+            view.style.opacity = "";
+            canvas.style.opacity = "0";
+        }
     }
 
+    let pendingMove = null, pendingOutside = null;
+    let nearby = false;
+    function flushPointer() {
+        if (pendingMove) {
+            const pm = pendingMove;
+            pendingMove = null;
+            pendingOutside = null;
+            const r = getRect();
+            if (r.width && r.height) {
+                const x = (pm.clientX - r.left) * canvas.width / (scale * r.width);
+                const y = (pm.clientY - r.top) * canvas.height / (scale * r.height);
+                Module._lg_pointer(event.move, x, y, 0, 0, clicks, pm.mods);
+            }
+        } else if (pendingOutside) {
+            const po = pendingOutside;
+            pendingOutside = null;
+            const r = getRect();
+            const x = po.clientX - r.left, y = po.clientY - r.top;
+            const visible = r.width && r.height && x > -86 && x < r.width + 86 && y > -86 && y < r.height + 86;
+            if (visible) Module._lg_light(x * canvas.width / (scale * r.width), y * canvas.height / (scale * r.height), true);
+            else if (nearby) Module._lg_light(0, 0, false);
+            nearby = !!visible;
+        }
+    }
+    function scheduleDraw() {
+        if (connected && onScreen && !suspended && !frame && !document.hidden && !lost)
+            frame = requestAnimationFrame(draw);
+    }
     function draw(now) {
-        if (document.hidden || lost) { frame = 0; return; }
-        Module.lgBeforeFrame?.();
+        if (document.hidden || lost || !onScreen || suspended) { frame = 0; return; }
         frame = 0;
+        flushPointer();
+        if (!dirtyFrame) return;
+        dirtyFrame = false;
+        Module.lgBeforeFrame?.();
         const delay = Module._lg_frame(now);
         if (frame) return;
         if (delay === 0) wake();
         else if (delay > 0) timer = setTimeout(wake, Math.ceil(delay * 1000));
     }
     function wake() {
+        dirtyFrame = true;
         clearTimeout(timer);
-        if (connected && !frame && !document.hidden && !lost) frame = requestAnimationFrame(draw);
+        scheduleDraw();
     }
     Module.lgWake = wake;
     Module.lgPainted = function(cursor, painted) {
@@ -123,6 +196,7 @@ Module.lgStart = function(minWidth, minHeight) {
             try { presentHDR(); }
             catch { stopHDR(); }
         }
+        if (painted && canvas.style.visibility === "hidden") canvas.style.visibility = "";
         const next = cursors[cursor] || "default";
         if (canvas.style.cursor !== next) canvas.style.cursor = next;
         if (painted && !ready) {
@@ -133,8 +207,27 @@ Module.lgStart = function(minWidth, minHeight) {
 
     let lastSize = "";
     function resize() {
-        const {width, height} = canvas.getBoundingClientRect();
-        if (!width || !height) return;
+        invalidateRect();
+        const r = getRect();
+        const {width, height} = r;
+        if (!width || !height) {
+            if (!suspended) {
+                suspended = true;
+                lastSize = "";
+                stopHDR();
+                canvas.style.visibility = "hidden";
+                clearTimeout(timer);
+                cancelAnimationFrame(frame);
+                frame = 0;
+                pendingMove = pendingOutside = null;
+                if (nearby) { nearby = false; Module._lg_light(0, 0, false); }
+                Module._lg_suspend?.(true);
+            }
+            return;
+        }
+        const wasSuspended = suspended;
+        suspended = false;
+        if (wasSuspended && !onScreen && inViewport(r)) onScreen = true;
         // Bound the scene + blur allocation on high-density displays. Logical
         // coordinates and input stay in points even below a window's minimum.
         const density = Math.min(devicePixelRatio || 1, 3,
@@ -150,32 +243,57 @@ Module.lgStart = function(minWidth, minHeight) {
         if (canvas.height !== h) canvas.height = h;
         Module._lg_resize(w, h, scale, rtl);
         Module.lgLayout?.(w / scale / width, h / scale / height);
+        if (wasSuspended) startHDR();
     }
     function preferences() {
         Module._lg_preferences(dark.matches, reduced.matches, !!document.fullscreenElement);
     }
     // Nearby HTML can cover the canvas. Light glass below the cursor without
     // giving the covered control focus or synthesizing a click.
-    let nearby = false;
     function outside(e) {
-        if (!Module.lgEmbedded || owner !== null || e.pointerType === "touch" ||
+        if (!Module.lgEmbedded || !onScreen || suspended || document.hidden ||
+            owner !== null || e.pointerType === "touch" ||
             e.composedPath().includes(canvas)) return;
-        const r = canvas.getBoundingClientRect();
-        const x = e.clientX-r.left, y = e.clientY-r.top;
-        const visible = r.width && r.height && x > -86 && x < r.width+86 && y > -86 && y < r.height+86;
-        if (visible) Module._lg_light(x*canvas.width/(scale*r.width),y*canvas.height/(scale*r.height),true);
-        else if (nearby) Module._lg_light(0,0,false);
-        nearby = !!visible;
+        const r = getRect();
+        const x = e.clientX - r.left, y = e.clientY - r.top;
+        const visible = r.width && r.height && x > -86 && x < r.width + 86 && y > -86 && y < r.height + 86;
+        if (!visible && !nearby) return;
+        pendingOutside = {clientX: e.clientX, clientY: e.clientY};
+        scheduleDraw();
     }
     const observer = new ResizeObserver(resize);
+    const visibility = Module.lgEmbedded && typeof IntersectionObserver === "function"
+        ? new IntersectionObserver(entries => {
+            const last = entries[entries.length - 1];
+            const visible = !!last?.isIntersecting;
+            const changed = visible !== onScreen;
+            onScreen = visible;
+            if (!visible) {
+                invalidateRect();
+                clearTimeout(timer);
+                cancelAnimationFrame(frame);
+                frame = 0;
+                pendingMove = pendingOutside = null;
+                if (nearby) { nearby = false; Module._lg_light(0, 0, false); }
+                const r = canvas.getBoundingClientRect();
+                if (!r.width || !r.height) resize();
+            } else {
+                if (changed) invalidateRect();
+                if (suspended) resize();
+                if (changed) wake();
+            }
+        }, {rootMargin: "100px"})
+        : null;
     const listeners = [
         [window, "pointermove", outside],
         [window, "pointerout", e => {
             if (nearby && !e.relatedTarget && owner === null) {
                 nearby = false;
-                Module._lg_light(0,0,false);
+                pendingOutside = null;
+                Module._lg_light(0, 0, false);
             }
         }],
+        [window, "scroll", invalidateRect, {capture: true, passive: true}],
         [highRange, "change", startHDR],
         [window, "resize", resize],
         [dark, "change", preferences],
@@ -216,7 +334,7 @@ Module.lgStart = function(minWidth, minHeight) {
         if (!Module.lgEmbedded) focus();
     }
     function keydown(e) {
-        Module.lgKeyboardFocus = !Module.lgEmbedded;
+        setKeyboardFocus(!Module.lgEmbedded);
         if (e.isComposing || e.key === "Dead") return;
         const shortcut = e.metaKey || e.ctrlKey;
         const ch = [...e.key].length === 1 ? e.key : "";
@@ -253,13 +371,14 @@ Module.lgStart = function(minWidth, minHeight) {
 
     let owner = null, previous = null, clicks = 1;
     function pointer(type, e, dx = 0, dy = 0) {
-        const r = canvas.getBoundingClientRect();
+        const r = getRect();
         const x = (e.clientX - r.left) * canvas.width / (scale * r.width);
         const y = (e.clientY - r.top) * canvas.height / (scale * r.height);
         Module._lg_pointer(type, x, y, dx, dy, clicks, mods(e));
     }
     function signal(type) { Module._lg_pointer(type, 0, 0, 0, 0, 1, 0); }
     function cancel() {
+        flushPointer();
         if (owner === null) return;
         const id = owner;
         owner = null;
@@ -269,7 +388,8 @@ Module.lgStart = function(minWidth, minHeight) {
     canvas.addEventListener("pointerdown", e => {
         if (!e.isPrimary || owner !== null || (e.button !== 0 && e.button !== 1)) return;
         e.preventDefault();
-        Module.lgKeyboardFocus = false;
+        flushPointer();
+        setKeyboardFocus(false);
         owner = e.pointerId;
         canvas.setPointerCapture(owner);
         clicks = previous && e.timeStamp - previous.timeStamp < 450 &&
@@ -281,25 +401,33 @@ Module.lgStart = function(minWidth, minHeight) {
     canvas.addEventListener("pointermove", e => {
         // A webview can miss pointerup while the mouse is outside its window.
         if (owner === e.pointerId && e.pointerType === "mouse" && !(e.buttons & 5)) cancel();
-        if (e.isPrimary && (owner === null || owner === e.pointerId)) pointer(event.move, e);
+        if (e.isPrimary && (owner === null || owner === e.pointerId)) {
+            pendingMove = {clientX: e.clientX, clientY: e.clientY, mods: mods(e)};
+            scheduleDraw();
+        }
     });
     canvas.addEventListener("pointerup", e => {
         if (owner !== e.pointerId) return;
+        flushPointer();
         owner = null;
         pointer(e.button === 1 ? event.middleUp : event.up, e);
         if (e.pointerType === "touch") signal(event.leave);
         focus();
     });
     canvas.addEventListener("pointerleave", e => {
-        if (owner === null && e.isPrimary) pointer(event.leave, e);
+        if (owner === null && e.isPrimary) {
+            flushPointer();
+            pointer(event.leave, e);
+        }
     });
     for (const name of ["pointercancel", "lostpointercapture"]) {
         canvas.addEventListener(name, e => { if (owner === e.pointerId) cancel(); });
     }
-    canvas.addEventListener("contextmenu", e => { e.preventDefault(); pointer(event.menu, e); });
+    canvas.addEventListener("contextmenu", e => { e.preventDefault(); flushPointer(); pointer(event.menu, e); });
     canvas.addEventListener("wheel", e => {
         if (e.ctrlKey || Module.lgEmbedded) return;
         e.preventDefault();
+        flushPointer();
         const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
         pointer(event.scroll, e, -e.deltaX * unit, -e.deltaY * unit);
     }, {passive: false});
@@ -307,8 +435,10 @@ Module.lgStart = function(minWidth, minHeight) {
         if (connected) return;
         connected = true;
         lastSize = "";
-        for (const [target, type, fn] of listeners) target.addEventListener(type, fn);
+        invalidateRect();
+        for (const [target, type, fn, opts] of listeners) target.addEventListener(type, fn, opts);
         observer.observe(canvas);
+        visibility?.observe(canvas);
         preferences();
         resize();
         startHDR();
@@ -316,10 +446,14 @@ Module.lgStart = function(minWidth, minHeight) {
     };
     Module.lgDisconnect = () => {
         connected = false;
+        invalidateRect();
+        pendingMove = pendingOutside = null;
         stopHDR();
+        if (canvas.style.visibility === "hidden") canvas.style.visibility = "";
         cancel();
-        for (const [target, type, fn] of listeners) target.removeEventListener(type, fn);
+        for (const [target, type, fn, opts] of listeners) target.removeEventListener(type, fn, opts);
         observer.disconnect();
+        visibility?.disconnect();
         clearTimeout(timer);
         cancelAnimationFrame(frame);
         frame = 0;
