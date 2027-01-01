@@ -31,6 +31,21 @@ jobs:
           emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release
           cmake --build build-web --parallel
 
+      - name: Build multi-branch documentation
+        run: |
+          python3 -m venv .docs-venv
+          .docs-venv/bin/pip install --no-cache-dir -r docs/site/requirements.txt
+          O="$PWD/build-web/site/docs" \
+          BUNDLE="$PWD/build-web/site/liquid-glass.js" \
+          WEB_REV="$(git rev-parse --short HEAD)" \
+          NO_SINGLEFILE=1 \
+          .docs-venv/bin/python docs/site/build_docs.py
+          O="$PWD/build-web/site/docs" .docs-venv/bin/python docs/site/examples.py
+          test -f build-web/site/docs/index.html
+          test -f build-web/site/docs/data.js
+          test -f build-web/site/docs/liquid-glass.js
+          test -f build-web/site/docs/examples/web/project.html
+
       - name: Prepare Pages artifact
         run: touch build-web/site/.nojekyll
 

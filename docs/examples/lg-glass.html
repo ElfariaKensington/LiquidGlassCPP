@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lg-glass example</title>
+<style>
+  body { margin: 0; font: 14px system-ui; color: #233554; background: #f3f7fe; }
+  lg-surface { min-height: 164px; box-sizing: border-box; padding: 18px; }
+  lg-surface > * { max-width: 100%; }
+  output { display: block; padding: 12px; text-align: center; overflow-wrap: anywhere; }
+</style>
+<script defer src="../../liquid-glass.js"></script>
+<lg-surface platform="ios" backdrop="mesh" theme="light">
+  <lg-glass id="control" clear raised>Hold here</lg-glass>
+</lg-surface>
+<output>Press and drag over the glass</output>
+<script>
+window.addEventListener("DOMContentLoaded", () => {
+  const surface = document.querySelector("lg-surface");
+  const show = text => document.querySelector("output").textContent = text;
+  surface.addEventListener("lg-error", e => show(e.detail));
+});
+</script>
+</html>

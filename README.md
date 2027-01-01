@@ -2,6 +2,12 @@
 
 A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, native frameless window chrome on **macOS**, **Windows** and **Linux**, and a UIKit + Metal host for **iOS and iPadOS 27**.
 
+## Documentation & Live Demo
+
+- **Interactive Multi-Branch Docs:** [https://elfariakensington.github.io/LiquidGlassCPP/docs/#web/start](https://elfariakensington.github.io/LiquidGlassCPP/docs/#web/start) (searchable C++ API index, 29 interactive HTML component demos & guides across `main`, `ios`, and `web`)
+- **Branch Guides & Examples:** [docs/README.md](docs/README.md)
+- **Live Web Demo (Wayfare):** [https://elfariakensington.github.io/LiquidGlassCPP/](https://elfariakensington.github.io/LiquidGlassCPP/)
+
 ## Web
 
 Build the Wayfare travel website and the [HTML components](web/README.md) with Emscripten. The default script includes WebAssembly, WebGL 2 shaders and both desktop and portable iOS controls.

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lg-date example</title>
+<style>
+  body { margin: 0; font: 14px system-ui; color: #233554; background: #f3f7fe; }
+  lg-surface { min-height: 164px; box-sizing: border-box; padding: 18px; }
+  lg-surface > * { max-width: 100%; }
+  output { display: block; padding: 12px; text-align: center; overflow-wrap: anywhere; }
+</style>
+<script defer src="../../liquid-glass.js"></script>
+<lg-surface platform="desktop" backdrop="mesh" theme="light">
+  <lg-date id="control" aria-label="Start date" value="2027-01-15"></lg-date>
+</lg-surface>
+<output>Interact with the control</output>
+<script>
+window.addEventListener("DOMContentLoaded", () => {
+  const surface = document.querySelector("lg-surface");
+  const show = text => document.querySelector("output").textContent = text;
+  surface.addEventListener("lg-error", e => show(e.detail));
+  const control = document.querySelector("#control");
+  control.addEventListener("change", () => {
+    show("Value " + control.value);
+  });
+});
+</script>
+</html>

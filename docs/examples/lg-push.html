@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lg-push example</title>
+<style>
+  body { margin: 0; font: 14px system-ui; color: #233554; background: #f3f7fe; }
+  lg-surface { min-height: 164px; box-sizing: border-box; padding: 18px; }
+  lg-surface > * { max-width: 100%; }
+  output { display: block; padding: 12px; text-align: center; overflow-wrap: anywhere; }
+</style>
+<script defer src="../../liquid-glass.js"></script>
+<lg-surface platform="desktop" backdrop="mesh" theme="light">
+  <lg-push id="control">Apply</lg-push>
+</lg-surface>
+<output>Clicks 0</output>
+<script>
+window.addEventListener("DOMContentLoaded", () => {
+  const surface = document.querySelector("lg-surface");
+  const show = text => document.querySelector("output").textContent = text;
+  surface.addEventListener("lg-error", e => show(e.detail));
+  const control = document.querySelector("#control");
+  let clicks = 0;
+  control.addEventListener("click", () => show("Clicks " + ++clicks));
+});
+</script>
+</html>

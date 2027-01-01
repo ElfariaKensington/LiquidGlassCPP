@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audio settings</title>
+<style>
+  body { margin: 0; color: #233554; font: 15px system-ui; background: #f3f7fe; }
+  lg-surface {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 64px;
+    gap: 22px;
+    padding: 32px;
+  }
+  lg-slider, lg-button { grid-column: 1 / -1; width: 100%; }
+  output { color: white; font-weight: 600; }
+</style>
+<script defer src="../../liquid-glass.js"></script>
+<lg-surface platform="ios" theme="light" backdrop="mesh">
+  <output>Volume 40%</output>
+  <lg-switch id="sound" aria-label="Sound enabled" checked></lg-switch>
+  <lg-slider id="level" min="0" max="100" step="5"
+    value="40" aria-label="Volume"></lg-slider>
+  <lg-button id="reset" prominent>Reset</lg-button>
+</lg-surface>
+<script>
+window.addEventListener("DOMContentLoaded", () => {
+  const sound = document.querySelector("#sound");
+  const level = document.querySelector("#level");
+  const readout = document.querySelector("output");
+
+  function render() {
+    level.disabled = !sound.checked;
+    readout.textContent = sound.checked ? "Volume " + level.value + "%" : "Muted";
+  }
+  sound.addEventListener("change", render);
+  level.addEventListener("input", render);
+  document.querySelector("#reset").addEventListener("click", () => {
+    sound.checked = true;
+    level.value = 40;
+    render();
+  });
+  render();
+});
+</script>
+</html>
