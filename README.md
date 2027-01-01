@@ -2,6 +2,12 @@
 
 A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, and native frameless window chrome across **macOS**, **Windows**, and **Linux**.
 
+## Documentation & Live Demo
+
+- **Interactive Multi-Branch Docs:** [https://elfariakensington.github.io/LiquidGlassCPP/docs/#main/start](https://elfariakensington.github.io/LiquidGlassCPP/docs/#main/start) (searchable C++ API index, guides & live examples across `main`, `ios`, and `web`)
+- **Branch Guides & Examples:** [docs/README.md](docs/README.md)
+- **Live Web Demo (Wayfare):** [https://elfariakensington.github.io/LiquidGlassCPP/](https://elfariakensington.github.io/LiquidGlassCPP/)
+
 ## Start an application
 
 Use [GlassApp](src/glass_app.hpp) and the [event-driven starter](examples/starter.cpp) for new applications. GlassApp owns control lifetimes, capture, focus, pointer-following shine, spring updates and retained drawing commands. A held control can sleep at equilibrium and resume on the next drag. During a captured drag, the HDR highlight follows the pointer along the rendered contour, including stretched circles and rounded corners. Releasing a button outside its hit target still cancels the action. The showcase deliberately exercises animated scenes.
