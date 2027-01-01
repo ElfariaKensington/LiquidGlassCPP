@@ -759,9 +759,15 @@ inline void TabBar::draw(const ElementContext& parent, DrawList& out, Renderer* 
                 // Taper the lift as the rim crosses neighbouring labels.
                 float emphasis=clampf((.78f-distance/pitch(box))/.4f,0,1);
                 emphasis=emphasis*emphasis*(3-2*emphasis);
-                float zoom=1+lift*(.045f+.14f*emphasis);
-                float cross=zoom*(1+.12f*lift*emphasis);
-                content.transform(out,box.center(),side ? Vec2{cross,zoom} : Vec2{zoom,cross});
+                if (side) {
+                    float sideZoom = 1 + lift * (.02f + .05f * emphasis);
+                    Vec2 anchor{rtl ? box.right() - 28.f : box.x + 28.f, box.center().y};
+                    content.transform(out, anchor, {sideZoom, sideZoom});
+                } else {
+                    float zoom = 1 + lift * (.045f + .14f * emphasis);
+                    float cross = zoom * (1 + .12f * lift * emphasis);
+                    content.transform(out, box.center(), {zoom, cross});
+                }
                 // Apply the same rounded, moving ink mask as desktop sidebar
                 // items before the upper crystal layer refracts the glyphs.
                 if (firstText<out.texts.size() && out.textTints.size()<UINT16_MAX) {

@@ -271,10 +271,12 @@ class PopUpButton {
             } else {
                 panel.scroll = 0.0f;
             }
-            float y = clampf(r.center().y - (rowCenter - panel.scroll), 0.0f, std::max(0.0f, ctx.vpH - height));
             float width = clampf(menuWidth > 0 ? menuWidth : std::max(r.w, naturalW), 1.0f, ctx.vpW);
+            float mx = std::min({16.0f, std::max(0.0f, r.x), std::max(0.0f, (ctx.vpW - width) * 0.5f)});
+            float my = std::min({16.0f, std::max(0.0f, r.y), std::max(0.0f, (ctx.vpH - height) * 0.5f)});
+            float y = clampf(r.center().y - (rowCenter - panel.scroll), my, std::max(my, ctx.vpH - height - my));
             float btnLabelX = r.x + clampf(config.padX, 0.0f, r.w * 0.5f);
-            float x = clampf(btnLabelX - textLead, 0.0f, std::max(0.0f, ctx.vpW - width));
+            float x = clampf(btnLabelX - textLead, mx, std::max(mx, ctx.vpW - width - mx));
             panel.frame = {x, y, width, height};
             panel.scroll = std::min(panel.scroll, contextMenu.maxScroll(panel));
             if (resized && panel.selected >= 0) contextMenu.selectRow(panel, panel.selected, 1);

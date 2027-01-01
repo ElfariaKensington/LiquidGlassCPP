@@ -86,7 +86,7 @@ h1{font-size:clamp(86px,min(10.7vw,16svh),192px);line-height:1.02;font-weight:52
 .section-top{display:flex;align-items:baseline;gap:9px;height:62px;pointer-events:none}
 h2{font-size:clamp(36px,3.1vw,58px);line-height:1.1;font-weight:560;letter-spacing:-.056em}
 #total{align-self:flex-start;margin-top:5px;letter-spacing:-.02em;font-size:15px;color:var(--muted);font-variant-numeric:tabular-nums}
-#browse{display:flex;justify-content:flex-end;gap:12px;align-items:center;padding:8px 5px;width:fit-content;margin:-67px -5px 27px auto;height:63px}
+#browse{display:flex;justify-content:flex-end;gap:12px;align-items:center;padding:18px;width:fit-content;margin:-77px -18px 17px auto;height:auto}
 #browse #category{width:clamp(270px,22vw,356px);height:40px;margin-right:6px}
 #browse #refine{width:106px;height:42px;min-width:0;padding:0}
 #browse #layout{width:92px;height:42px}
@@ -112,6 +112,7 @@ article:hover .cover img{transform:scale(1.045)}
 #empty{text-align:center;display:grid;justify-items:center;padding:64px 10px;gap:13px}
 #empty button{background:var(--green);color:white;padding:12px 24px;border-radius:40px}
 #trip-table{width:100%}
+#index-view{padding:4px;margin:-4px;width:calc(100% + 8px)}
 footer{border-top:1px solid var(--line);padding:32px 0;margin:70px var(--edge) 0;display:flex;align-items:center;gap:26px;
   font-size:14px;color:var(--muted);flex-wrap:wrap}
 footer .wordmark{margin-right:auto;color:var(--green);font-size:22px}
@@ -136,7 +137,7 @@ dialog::backdrop{background:#09141168;backdrop-filter:blur(6px);-webkit-backdrop
   padding:24px 32px;background:linear-gradient(transparent,#0a140eb0)}
 #detail-photo small{font-weight:530;letter-spacing:.055em;margin-bottom:5px}
 .trip-body{display:grid;grid-template-columns:187px minmax(0,1fr);gap:25px;padding:22px 26px 8px 20px;align-items:start}
-#chapters{padding:5px;height:205px}
+#chapters{padding:18px 16px;margin:-13px -16px;width:calc(100% + 32px);height:auto}
 #chapters #sections{height:192px;width:100%}
 #chapters #compact-sections{display:none}
 .pages{min-width:0;max-height:clamp(280px,46svh,526px);min-height:300px;overflow-y:auto;overscroll-behavior:contain}
@@ -148,22 +149,25 @@ dialog::backdrop{background:#09141168;backdrop-filter:blur(6px);-webkit-backdrop
 #stops li span{font-size:13px;color:var(--muted);line-height:1.9}
 #stops p{grid-column:2;font-size:14px}
 #stops strong{font-weight:580;letter-spacing:-.025em;font-size:17px}
-#plan{padding:9px 8px;display:grid;grid-template-columns:1.18fr 1fr;gap:8px 12px}
+#plan{padding:12px 18px 42px 28px;display:grid;grid-template-columns:1.18fr 1fr;gap:8px 12px}
 #plan label{font-size:14px;font-weight:550}
 #plan label:not(:first-child){margin-top:9px}
 #plan :is(#trip-name,#party,#start-date,#start-time){width:100%;height:42px}
 #plan label:first-child,#plan #trip-name,#plan label[for=party],#plan p{grid-column:1/-1}
 #plan p{font-size:13px;margin-top:9px}
-#plan:has(#party[aria-expanded=true]) :is(label:not(:first-child),p){visibility:hidden}
+#plan:has(#party[aria-expanded=true]) :is(label[for=party],p){visibility:hidden}
+#plan:has(#party[aria-expanded=true]:is([value="3"],[value="4"])) label[for=start-date]{visibility:hidden}
 #plan:has(#party[aria-expanded=true])::part(canvas){touch-action:none!important}
-#packing,#journal{padding:8px 10px 10px}
+#packing{padding:8px 14px 16px}
+#journal{padding:8px 14px 14px}
 h3{font-size:22px;font-weight:570;letter-spacing:-.035em}
 #packed{float:right;letter-spacing:0;font-size:13px;margin-top:6px;color:var(--muted)}
 #packing #progress{display:block;width:100%;height:6px;margin:10px 0 18px}
 #packing lg-checkbox{display:block;width:100%;height:34px}
 #packing #reset-pack{height:36px;width:137px;margin:11px 0 20px}
 #packing #extras{display:block;width:100%;height:148px}
-#packing:has(#clear-check[open]) h3{visibility:hidden}
+#packing:has(#clear-check[open]){border-radius:16px}
+#packing:has(#clear-check[open]) h3{opacity:.42;pointer-events:none}
 #journal #notes{display:block;width:100%;height:200px;margin:14px 0}
 #journal small{font-size:13px}
 #actions{position:sticky;bottom:0;border-top:1px solid var(--line);display:flex;padding:14px 28px;
@@ -193,11 +197,11 @@ h3{font-size:22px;font-weight:570;letter-spacing:-.035em}
 @media(max-width:850px){
   #vista #navigation{width:250px}
   .compass{display:none}
-  #browse{width:100%;margin:8px 0 19px;padding:7px 6px;gap:8px}
+  #browse{width:calc(100% + 32px);margin:-4px -16px 7px;padding:16px;height:auto;gap:8px}
   #browse #category{margin-right:auto;width:min(50vw,330px)}
   .section-top{height:auto}
   .trip-body{grid-template-columns:1fr;gap:9px;padding:14px 20px 8px}
-  #chapters{height:50px}
+  #chapters{height:auto;padding:16px 14px;margin:-11px -14px;width:calc(100% + 28px)}
   #chapters #sections{display:none}
   #chapters #compact-sections{display:block;width:100%;height:39px}
   .pages{max-height:43svh;min-height:230px}
@@ -234,17 +238,17 @@ h3{font-size:22px;font-weight:570;letter-spacing:-.035em}
 @media(max-width:570px){
   #trips{grid-template-columns:1fr}
   .cover{aspect-ratio:1.52}
-  #browse{flex-wrap:wrap;height:110px;justify-content:space-between}
+  #browse{flex-wrap:wrap;height:auto;justify-content:space-between}
   #browse #category{width:100%;margin:0;order:3}
   #collection{padding-top:27px}
   #sheet-title{font-size:26px}
-  #options{padding:12px 20px 22px}
+  #options{padding:12px 24px 26px}
   .trip-body{padding-inline:11px}
   .pages{min-height:245px}
-  #plan{padding-inline:3px;gap:7px}
+  #plan{padding:10px 16px 38px 20px;gap:7px}
   #route{padding-inline:9px}
   #detail-photo div{padding:18px}
-  #actions{gap:5px;padding-inline:8px}
+  #actions{gap:5px;padding:12px 14px}
   #actions #turn{width:134px;flex-shrink:0}
   #actions #add-trip{width:185px}
   #vista{--thumb:84px}

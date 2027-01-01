@@ -355,7 +355,7 @@
     record(selected)[id] = byId(id).value;
     store();
   });
-  byId("reset-pack").onclick=()=>{ byId("clear-check").open=true; };
+  byId("reset-pack").onclick=()=>{ const p=sheet.querySelector(".pages"); p.scrollTop=p.scrollHeight; byId("clear-check").open=true; };
   byId("clear-check").addEventListener("close",e=>{
     if (!selected || e.detail!==1) return;
     record(selected).packed.fill(false);
