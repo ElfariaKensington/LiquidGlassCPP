@@ -2,6 +2,12 @@
 
 A native C++20 GPU-accelerated Liquid Glass UI library and interactive showcase featuring multi-layer SDF refraction, Dual-Kawase blur pyramids, chromatic LensKnob dispersion, configurable HDR/EDR pointer-following shine, smooth spring physics, native frameless window chrome on **macOS**, **Windows** and **Linux**, and a UIKit + Metal host for **iOS and iPadOS 27**.
 
+## Documentation & Live Demo
+
+- **Interactive Multi-Branch Docs:** [https://elfariakensington.github.io/LiquidGlassCPP/docs/#ios/start](https://elfariakensington.github.io/LiquidGlassCPP/docs/#ios/start) (searchable C++ API index, UIKit adapters & guides across `main`, `ios`, and `web`)
+- **Branch Guides & Examples:** [docs/README.md](docs/README.md)
+- **Live Web Demo (Wayfare):** [https://elfariakensington.github.io/LiquidGlassCPP/](https://elfariakensington.github.io/LiquidGlassCPP/)
+
 ## iOS 27 and iPadOS 27
 
 Use [the iOS guide](IOS.md) and [GlassPhone](examples/ios/main.cpp) for the mobile controls. The same C++ models work on desktop. Include `glass_app.hpp` for `lg::ios` controls, or `ios_native.hpp` in Objective-C++ for UIKit objects. The guide covers the Swift API index, iOS 27.1 vertical bars and 27.2 navigation title alignment.
