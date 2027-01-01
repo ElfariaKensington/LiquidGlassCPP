@@ -332,7 +332,7 @@
                     if (el.tabIndex !== nextTab) el.tabIndex = nextTab;
                     setAttr(el,"role", roles[type] || "slider");
                     setAttr(el,"aria-disabled", el.disabled);
-                    if (type === "lg-menu") {
+                    if (type === "lg-menu" || type === "lg-popup") {
                         setAttr(el,"aria-haspopup","menu");
                         if (!el.hasAttribute("aria-expanded")) setAttr(el,"aria-expanded","false");
                     }

@@ -154,6 +154,8 @@ dialog::backdrop{background:#09141168;backdrop-filter:blur(6px);-webkit-backdrop
 #plan :is(#trip-name,#party,#start-date,#start-time){width:100%;height:42px}
 #plan label:first-child,#plan #trip-name,#plan label[for=party],#plan p{grid-column:1/-1}
 #plan p{font-size:13px;margin-top:9px}
+#plan:has(#party[aria-expanded=true]) :is(label:not(:first-child),p){visibility:hidden}
+#plan:has(#party[aria-expanded=true])::part(canvas){touch-action:none!important}
 #packing,#journal{padding:8px 10px 10px}
 h3{font-size:22px;font-weight:570;letter-spacing:-.035em}
 #packed{float:right;letter-spacing:0;font-size:13px;margin-top:6px;color:var(--muted)}
@@ -161,6 +163,7 @@ h3{font-size:22px;font-weight:570;letter-spacing:-.035em}
 #packing lg-checkbox{display:block;width:100%;height:34px}
 #packing #reset-pack{height:36px;width:137px;margin:11px 0 20px}
 #packing #extras{display:block;width:100%;height:148px}
+#packing:has(#clear-check[open]) h3{visibility:hidden}
 #journal #notes{display:block;width:100%;height:200px;margin:14px 0}
 #journal small{font-size:13px}
 #actions{position:sticky;bottom:0;border-top:1px solid var(--line);display:flex;padding:14px 28px;

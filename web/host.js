@@ -32,9 +32,14 @@ Module.lgStart = function(minWidth, minHeight) {
                       (e.altKey ? 4 : 0) | (e.ctrlKey ? 8 : 0);
     let frame = 0, timer = 0, scale = 1, ready = false, lost = false, connected = false;
     let onScreen = true, suspended = false, dirtyFrame = false;
-    let cachedRect = null;
-    const invalidateRect = () => { cachedRect = null; };
-    const getRect = () => cachedRect || (cachedRect = canvas.getBoundingClientRect());
+    let cachedRect = null, rectStamp = 0;
+    const invalidateRect = () => { cachedRect = null; rectStamp = 0; };
+    const freshRect = () => {
+        cachedRect = canvas.getBoundingClientRect();
+        rectStamp = performance.now();
+        return cachedRect;
+    };
+    const getRect = stamp => (cachedRect && (!stamp || stamp - rectStamp < 100)) ? cachedRect : freshRect();
     const inViewport = r => r.width > 0 && r.height > 0 &&
         r.bottom >= -100 && r.top <= innerHeight + 100 &&
         r.right >= -100 && r.left <= innerWidth + 100;
@@ -152,7 +157,7 @@ Module.lgStart = function(minWidth, minHeight) {
             const pm = pendingMove;
             pendingMove = null;
             pendingOutside = null;
-            const r = getRect();
+            const r = freshRect();
             if (r.width && r.height) {
                 const x = (pm.clientX - r.left) * canvas.width / (scale * r.width);
                 const y = (pm.clientY - r.top) * canvas.height / (scale * r.height);
@@ -161,7 +166,7 @@ Module.lgStart = function(minWidth, minHeight) {
         } else if (pendingOutside) {
             const po = pendingOutside;
             pendingOutside = null;
-            const r = getRect();
+            const r = freshRect();
             const x = po.clientX - r.left, y = po.clientY - r.top;
             const visible = r.width && r.height && x > -86 && x < r.width + 86 && y > -86 && y < r.height + 86;
             if (visible) Module._lg_light(x * canvas.width / (scale * r.width), y * canvas.height / (scale * r.height), true);
@@ -207,8 +212,7 @@ Module.lgStart = function(minWidth, minHeight) {
 
     let lastSize = "";
     function resize() {
-        invalidateRect();
-        const r = getRect();
+        const r = freshRect();
         const {width, height} = r;
         if (!width || !height) {
             if (!suspended) {
@@ -254,7 +258,7 @@ Module.lgStart = function(minWidth, minHeight) {
         if (!Module.lgEmbedded || !onScreen || suspended || document.hidden ||
             owner !== null || e.pointerType === "touch" ||
             e.composedPath().includes(canvas)) return;
-        const r = getRect();
+        const r = getRect(e.timeStamp);
         const x = e.clientX - r.left, y = e.clientY - r.top;
         const visible = r.width && r.height && x > -86 && x < r.width + 86 && y > -86 && y < r.height + 86;
         if (!visible && !nearby) return;
@@ -371,7 +375,7 @@ Module.lgStart = function(minWidth, minHeight) {
 
     let owner = null, previous = null, clicks = 1;
     function pointer(type, e, dx = 0, dy = 0) {
-        const r = getRect();
+        const r = freshRect();
         const x = (e.clientX - r.left) * canvas.width / (scale * r.width);
         const y = (e.clientY - r.top) * canvas.height / (scale * r.height);
         Module._lg_pointer(type, x, y, dx, dy, clicks, mods(e));

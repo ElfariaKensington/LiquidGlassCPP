@@ -34,7 +34,16 @@ struct WebRadio : WebCheckbox {
     }
 };
 struct WebPopup : PopUpButton {
+    int controlId = -1;
+    bool expanded = false;
     bool isModal() const { return isOpen(); }
+    void draw(const ElementContext& c, DrawList& out, Renderer* renderer = nullptr) {
+        PopUpButton::draw(c, out, renderer);
+        if (expanded != isOpen()) {
+            expanded = isOpen();
+            emit(controlId, "expanded", expanded);
+        }
+    }
     std::string options;
 };
 
@@ -202,6 +211,7 @@ template<class T> Binding extra(int id) {
                 item.setChecked(data["value"].as<int>()!=0,true);
                 item.onChange=[id,&item](bool) { item.setChecked(true,true); commit(id,1); };
             } else if constexpr (std::is_same_v<T,WebPopup>) {
+                item.controlId = id;
                 auto labels=data["labels"].as<std::string>();
                 if (labels!=item.options) {
                     item.close();
